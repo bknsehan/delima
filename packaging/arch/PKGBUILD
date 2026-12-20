@@ -8,8 +8,8 @@
 #   makepkg -p PKGBUILD.local -f
 #
 pkgname=delima-desktop
-pkgver=1.0.0
-pkgrel=1
+pkgver=1.1.0
+pkgrel=2
 pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
 arch=('x86_64')
 # GCC LTO objects from libspa-sys cannot be linked by rust-lld.
@@ -18,8 +18,8 @@ options=('!lto')
 url="https://github.com/bknsehan/delima"
 license=('MIT' 'Apache-2.0')
 provides=('cherry-desktop' 'org.freedesktop.secrets')
-conflicts=('cherry-desktop' 'gnome-keyring')
-replaces=('cherry-desktop')
+conflicts=('cherry-desktop' 'gnome-keyring' 'delima-library-preview')
+replaces=('cherry-desktop' 'delima-library-preview')
 depends=(
   'bash'
   'cairo'
@@ -34,6 +34,7 @@ depends=(
   'ttf-jetbrains-mono'
   'gtk4'
   'gtk4-layer-shell'
+  'wayland'
   'mesa'
   'libinput'
   'libxkbcommon'
@@ -47,6 +48,10 @@ depends=(
   'poppler'
   'polkit'
   'xdg-desktop-portal'
+  'coreutils'
+  'python-gobject'
+  'pacman-contrib'
+  'fakeroot'
 )
 makedepends=('rust' 'pkgconf')
 optdepends=(
@@ -62,12 +67,13 @@ optdepends=(
   'protontricks: Proton prefix management in delima-win and delima-settings'
   '7zip: archive inspection, creation, and extraction in delima-archive / delima-files'
   'ffmpegthumbnailer: video thumbnails in delima-files'
+  'flatpak: Flatpak applications and sources in Library'
 )
 install=delima-desktop.install
 # No system configuration file under /etc is shipped by this package.
 backup=()
 
-source=("$pkgname-$pkgver.tar.gz::https://github.com/bknsehan/delima/archive/refs/tags/v$pkgver.tar.gz"
+source=("$pkgname-$pkgver-$pkgrel.tar.gz::https://github.com/bknsehan/delima/archive/refs/tags/v$pkgver-$pkgrel.tar.gz"
   'delima-session'
   'delima-migrate-cherry'
   'delima-files.desktop'
@@ -106,6 +112,7 @@ build() {
     --bin delima-paint \
     --bin delima-reader \
     --bin delima-calc \
+    --bin delima-library \
     --bin delima-media \
     --bin delima-calendar \
     --bin delima-crash-reporter \
@@ -163,6 +170,7 @@ package() {
     delima-paint \
     delima-reader \
     delima-calc \
+    delima-library \
     delima-media \
     delima-calendar \
     delima-crash-reporter \
@@ -235,6 +243,8 @@ package() {
     "$pkgdir/usr/share/applications/delima-calc.desktop"
   install -Dm644 "$root/crates/delima-media/delima-media.desktop" \
     "$pkgdir/usr/share/applications/delima-media.desktop"
+  install -Dm644 "$root/crates/delima-library/delima-library.desktop" \
+    "$pkgdir/usr/share/applications/delima-library.desktop"
   install -Dm644 "$root/crates/delima-calendar/data/delima-calendar.desktop" \
     "$pkgdir/usr/share/applications/delima-calendar.desktop"
   install -Dm644 "$root/crates/delima-crash-reporter/data/delima-crash-reporter.desktop" \

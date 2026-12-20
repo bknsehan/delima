@@ -20,6 +20,8 @@ use std::{
 use tupai::{TupaiApplication, TupaiCard, TupaiWindow};
 
 const PAGE: usize = 32;
+const APP_ID: &str = "io.delima.DelimaLibrary";
+const ICON_NAME: &str = "delima-library";
 
 #[derive(Default)]
 struct Results {
@@ -643,12 +645,15 @@ impl Library {
 }
 
 fn main() -> glib::ExitCode {
-    let app = TupaiApplication::new("io.delima.DelimaLibrary");
-    gtk::Window::set_default_icon_name("delima-library");
+    let app = TupaiApplication::new(APP_ID);
+    gtk::Window::set_default_icon_name(ICON_NAME);
     let current = RefCell::new(None::<Rc<Library>>);
     app.connect_activate(move |app, _| {
-        if let Some(window) = app.active_window() {
-            window.present();
+        // GtkApplication forwards a second launch to this instance. Keep the
+        // original window and present it instead of relying on active_window,
+        // which is None while the window is unfocused.
+        if let Some(ui) = current.borrow().clone() {
+            ui.window.present();
             return;
         }
         let ui = Library::new(app);
@@ -656,4 +661,42 @@ fn main() -> glib::ExitCode {
         current.replace(Some(ui));
     });
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_ID, ICON_NAME};
+
+    fn normalize_id(value: &str) -> String {
+        value
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn last_segment(value: &str) -> String {
+        normalize_id(value.rsplit('.').next().unwrap_or(value))
+    }
+
+    fn app_ids_match(left: &str, right: &str) -> bool {
+        normalize_id(left) == normalize_id(right) || last_segment(left) == last_segment(right)
+    }
+
+    #[test]
+    fn application_identity_matches_desktop_entry_and_window_class() {
+        let desktop = include_str!("../delima-library.desktop");
+        assert!(desktop.contains("Name=Library"));
+        assert!(desktop.contains("Exec=delima-library"));
+        assert!(desktop.contains("TryExec=delima-library"));
+        assert!(desktop.contains("Icon=delima-library"));
+        assert_eq!(ICON_NAME, "delima-library");
+        assert!(app_ids_match(APP_ID, "delima-library"));
+        let wm_class = desktop
+            .lines()
+            .find_map(|line| line.strip_prefix("StartupWMClass="))
+            .expect("StartupWMClass in desktop entry");
+        assert_eq!(wm_class, APP_ID);
+        assert!(app_ids_match(APP_ID, wm_class));
+    }
 }

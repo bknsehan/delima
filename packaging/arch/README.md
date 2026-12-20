@@ -13,7 +13,7 @@ makepkg -f                      # AUR release tarball
 makepkg -p PKGBUILD.local -f    # local checkout
 ```
 
-Produces `delima-desktop-1.1.0-1-x86_64.pkg.tar.zst` here.
+Produces `delima-desktop-1.1.0-2-x86_64.pkg.tar.zst` here.
 
 `makepkg -fc` additionally runs `check()` (the workspace test suite, muted via
 `DELIMA_DISABLE_SOUNDS=1`).
@@ -37,9 +37,17 @@ without an external path.
 ## Install / remove
 
 ```sh
-sudo pacman -U delima-desktop-1.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U delima-desktop-1.1.0-2-x86_64.pkg.tar.zst
 sudo pacman -R delima-desktop
 ```
+
+`delima-desktop` 1.1.0-2 bundles Library (`delima-library`). It replaces
+the separately packaged `delima-library-preview`; upgrading with that package
+installed removes the preview and takes over its binary, desktop entry and
+icon without `--overwrite`. Library uses Flatpak when available and keeps its
+pacman catalog read-only; native package writes and AppImage registration are
+not part of this release. Flatpak is an optional dependency; without it
+Library still reads the local pacman catalog and reports the missing backend.
 
 The package does not own, replace, or rewrite
 `/usr/share/dbus-1/services/org.freedesktop.FileManager1.service`; on an Arch
@@ -135,7 +143,7 @@ alias remain as legacy application-icon compatibility.
 
 | Path | Content |
 | --- | --- |
-| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,paint,reader,calc,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
+| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,paint,reader,calc,library,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
 | `/usr/lib/delima/migrate-cherry` | CHERRY migration helper |
 | `/usr/lib/xdg-desktop-portal-delima` | Portal backend |
 | `/usr/lib/systemd/user/xdg-desktop-portal-delima.service` | User unit |

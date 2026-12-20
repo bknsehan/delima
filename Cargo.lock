@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "delima-library"
-version = "1.2.0-preview.2"
+version = "1.1.0"
 dependencies = [
  "gtk4",
  "tempfile",
