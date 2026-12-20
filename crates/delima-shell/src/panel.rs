@@ -1340,7 +1340,10 @@ pub struct BottomPanel {
     /// Tracked separately so the first call still applies its class and size
     /// request even when it equals the requested default.
     size: Cell<PanelSize>,
-    applied: Cell<Option<PanelSize>>,
+    /// Taskbar icon size in logical pixels, independent of the preset.
+    icon_size: Cell<i32>,
+    /// `(preset, height, icon size)` last written to the widget.
+    applied: Cell<Option<(PanelSize, i32, i32)>>,
     /// Taskbar contents: pinned apps plus the compositor's running windows.
     taskbar: Rc<RefCell<Taskbar>>,
     /// Activation callback preserved across re-renders.
@@ -1662,6 +1665,7 @@ impl BottomPanel {
             sidepanel_button,
             badge,
             size: Cell::new(PanelSize::default()),
+            icon_size: Cell::new(PanelSize::default().icon_size()),
             applied: Cell::new(None),
             taskbar: Rc::new(RefCell::new(Taskbar::new(Vec::new()))),
             on_activate: Rc::new(RefCell::new(None)),
@@ -1691,7 +1695,11 @@ impl BottomPanel {
             slots: Rc::new(RefCell::new(Vec::new())),
         };
         panel.attach_panel_menu();
-        panel.apply_size(PanelSize::default());
+        panel.apply_size(
+            PanelSize::default(),
+            PanelSize::default().height(),
+            PanelSize::default().icon_size(),
+        );
         {
             // Leaving the taskbar (unmap, mode switch, or root teardown) must
             // never leave a popup or a pending hover timer behind.
@@ -1784,25 +1792,39 @@ impl BottomPanel {
             && !self.is_panel_content_trigger(picked)
     }
 
-    /// Applies a size preset: height, icon scale and CSS metrics.
+    /// Applies a preset's published height and icon scale.
     pub fn set_size(&self, size: PanelSize) {
-        self.apply_size(size);
+        self.apply_size(size, size.height(), size.icon_size());
     }
 
-    fn apply_size(&self, size: PanelSize) {
+    /// Applies an independent panel height and taskbar icon size.
+    ///
+    /// The preset still owns the CSS chrome metrics; the two logical sizes are
+    /// free to differ from it without changing the selected preset.
+    pub fn set_metrics(&self, size: PanelSize, height: i32, icon_size: i32) {
+        let height = height.max(1);
+        let max_icon = i32::from(tupai::Appearance::max_panel_icon_for_height(
+            height.min(i32::from(u8::MAX)) as u8,
+        ));
+        self.apply_size(size, height, icon_size.clamp(1, max_icon));
+    }
+
+    fn apply_size(&self, size: PanelSize, height: i32, icon_size: i32) {
         self.size.set(size);
-        if self.applied.replace(Some(size)) == Some(size) {
+        self.icon_size.set(icon_size);
+        let applied = (size, height, icon_size);
+        if self.applied.replace(Some(applied)) == Some(applied) {
             return;
         }
         for class in PanelSize::ALL {
             self.root.remove_css_class(class.css_class());
         }
         self.root.add_css_class(size.css_class());
-        self.root.set_size_request(-1, size.height());
+        self.root.set_size_request(-1, height);
 
-        // Rebuild taskbar icons at the preset's icon size, preserving clicks.
+        // Rebuild taskbar icons at the requested icon size, preserving clicks.
         if let Some(callback) = self.on_activate.borrow().clone() {
-            self.render_taskbar(size.icon_size(), callback);
+            self.render_taskbar(icon_size, callback);
         }
     }
 
@@ -1818,7 +1840,7 @@ impl BottomPanel {
         let launcher = self.launcher.clone();
         let taskbar = self.taskbar.clone();
         let on_activate = self.on_activate.clone();
-        let size = self.size.clone();
+        let icon_size = self.icon_size.clone();
         // Weak handles: the pin model owns this listener, and the panel owns the
         // model, so capturing the slots strongly would be a reference cycle.
         let preview = self.preview.clone();
@@ -1835,7 +1857,7 @@ impl BottomPanel {
                 render_taskbar_into(
                     &launcher,
                     &taskbar,
-                    size.get().icon_size(),
+                    icon_size.get(),
                     &callback,
                     &pin_model,
                     &app_list,
@@ -1853,6 +1875,18 @@ impl BottomPanel {
         let active = active.min(count - 1);
         let pos_permille = (active as u32) * 1000;
         self.set_camera_pos(pos_permille, active, count);
+    }
+
+    /// Test-only view of the last `(pos_permille, active_index, count)`.
+    #[cfg(test)]
+    pub(crate) fn workspace_camera(&self) -> (u32, usize, usize) {
+        self.workspace_camera.get()
+    }
+
+    /// Test-only view of the workspace pill tooltip.
+    #[cfg(test)]
+    pub(crate) fn workspace_tooltip(&self) -> Option<String> {
+        self.workspace.tooltip_text().map(|text| text.to_string())
     }
 
     /// Updates the continuous proportional workspace indicator from `CameraPos`.
@@ -1919,7 +1953,7 @@ impl BottomPanel {
         }
         let callback: Rc<dyn Fn(&TaskbarAction)> = Rc::new(on_activate);
         *self.on_activate.borrow_mut() = Some(callback.clone());
-        self.render_taskbar(self.size.get().icon_size(), callback);
+        self.render_taskbar(self.icon_size.get(), callback);
     }
 
     /// Replaces the running-window snapshot and redraws the taskbar.
@@ -1929,7 +1963,7 @@ impl BottomPanel {
             taskbar.set_windows(windows);
         }
         if let Some(callback) = self.on_activate.borrow().clone() {
-            self.render_taskbar(self.size.get().icon_size(), callback);
+            self.render_taskbar(self.icon_size.get(), callback);
         }
     }
 
@@ -3273,6 +3307,61 @@ mod tests {
             }
         }
         out
+    }
+
+    fn click_controllers(widget: &gtk::Widget) -> Vec<gtk::GestureClick> {
+        let controllers = widget.observe_controllers();
+        let mut out = Vec::new();
+        for index in 0..controllers.n_items() {
+            if let Some(object) = controllers.item(index)
+                && let Ok(click) = object.downcast::<gtk::GestureClick>()
+            {
+                out.push(click);
+            }
+        }
+        out
+    }
+
+    #[gtk::test]
+    fn independent_metrics_override_the_preset_without_changing_it() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        panel.set_pins(PinState::new(vec![app("foot")]), vec![app("foot")]);
+        panel.set_taskbar(&[app("foot")], |_| {});
+
+        panel.set_size(PanelSize::Large);
+        assert_eq!(panel.root.height_request(), 46);
+        assert_eq!(panel.icon_size.get(), 26);
+        assert_eq!(panel.size.get(), PanelSize::Large);
+
+        // A shorter custom bar with larger icons is a legal combination: the
+        // preset keeps its CSS chrome, the two logical sizes stand alone.
+        panel.set_metrics(PanelSize::Large, 52, 32);
+        assert_eq!(panel.root.height_request(), 52);
+        assert_eq!(panel.icon_size.get(), 32);
+        assert_eq!(panel.size.get(), PanelSize::Large);
+        assert!(panel.root.has_css_class(PanelSize::Large.css_class()));
+        assert!(!panel.root.has_css_class(PanelSize::Standard.css_class()));
+    }
+
+    #[gtk::test]
+    fn middle_click_on_workspace_indicator_snaps_dominant() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let hits = Rc::new(Cell::new(0_u32));
+        let snap_hits = hits.clone();
+        panel.set_workspace_snap(move || snap_hits.set(snap_hits.get() + 1));
+
+        let workspace: gtk::Widget = panel.workspace.clone().upcast();
+        let middle = click_controllers(&workspace)
+            .into_iter()
+            .find(|click| click.button() == gtk::gdk::BUTTON_MIDDLE)
+            .expect("workspace indicator middle-click");
+        middle.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
+        assert_eq!(hits.get(), 1, "middle-click dispatches SnapDominant");
+        clock.stop();
     }
 
     #[test]

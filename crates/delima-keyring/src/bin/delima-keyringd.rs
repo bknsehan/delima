@@ -266,6 +266,36 @@ fn build_state(
     ))
 }
 
+/// Bind the control socket after the daemon has secured its role on the bus.
+///
+/// The bus name is the single ownership point: a daemon that loses it exits before
+/// binding the socket, so PAM, the systemd user unit, D-Bus activation and
+/// `delima-session` cannot split `org.freedesktop.secrets` and the control socket
+/// between two processes.
+fn bind_control(
+    path: &Path,
+    control_uid: Option<u32>,
+    state: Arc<Mutex<dbus_service::DaemonState>>,
+    dir: &Path,
+    init_if_missing: bool,
+    reattach: async_channel::Sender<()>,
+) -> Result<control::ControlServer> {
+    let uid = control_uid.unwrap_or_else(|| rustix::process::getuid().as_raw());
+    let bridge = Arc::new(ControlBridge {
+        state,
+        dir: dir.to_path_buf(),
+        init_if_missing,
+        reattach,
+    });
+    let server = control::ControlServer::bind(path, uid, bridge)
+        .with_context(|| format!("binding control socket {}", path.display()))?;
+    eprintln!(
+        "delima-keyringd: control socket {} (allowed uid {uid})",
+        path.display()
+    );
+    Ok(server)
+}
+
 fn env_truthy(name: &str) -> bool {
     matches!(
         std::env::var(name).ok().as_deref().map(str::trim),
@@ -311,33 +341,18 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
-    let control = match control_path.as_deref() {
-        Some(path) => {
-            let uid = match args.control_uid {
-                Some(uid) => uid,
-                None => rustix::process::getuid().as_raw(),
-            };
-            let bridge = Arc::new(ControlBridge {
-                state: state.clone(),
-                dir: dir.clone(),
-                init_if_missing: args.init_if_missing,
-                reattach: reattach_tx,
-            });
-            let server = control::ControlServer::bind(path, uid, bridge)
-                .with_context(|| format!("binding control socket {}", path.display()))?;
-            eprintln!(
-                "delima-keyringd: control socket {} (allowed uid {uid})",
-                path.display()
-            );
-            Some(server)
-        }
-        None => None,
-    };
-
     if args.control_only {
-        if control.is_none() {
+        let Some(path) = control_path.as_deref() else {
             bail!("--control-only requires --control-socket");
-        }
+        };
+        let _control = bind_control(
+            path,
+            args.control_uid,
+            state.clone(),
+            &dir,
+            args.init_if_missing,
+            reattach_tx.clone(),
+        )?;
         if let Some(ready_file) = args.ready_file.as_deref() {
             std::fs::write(ready_file, b"ready\n")
                 .with_context(|| format!("writing ready file {}", ready_file.display()))?;
@@ -351,15 +366,48 @@ async fn run(args: Args) -> Result<()> {
         Some(address) => zbus::connection::Builder::address(address)?,
         None => zbus::connection::Builder::session()?,
     };
-    builder = builder.name("org.freedesktop.secrets")?;
+    // zbus defaults to `AllowReplacement | ReplaceExisting | DoNotQueue`. With those
+    // defaults a second daemon (systemd unit, D-Bus activation, delima-session) takes
+    // the name away from the daemon that already owns the PAM control socket, and when
+    // the usurper loses the socket race it exits and leaves the name unowned. The
+    // session then has a live keyring with no Secret Service. Keep DoNotQueue, drop the
+    // replacement flags, and let `build()` fail with `NameTaken` for the loser.
+    builder = builder
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .name("org.freedesktop.secrets")?;
     builder = dbus_service::serve_static(builder, state.clone())?;
-    let connection = builder
-        .build()
-        .await
-        .context("connecting to the session bus and requesting org.freedesktop.secrets")?;
+    let connection = match builder.build().await {
+        Ok(connection) => connection,
+        Err(zbus::Error::NameTaken) => {
+            // Another session component already runs the service. Exiting cleanly keeps
+            // the systemd unit from restarting in a loop and leaves the winner's control
+            // socket in place for PAM to unlock.
+            eprintln!(
+                "delima-keyringd: org.freedesktop.secrets is already owned; leaving it to that daemon"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error)
+                .context("connecting to the session bus and requesting org.freedesktop.secrets");
+        }
+    };
     dbus_service::attach(&connection, state.clone())
         .await
         .context("registering collection/item objects")?;
+
+    let control = match control_path.as_deref() {
+        Some(path) => Some(bind_control(
+            path,
+            args.control_uid,
+            state.clone(),
+            &dir,
+            args.init_if_missing,
+            reattach_tx,
+        )?),
+        None => None,
+    };
 
     if let Some(ready_file) = args.ready_file.as_deref() {
         std::fs::write(ready_file, b"ready\n")

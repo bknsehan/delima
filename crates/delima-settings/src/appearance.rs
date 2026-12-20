@@ -44,6 +44,7 @@ pub(crate) fn build(window: &tupai::TupaiWindow, theme: &ThemeManager) -> GtkBox
     page.append(window_shape_card(theme).widget());
     page.append(window_animation_card(theme).widget());
     page.append(external_theme_card(theme).widget());
+    page.append(panel_size_card(theme).widget());
 
     page.append(sound_card(theme).widget());
     page
@@ -868,11 +869,16 @@ fn percent_hint(percent: u8) -> String {
     format!("{percent}%")
 }
 
-/// Compact / Standard / Large panel presets.
+/// Panel presets plus independent height, taskbar icon and launcher scales.
 fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
+    use tupai::Appearance;
+
     let card = card(
-        "Panel Size",
-        Some("Height of the bottom panel; the shell resizes live, without a restart."),
+        "Panel & Launcher",
+        Some(
+            "The presets publish a height and icon size; the sliders override them \
+             independently. Every change previews live and is persisted.",
+        ),
     );
     let radios: Vec<(PanelSize, CheckButton)> = PanelSize::ALL
         .iter()
@@ -893,13 +899,151 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
         });
         card.add(radio);
     }
+
+    let height = u8::try_from(theme.panel_height())
+        .unwrap_or(Appearance::PANEL_HEIGHT_MIN)
+        .clamp(Appearance::PANEL_HEIGHT_MIN, Appearance::PANEL_HEIGHT_MAX);
+    let icon = theme
+        .panel_icon_size()
+        .clamp(1, i32::from(Appearance::max_panel_icon_for_height(height))) as u8;
+    let (height_section, height_hint, height_slider) = slider_section(
+        "Panel Height",
+        "Logical pixels reserved at the bottom of every display.",
+        Appearance::PANEL_HEIGHT_MIN,
+        Appearance::PANEL_HEIGHT_MAX,
+        height,
+    );
+    card.add(&height_section);
+    height_hint.set_label(&px_hint(height));
+
+    let (icon_section, icon_hint, icon_slider) = slider_section(
+        "Panel Icon Size",
+        "Taskbar icon size in logical pixels; at least 8px of bar stays above \
+         and below it.",
+        Appearance::PANEL_ICON_SIZE_MIN,
+        Appearance::max_panel_icon_for_height(height),
+        icon,
+    );
+    card.add(&icon_section);
+    icon_hint.set_label(&px_hint(icon));
+
+    let (scale_section, scale_hint, scale_slider) = slider_section(
+        "Launcher Scale",
+        "Start Sheet tiles and icons. The sheet stays inside the active display's \
+         work area and scrolls when it cannot grow further.",
+        Appearance::LAUNCHER_SCALE_MIN,
+        Appearance::LAUNCHER_SCALE_MAX,
+        theme.launcher_scale(),
+    );
+    card.add(&scale_section);
+    scale_hint.set_label(&percent_hint(theme.launcher_scale()));
+
+    let reset = Button::with_label("Reset Panel & Launcher");
+    reset.add_css_class(style::FLAT);
+    reset.set_halign(Align::Start);
+    reset.set_tooltip_text(Some(
+        "Return to the Standard panel preset and the 100% launcher scale",
+    ));
+    card.add(&reset);
+
+    let syncing = Rc::new(Cell::new(false));
+    {
+        let theme = theme.clone();
+        let height_hint = height_hint.clone();
+        let syncing = syncing.clone();
+        height_slider.connect_value_changed(move |scale| {
+            let value = scale.value().round() as u8;
+            let value = value.clamp(
+                Appearance::PANEL_HEIGHT_MIN,
+                Appearance::PANEL_HEIGHT_MAX,
+            );
+            height_hint.set_label(&px_hint(value));
+            if syncing.get() {
+                return;
+            }
+            theme.set_panel_height(Some(value));
+            // The icon may not fit a shorter bar: move it to the new ceiling
+            // before persisting, so the stored pair is always drawable.
+            let ceiling = Appearance::max_panel_icon_for_height(value);
+            let current = u8::try_from(theme.panel_icon_size()).unwrap_or(ceiling);
+            if current > ceiling {
+                theme.set_panel_icon_size(Some(ceiling));
+            }
+        });
+    }
+    {
+        let theme = theme.clone();
+        let icon_hint = icon_hint.clone();
+        let syncing = syncing.clone();
+        icon_slider.connect_value_changed(move |scale| {
+            let value = scale.value().round() as u8;
+            icon_hint.set_label(&px_hint(value));
+            if !syncing.get() {
+                theme.set_panel_icon_size(Some(value));
+            }
+        });
+    }
+    {
+        let theme = theme.clone();
+        let scale_hint = scale_hint.clone();
+        let syncing = syncing.clone();
+        scale_slider.connect_value_changed(move |scale| {
+            let value = scale.value().round() as u8;
+            scale_hint.set_label(&percent_hint(value));
+            if !syncing.get() {
+                theme.set_launcher_scale(value);
+            }
+        });
+    }
+    {
+        let theme = theme.clone();
+        reset.connect_clicked(move |_| {
+            theme.set_panel_size(PanelSize::Standard);
+            theme.set_panel_height(None);
+            theme.set_panel_icon_size(None);
+            theme.set_launcher_scale(Appearance::DEFAULT_LAUNCHER_SCALE);
+        });
+    }
+
+    // Another process (or the reset button) is the source of truth: pull every
+    // control back without echoing the change as a fresh write.
     let watched = theme.clone();
     theme.connect_appearance_changed(move || {
+        syncing.set(true);
         for (size, radio) in &radios {
             radio.set_active(watched.panel_size() == *size);
         }
+        let height = u8::try_from(watched.panel_height())
+            .unwrap_or(Appearance::PANEL_HEIGHT_MIN)
+            .clamp(Appearance::PANEL_HEIGHT_MIN, Appearance::PANEL_HEIGHT_MAX);
+        if height_slider.value().round() as u8 != height {
+            height_slider.set_value(f64::from(height));
+        }
+        height_hint.set_label(&px_hint(height));
+        let icon = watched
+            .panel_icon_size()
+            .clamp(1, i32::from(Appearance::PANEL_ICON_SIZE_MAX))
+            as u8;
+        icon_slider
+            .adjustment()
+            .set_upper(f64::from(Appearance::max_panel_icon_for_height(height)));
+        if icon_slider.value().round() as u8 != icon {
+            icon_slider.set_value(f64::from(icon));
+        }
+        icon_hint.set_label(&px_hint(icon));
+        let scale = watched.launcher_scale();
+        if scale_slider.value().round() as u8 != scale {
+            scale_slider.set_value(f64::from(scale));
+        }
+        scale_hint.set_label(&percent_hint(scale));
+        syncing.set(false);
     });
     card
+}
+
+/// `38` renders as `38 px`.
+fn px_hint(px: u8) -> String {
+    format!("{px} px")
 }
 
 /// Accent presets, the unrestricted `#RRGGBB` field and the color wheel.
@@ -1873,6 +2017,40 @@ mod tests {
         walk(card.widget().upcast_ref())
     }
 
+    /// Every slider in a card, in append order.
+    fn scales_in(card: &TupaiCard) -> Vec<Scale> {
+        fn walk(widget: &gtk::Widget, found: &mut Vec<Scale>) {
+            if let Some(scale) = widget.downcast_ref::<Scale>() {
+                found.push(scale.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, found);
+                child = current.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        walk(card.widget().upcast_ref(), &mut found);
+        found
+    }
+
+    /// Every button in a card, in append order (preset radios included).
+    fn buttons_in(card: &TupaiCard) -> Vec<Button> {
+        fn walk(widget: &gtk::Widget, found: &mut Vec<Button>) {
+            if let Some(button) = widget.downcast_ref::<Button>() {
+                found.push(button.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, found);
+                child = current.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        walk(card.widget().upcast_ref(), &mut found);
+        found
+    }
+
     fn dropdowns_in(card: &TupaiCard) -> Vec<DropDown> {
         fn walk(widget: &gtk::Widget, found: &mut Vec<DropDown>) {
             if let Some(dropdown) = widget.downcast_ref::<DropDown>() {
@@ -2369,6 +2547,63 @@ mod tests {
         assert!(wallpaper_row.is_visible());
     }
 
+    #[gtk::test]
+    fn panel_sizing_card_previews_live_and_resets() {
+        let isolated = IsolatedTheme::new("panel-sizing");
+        let Some(theme) = isolated.manager() else {
+            return;
+        };
+        theme.set_panel_size(PanelSize::Large);
+        let card = panel_size_card(&theme);
+        let sliders = scales_in(&card);
+        assert_eq!(
+            sliders.len(),
+            3,
+            "height, icon size and launcher scale are independent controls"
+        );
+        let (height, icon, launcher) = (&sliders[0], &sliders[1], &sliders[2]);
+        assert_eq!(height.value().round() as u8, 46);
+        assert_eq!(icon.value().round() as u8, 26);
+        assert_eq!(launcher.value().round() as u8, 100);
+
+        // A slider is a live preview: the manager and the shared file update
+        // before the settings window is reopened.
+        height.set_value(52.0);
+        assert_eq!(theme.panel_height(), 52);
+        icon.set_value(30.0);
+        assert_eq!(theme.panel_icon_size(), 30);
+        launcher.set_value(125.0);
+        assert_eq!(theme.launcher_scale(), 125);
+        let saved = tupai::load_appearance(theme.appearance_path());
+        assert_eq!(saved.panel_height, Some(52));
+        assert_eq!(saved.panel_icon_size, Some(30));
+        assert_eq!(saved.launcher_scale, 125);
+
+        // A preset stays authoritative and the controls follow it.
+        theme.set_panel_size(PanelSize::Compact);
+        assert_eq!(theme.panel_height(), 34);
+        assert_eq!(theme.panel_icon_size(), 20);
+        assert_eq!(height.value().round() as u8, 34);
+        assert_eq!(icon.value().round() as u8, 20);
+
+        // Reset restores the shipped appearance in one click.
+        launcher.set_value(125.0);
+        height.set_value(52.0);
+        icon.set_value(30.0);
+        let reset = buttons_in(&card)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some("Reset Panel & Launcher"))
+            .expect("reset button");
+        reset.emit_clicked();
+        assert_eq!(theme.panel_size(), PanelSize::Standard);
+        assert_eq!(theme.panel_height(), 38);
+        assert_eq!(theme.panel_icon_size(), 22);
+        assert_eq!(theme.launcher_scale(), 100);
+        assert_eq!(height.value().round() as u8, 38);
+        assert_eq!(icon.value().round() as u8, 22);
+        assert_eq!(launcher.value().round() as u8, 100);
+    }
+
     fn scratch_share_dir(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2537,7 +2772,6 @@ mod tests {
 }
 pub(crate) fn desktop(window: &tupai::TupaiWindow, theme: &ThemeManager) -> GtkBox {
     let page = padded();
-    page.append(panel_size_card(theme).widget());
     let c = card("Desktop & clock", None);
     let icons = CheckButton::with_label("Show desktop icons");
     icons.set_active(theme.desktop_icons_enabled());

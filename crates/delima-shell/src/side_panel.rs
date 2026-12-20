@@ -15,9 +15,10 @@ use gtk::{
     Align, Box as GtkBox, Button, Image, Label, Orientation, PolicyType, Scale, ScrolledWindow,
 };
 
+use crate::backends::runtime::Runtime;
 use crate::notifications::{NotificationStore, NotificationsPane};
 use crate::quick_state::QuickState;
-use crate::shell_ui::{glass_box, icon_button, label};
+use crate::shell_ui::{glass_box, icon_button, install_menu_keyboard, label, surface_popover};
 
 /// Fixed width of the right-edge Side Panel, in logical pixels.
 pub(crate) const SIDE_PANEL_WIDTH: i32 = 340;
@@ -273,7 +274,12 @@ fn stop_marquee(inner: &MarqueeInner) {
 /// One background tray app indicator (StatusNotifierItem-compatible descriptor).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrayAppItem {
+    /// Watcher key used for `Activate` / `ContextMenu` and menu events.
     pub id: String,
+    /// Application identity used to find the live toplevel. The watcher key is
+    /// a bus address (`:1.277/StatusNotifierItem`), while the toplevel app id is
+    /// `cz.viceverse.serein`; focusing by the watcher key never matches.
+    pub restore_id: String,
     pub name: String,
     pub icon_name: String,
     /// Resolved icon file (from `IconThemePath` / `IconPixmap`), when the
@@ -289,8 +295,10 @@ type RegistryListeners = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 pub struct TrayAppRegistry {
     items: Rc<RefCell<Vec<TrayAppItem>>>,
     listeners: RegistryListeners,
-    activate: Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>,
-    context_menu: Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>,
+    activate: Rc<RefCell<Option<Rc<dyn Fn(&str, &str)>>>>,
+    restore: Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>,
+    hide_to_tray: Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>,
+    activate_when_hidden: Rc<RefCell<Option<Rc<dyn Fn(&str, &str)>>>>,
 }
 
 impl TrayAppRegistry {
@@ -343,24 +351,65 @@ impl TrayAppRegistry {
     }
 
     /// Installs the callback fired when a tray chip is left-clicked.
-    pub fn set_activate_handler(&self, f: impl Fn(&str) + 'static) {
+    pub fn set_activate_handler(&self, f: impl Fn(&str, &str) + 'static) {
         *self.activate.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// Installs the callback fired when a tray chip is right-clicked.
-    pub fn set_context_menu_handler(&self, f: impl Fn(&str) + 'static) {
-        *self.context_menu.borrow_mut() = Some(Rc::new(f));
+    /// Installs the callback that restores the application window for a chip.
+    ///
+    /// The SNI `Activate` call alone cannot raise a window a client minimized
+    /// itself (Serein is one such item), and the exported menu's `Show`/`Open`
+    /// row has the same limit. The shell answers both by focusing the matching
+    /// compositor window after the application call.
+    pub fn set_restore_handler(&self, f: impl Fn(&str) + 'static) {
+        *self.restore.borrow_mut() = Some(Rc::new(f));
     }
 
-    fn activate(&self, id: &str) {
+    /// Installs the callback for an application's explicit hide-to-tray row.
+    pub fn set_hide_to_tray_handler(&self, f: impl Fn(&str) + 'static) {
+        *self.hide_to_tray.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Installs the callback that completes a quit/close row for a hidden app.
+    pub fn set_activate_when_hidden_handler(&self, f: impl Fn(&str, &str) + 'static) {
+        *self.activate_when_hidden.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Application identity for a watcher key.
+    fn restore_id(&self, key: &str) -> String {
+        self.items
+            .borrow()
+            .iter()
+            .find(|item| item.id == key)
+            .map(|item| item.restore_id.clone())
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    fn activate(&self, key: &str) {
+        let restore_id = self.restore_id(key);
         if let Some(callback) = self.activate.borrow().as_ref().cloned() {
-            callback(id);
+            callback(key, &restore_id);
         }
     }
 
-    fn context_menu(&self, id: &str) {
-        if let Some(callback) = self.context_menu.borrow().as_ref().cloned() {
-            callback(id);
+    fn restore(&self, key: &str) {
+        let restore_id = self.restore_id(key);
+        if let Some(callback) = self.restore.borrow().as_ref().cloned() {
+            callback(&restore_id);
+        }
+    }
+
+    fn hide_to_tray(&self, key: &str) {
+        let restore_id = self.restore_id(key);
+        if let Some(callback) = self.hide_to_tray.borrow().as_ref().cloned() {
+            callback(&restore_id);
+        }
+    }
+
+    fn activate_when_hidden(&self, key: &str) {
+        let restore_id = self.restore_id(key);
+        if let Some(callback) = self.activate_when_hidden.borrow().as_ref().cloned() {
+            callback(key, &restore_id);
         }
     }
 
@@ -408,7 +457,7 @@ impl SidePanel {
 
         // 3. Bottom — Background Tray Apps Slot
         let tray_apps = TrayAppRegistry::new();
-        root.append(&build_background_tray_slot(&tray_apps));
+        root.append(&build_background_tray_slot(&tray_apps, &runtime));
 
         Self { root, tray_apps }
     }
@@ -666,7 +715,10 @@ fn build_media_and_display(
     container
 }
 
-fn build_background_tray_slot(registry: &TrayAppRegistry) -> GtkBox {
+fn build_background_tray_slot(
+    registry: &TrayAppRegistry,
+    runtime: &Rc<Runtime>,
+) -> GtkBox {
     let slot = GtkBox::new(Orientation::Vertical, 6);
     slot.add_css_class("tupai-quick-section");
 
@@ -690,6 +742,7 @@ fn build_background_tray_slot(registry: &TrayAppRegistry) -> GtkBox {
         let items_row = items_row.clone();
         let empty = empty.clone();
         let registry = TrayAppRegistry::clone(registry);
+        let runtime = runtime.clone();
         move |items: &[TrayAppItem]| {
             while let Some(child) = items_row.first_child() {
                 items_row.remove(&child);
@@ -719,10 +772,14 @@ fn build_background_tray_slot(registry: &TrayAppRegistry) -> GtkBox {
                 chip.connect_clicked(move |_| activate.activate(&id));
 
                 let id = item.id.clone();
-                let context_menu = registry.clone();
+                let menu_runtime = runtime.clone();
+                let menu_registry = registry.clone();
+                let anchor = chip.clone();
                 let gesture = gtk::GestureClick::new();
                 gesture.set_button(3);
-                gesture.connect_pressed(move |_, _, _, _| context_menu.context_menu(&id));
+                gesture.connect_pressed(move |_, _, x, y| {
+                    open_tray_menu(&anchor, &id, x, y, &menu_runtime, &menu_registry);
+                });
                 chip.add_controller(gesture);
 
                 items_row.append(&chip);
@@ -740,6 +797,170 @@ fn build_background_tray_slot(registry: &TrayAppRegistry) -> GtkBox {
     slot.append(&empty);
     slot.append(&items_row);
     slot
+}
+
+/// Shows the application-exported menu for a tray chip, or the item's own
+/// `ContextMenu` popup when it has no D-Bus menu.
+fn open_tray_menu(
+    anchor: &Button,
+    key: &str,
+    x: f64,
+    y: f64,
+    runtime: &Rc<Runtime>,
+    registry: &TrayAppRegistry,
+) {
+    let anchor = anchor.clone();
+    let runtime = runtime.clone();
+    let registry = registry.clone();
+    let key = key.to_string();
+    let request_key = key.clone();
+    runtime.clone().request_tray_menu(&request_key, move |menu| {
+        // The item list can change while the menu request is in flight; a chip
+        // that lost its window cannot own a popover anymore.
+        if anchor.root().is_none() {
+            return;
+        }
+        let Some(menu) = menu.filter(|menu| !menu.entries.is_empty()) else {
+            let (root_x, root_y) = root_position(&anchor, x, y);
+            runtime.context_menu_tray_item(&key, root_x, root_y);
+            return;
+        };
+
+        let popover = surface_popover("tupai-context-menu");
+        popover.set_parent(&anchor);
+        // The chip lives on the right edge, so the menu opens inward. GTK
+        // flips the position when the surface leaves no room.
+        popover.set_position(gtk::PositionType::Left);
+
+        let on_action: Rc<dyn Fn(&crate::backends::sni::MenuEntry)> = {
+            let popover = popover.clone();
+            let runtime = runtime.clone();
+            let registry = registry.clone();
+            let key = key.clone();
+            Rc::new(move |entry| {
+                popover.popdown();
+                runtime.tray_menu_event(&key, entry.id, "clicked");
+                if entry.opens_window() {
+                    registry.restore(&key);
+                } else if entry.hides_window() {
+                    registry.hide_to_tray(&key);
+                } else if entry.activates_when_hidden() {
+                    registry.activate_when_hidden(&key);
+                }
+            })
+        };
+        let body = build_tray_menu_body(&menu, on_action);
+        install_menu_keyboard(&popover, &body);
+        popover.set_child(Some(&body));
+        // Anchor to the pointer position inside the tray icon itself so the
+        // menu is visibly attached to the icon that opened it.
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|popover| popover.unparent());
+        tupai::context_menu::present(&popover, &body);
+    });
+}
+
+/// Converts a click position inside `anchor` to shell-root coordinates.
+fn root_position(anchor: &impl IsA<gtk::Widget>, x: f64, y: f64) -> (i32, i32) {
+    let local = || (x.round() as i32, y.round() as i32);
+    let Some(root) = anchor.root() else {
+        return local();
+    };
+    let Some(point) =
+        anchor.compute_point(&root, &gtk::graphene::Point::new(x as f32, y as f32))
+    else {
+        return local();
+    };
+    let mut x = point.x();
+    let mut y = point.y();
+    // The compositor mounts one layer surface per output; applications expect
+    // screen coordinates for their own ContextMenu popup.
+    if let (Some(native), Some(display)) = (anchor.native(), gtk::gdk::Display::default())
+        && let Some(surface) = native.surface()
+        && let Some(monitor) = display.monitor_at_surface(&surface)
+    {
+        let geometry = monitor.geometry();
+        x += geometry.x() as f32;
+        y += geometry.y() as f32;
+    }
+    (x.round() as i32, y.round() as i32)
+}
+
+/// Builds the focusable column of an application-exported tray menu.
+fn build_tray_menu_body(
+    menu: &crate::backends::sni::Menu,
+    on_action: Rc<dyn Fn(&crate::backends::sni::MenuEntry)>,
+) -> GtkBox {
+    let body = tupai::context_menu::body();
+    append_menu_entries(&body, &menu.entries, &on_action);
+    body
+}
+
+fn append_menu_entries(
+    container: &GtkBox,
+    entries: &[crate::backends::sni::MenuEntry],
+    on_action: &Rc<dyn Fn(&crate::backends::sni::MenuEntry)>,
+) {
+    for entry in entries {
+        if !entry.visible {
+            continue;
+        }
+        if entry.separator {
+            container.append(&gtk::Separator::new(Orientation::Horizontal));
+            continue;
+        }
+
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let leading = GtkBox::new(Orientation::Horizontal, 0);
+        leading.set_size_request(16, -1);
+        if let Some(icon_name) = entry.icon_name.as_deref() {
+            let icon = Image::from_icon_name(icon_name);
+            icon.set_pixel_size(16);
+            leading.append(&icon);
+        } else if entry.is_checked() {
+            let icon = Image::from_icon_name("object-select-symbolic");
+            icon.set_pixel_size(16);
+            leading.append(&icon);
+        }
+        row.append(&leading);
+
+        let text = if entry.label.is_empty() {
+            " "
+        } else {
+            entry.label.as_str()
+        };
+        let text = label(text, None);
+        text.set_hexpand(true);
+        row.append(&text);
+        if entry.is_submenu() {
+            row.append(&Image::from_icon_name("go-next-symbolic"));
+        }
+
+        let button = tupai::context_menu::item(&row);
+        button.set_sensitive(entry.enabled);
+        if entry.is_submenu() {
+            let children = entry.children.clone();
+            let submenu = GtkBox::new(Orientation::Vertical, 0);
+            submenu.set_margin_start(16);
+            submenu.set_visible(false);
+            let on_action = on_action.clone();
+            let expanded = Rc::new(Cell::new(false));
+            let submenu_for_click = submenu.clone();
+            button.connect_clicked(move |_| {
+                if !expanded.replace(true) {
+                    append_menu_entries(&submenu_for_click, &children, &on_action);
+                }
+                submenu_for_click.set_visible(!submenu_for_click.is_visible());
+            });
+            container.append(&button);
+            container.append(&submenu);
+        } else {
+            let on_action = on_action.clone();
+            let entry = entry.clone();
+            button.connect_clicked(move |_| on_action(&entry));
+            container.append(&button);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -796,6 +1017,174 @@ mod tests {
         assert!(MARQUEE_MAX_CONTENT_WIDTH < SIDE_PANEL_WIDTH);
     }
 
+    #[gtk::test]
+    fn exported_menu_rows_preserve_labels_state_and_actions() {
+        use crate::backends::sni::{Menu, MenuEntry};
+
+        let _gtk = crate::gtk_test_lock::lock();
+        let row = |id, label: &str, enabled, visible| MenuEntry {
+            id,
+            label: label.into(),
+            enabled,
+            visible,
+            separator: false,
+            toggle_type: None,
+            toggle_state: 0,
+            icon_name: None,
+            children: Vec::new(),
+        };
+        let menu = Menu {
+            key: "serein".into(),
+            entries: vec![
+                row(11, "bknsehan", false, true),
+                MenuEntry {
+                    id: 12,
+                    label: String::new(),
+                    enabled: true,
+                    visible: true,
+                    separator: true,
+                    toggle_type: None,
+                    toggle_state: 0,
+                    icon_name: None,
+                    children: Vec::new(),
+                },
+                row(13, "Show Serein", true, true),
+                row(14, "Hidden", true, false),
+                MenuEntry {
+                    id: 16,
+                    label: "Mute".into(),
+                    enabled: true,
+                    visible: true,
+                    separator: false,
+                    toggle_type: Some("checkmark".into()),
+                    toggle_state: 1,
+                    icon_name: None,
+                    children: Vec::new(),
+                },
+            ],
+        };
+
+        let clicked = Rc::new(Cell::new(0));
+        let opens = Rc::new(Cell::new(false));
+        let action = clicked.clone();
+        let opens_action = opens.clone();
+        let body = build_tray_menu_body(
+            &menu,
+            Rc::new(move |entry| {
+                action.set(entry.id);
+                opens_action.set(entry.opens_window());
+            }),
+        );
+        let body: gtk::Widget = body.upcast();
+
+        let buttons = descendant_buttons(&body);
+        assert_eq!(buttons.len(), 3, "separator and hidden rows are not rows");
+        let disabled = buttons
+            .iter()
+            .find(|button| button_text(button).as_deref() == Some("bknsehan"))
+            .expect("disabled row");
+        assert!(!disabled.is_sensitive());
+
+        assert!(
+            buttons
+                .iter()
+                .all(|button| button_text(button).as_deref() != Some("Hidden")),
+            "visible=false rows must not be rendered"
+        );
+        assert_eq!(descendant_separators(&body), 1);
+
+        let mute = buttons
+            .iter()
+            .find(|button| button_text(button).as_deref() == Some("Mute"))
+            .expect("toggle row");
+        assert!(
+            descendant_icons(mute.upcast_ref())
+                .iter()
+                .any(|name| name == "object-select-symbolic"),
+            "a checked toggle must paint the check indicator"
+        );
+
+        let show = buttons
+            .iter()
+            .find(|button| button_text(button).as_deref() == Some("Show Serein"))
+            .expect("action row");
+        show.emit_clicked();
+        assert_eq!(clicked.get(), 13);
+        assert!(opens.get(), "Show Serein must restore the window");
+
+        mute.emit_clicked();
+        assert_eq!(clicked.get(), 16);
+        assert!(!opens.get(), "Mute is a state row, not a reveal action");
+    }
+
+    fn descendant_buttons(widget: &gtk::Widget) -> Vec<Button> {
+        let mut out = Vec::new();
+        collect_widgets(widget, &mut |child| {
+            if let Ok(button) = child.clone().downcast::<Button>() {
+                out.push(button);
+            }
+        });
+        out
+    }
+
+    fn descriptor(widget: &gtk::Widget, found: &mut Option<String>) {
+        if let Ok(label) = widget.clone().downcast::<Label>() {
+            *found = Some(label.text().to_string());
+        }
+        let children = widget.observe_children();
+        for index in 0..children.n_items() {
+            if let Some(child) = children.item(index)
+                && let Ok(child) = child.downcast::<gtk::Widget>()
+            {
+                descriptor(&child, found);
+            }
+        }
+    }
+
+    fn text_of(widget: &gtk::Widget) -> Option<String> {
+        let mut found = None;
+        descriptor(widget, &mut found);
+        found
+    }
+
+    fn button_text(button: &Button) -> Option<String> {
+        button.child().and_then(|child| text_of(&child))
+    }
+
+    fn collect_widgets(widget: &gtk::Widget, visit: &mut impl FnMut(&gtk::Widget)) {
+        visit(widget);
+        let children = widget.observe_children();
+        for index in 0..children.n_items() {
+            if let Some(child) = children.item(index)
+                && let Ok(child) = child.downcast::<gtk::Widget>()
+            {
+                collect_widgets(&child, visit);
+            }
+        }
+    }
+
+    fn descendant_separators(widget: &gtk::Widget) -> usize {
+        let mut count = 0;
+        collect_widgets(widget, &mut |child| {
+            if child.is::<gtk::Separator>() {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    fn descendant_icons(widget: &gtk::Widget) -> Vec<String> {
+        let mut names = Vec::new();
+        collect_widgets(widget, &mut |child| {
+            if let Some(image) = child.downcast_ref::<Image>()
+                && let Some(name) = image.icon_name()
+            {
+                names.push(name.to_string());
+            }
+        });
+        names
+    }
+
     #[test]
     fn tray_app_registry_upserts_and_removes_cleanly() {
         let reg = TrayAppRegistry::new();
@@ -807,6 +1196,7 @@ mod tests {
 
         let steam = TrayAppItem {
             id: "steam".into(),
+            restore_id: "steam".into(),
             name: "Steam".into(),
             icon_name: "applications-games-symbolic".into(),
             icon_path: None,
@@ -815,6 +1205,17 @@ mod tests {
         assert_eq!(reg.snapshot(), vec![steam.clone()]);
         assert_eq!(hits.get(), 1);
 
+        let activation = Rc::new(RefCell::new(None));
+        let seen = activation.clone();
+        reg.set_activate_handler(move |key, restore_id| {
+            *seen.borrow_mut() = Some((key.to_string(), restore_id.to_string()));
+        });
+        reg.activate("steam");
+        assert_eq!(
+            *activation.borrow(),
+            Some(("steam".to_string(), "steam".to_string()))
+        );
+
         // No-op upsert does not notify.
         reg.upsert(steam);
         assert_eq!(hits.get(), 1);
@@ -822,5 +1223,42 @@ mod tests {
         reg.remove("steam");
         assert!(reg.snapshot().is_empty());
         assert_eq!(hits.get(), 2);
+    }
+
+    #[test]
+    fn tray_registry_dispatches_hide_and_lifecycle_intents() {
+        let reg = TrayAppRegistry::new();
+        reg.upsert(TrayAppItem {
+            id: ":1.42/StatusNotifierItem".into(),
+            restore_id: "cz.viceverse.serein".into(),
+            name: "Serein".into(),
+            icon_name: "serein".into(),
+            icon_path: None,
+        });
+
+        let hidden = Rc::new(RefCell::new(None));
+        let sink = hidden.clone();
+        reg.set_hide_to_tray_handler(move |restore_id| {
+            *sink.borrow_mut() = Some(restore_id.to_string());
+        });
+        reg.hide_to_tray(":1.42/StatusNotifierItem");
+        assert_eq!(
+            hidden.borrow().as_deref(),
+            Some("cz.viceverse.serein")
+        );
+
+        let activated = Rc::new(RefCell::new(None));
+        let sink = activated.clone();
+        reg.set_activate_when_hidden_handler(move |key, restore_id| {
+            *sink.borrow_mut() = Some((key.to_string(), restore_id.to_string()));
+        });
+        reg.activate_when_hidden(":1.42/StatusNotifierItem");
+        assert_eq!(
+            activated.borrow().as_ref(),
+            Some(&(
+                ":1.42/StatusNotifierItem".to_string(),
+                "cz.viceverse.serein".to_string()
+            ))
+        );
     }
 }

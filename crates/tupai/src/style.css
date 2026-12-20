@@ -711,6 +711,15 @@ scale > trough > slider:focus-visible {
   outline-offset: 2px;
 }
 
+/* The stock themes also draw their own accent ring while the scale is
+ * keyboard-focused: Default rings the trough, libadwaita rings the knob. With
+ * a custom accent those inherited rings stay stock blue, so both are cleared;
+ * the ring on the scale above is the only one. */
+scale:focus:focus-visible > trough,
+scale:focus:focus-visible > trough > slider {
+  outline: none;
+}
+
 /* Compound buttons delegate focus to their inner button. Dropdown and
  * combobox buttons declare their own ring with the rest of their surface
  * tokens below. */
@@ -776,9 +785,19 @@ searchentry:focus-within,
   outline-offset: 0;
   box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
 }
+/* Filled slider track.
+ *
+ * The stock themes paint their own accent on this node as a 1px border
+ * (GTK's Default theme does it in both of its scheme variants). Only the
+ * background was overridden before, so after a custom accent was picked the
+ * fill kept a thin stock-blue rim in both schemes. The fill is a solid
+ * capsule: clear the inherited border and gradient so exactly one accent
+ * remains. */
 scale > trough > highlight,
 scale > trough > fill {
   background-color: @cr_accent;
+  background-image: none;
+  border: none;
   border-radius: 999px;
 }
 scale > trough > slider {

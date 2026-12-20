@@ -6,6 +6,7 @@
 //! without tearing down or recreating the layer surface.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -53,10 +54,6 @@ pub struct BatteryInfo {
     pub charge_limit: Option<u8>,
 }
 
-/// Slot holding the clipboard list renderer, so a row's own button can rebuild
-/// the list it lives in.
-type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-
 /// Reusable compact tray popover switching pages via a single `GtkStack`.
 pub struct TrayPopover {
     root: GtkBox,
@@ -75,9 +72,9 @@ pub struct TrayPopover {
     calendar_clock: Rc<CalendarClock>,
     /// Re-renders the clipboard list from the model.
     clipboard_refresh: Rc<dyn Fn()>,
-    /// Clipboard rows, so the picker can take keyboard focus and move the
-    /// selection with Up/Down and activate with Enter.
-    clipboard_list: gtk::ListBox,
+    /// Fixed two-tab clipboard view, so the picker can take keyboard focus,
+    /// move the selection with Up/Down, and keep its History/Saved rows live.
+    clipboard_page: Rc<ClipboardPage>,
 }
 
 impl TrayPopover {
@@ -116,7 +113,7 @@ impl TrayPopover {
         let (audio_page, audio_refresh) =
             build_audio_page(quick.clone(), runtime.clone(), on_settings, on_cue);
         let (power_page, power_refresh) = build_power_page(quick, runtime);
-        let (clipboard_page, clipboard_refresh, clipboard_list) =
+        let (clipboard_page_widget, clipboard_refresh, clipboard_page) =
             build_clipboard_page(clipboard.clone(), on_copy);
 
         stack.add_named(&calendar_page, Some(PAGE_CALENDAR));
@@ -124,7 +121,7 @@ impl TrayPopover {
         stack.add_named(&bluetooth_page, Some(PAGE_BLUETOOTH));
         stack.add_named(&audio_page, Some(PAGE_AUDIO));
         stack.add_named(&power_page, Some(PAGE_POWER));
-        stack.add_named(&clipboard_page, Some(PAGE_CLIPBOARD));
+        stack.add_named(&clipboard_page_widget, Some(PAGE_CLIPBOARD));
         stack.set_visible_child_name(PAGE_WIFI);
 
         root.append(&stack);
@@ -139,7 +136,7 @@ impl TrayPopover {
             calendar_refresh,
             calendar_clock,
             clipboard_refresh,
-            clipboard_list,
+            clipboard_page,
         }
     }
 
@@ -148,12 +145,7 @@ impl TrayPopover {
     /// Called whenever the page is shown, in both the preview and the native
     /// mount, so `Escape`/Up/Down/Enter work without a first click.
     pub fn focus_clipboard(&self) {
-        self.clipboard_list.grab_focus();
-        if self.clipboard_list.selected_row().is_none()
-            && let Some(first) = self.clipboard_list.row_at_index(0)
-        {
-            self.clipboard_list.select_row(Some(&first));
-        }
+        self.clipboard_page.focus();
     }
 
     /// Re-renders the Clipboard page from the model.
@@ -1446,18 +1438,67 @@ fn build_power_page(quick: QuickState, runtime: Rc<Runtime>) -> (GtkBox, Rc<dyn 
 // Clipboard History Page
 // ---------------------------------------------------------------------------
 
-/// Builds the Clipboard History list and its refresh hook.
+/// Fixed width of the two-tab clipboard picker.
+const CLIPBOARD_PANEL_WIDTH: i32 = 360;
+/// Fixed height of the two-tab clipboard picker. The list scrolls inside it.
+const CLIPBOARD_PANEL_HEIGHT: i32 = 420;
+
+/// Which durable/session list a row belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardMode {
+    History,
+    Saved,
+}
+
+impl ClipboardMode {
+    fn page_name(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Saved => "saved",
+        }
+    }
+}
+
+/// One live clipboard row, keyed by the entry's stable id.
+struct ClipboardRow {
+    id: u64,
+    row: gtk::ListBoxRow,
+    preview: gtk::Label,
+    meta: gtk::Label,
+    save: Button,
+}
+
+/// One fixed-height list inside the clipboard picker.
+struct ClipboardList {
+    mode: ClipboardMode,
+    store: Rc<RefCell<ClipboardStore>>,
+    list: gtk::ListBox,
+    empty: gtk::Label,
+    on_copy: Rc<dyn Fn(&str)>,
+    on_change: RefCell<Option<Rc<dyn Fn()>>>,
+    rows: RefCell<HashMap<u64, ClipboardRow>>,
+}
+
+/// Stateful controller for the fixed-size History/Saved clipboard panel.
 ///
-/// Rows are `GtkListBoxRow`s, so Up/Down move the selection and Enter activates
-/// it without key handling of our own. Pin and delete are separate buttons whose
-/// clicks never reach the row, so tidying the list can never paste.
+/// Rows are reconciled by stable entry id and removed immediately, so the
+/// viewport, header and tabs never move when an entry is added or deleted.
+struct ClipboardPage {
+    store: Rc<RefCell<ClipboardStore>>,
+    stack: Stack,
+    clear: Button,
+    history: Rc<ClipboardList>,
+    saved: Rc<ClipboardList>,
+}
+
+/// Builds the two-tab clipboard picker and its refresh/focus handle.
 fn build_clipboard_page(
     store: Rc<RefCell<ClipboardStore>>,
     on_copy: impl Fn(&str) + 'static,
-) -> (GtkBox, Rc<dyn Fn()>, gtk::ListBox) {
-    let page = GtkBox::new(Orientation::Vertical, 10);
-    page.add_css_class("tupai-tray-page");
-    page.set_size_request(340, -1);
+) -> (GtkBox, Rc<dyn Fn()>, Rc<ClipboardPage>) {
+    let page_widget = GtkBox::new(Orientation::Vertical, 8);
+    page_widget.add_css_class("tupai-tray-page");
+    page_widget.set_size_request(CLIPBOARD_PANEL_WIDTH, CLIPBOARD_PANEL_HEIGHT);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
     header.append(&Image::from_icon_name("edit-paste-symbolic"));
@@ -1465,195 +1506,538 @@ fn build_clipboard_page(
     title.set_hexpand(true);
     let clear = Button::with_label("Clear");
     clear.add_css_class("tupai-flat");
-    clear.set_tooltip_text(Some("Clear unpinned entries"));
+    clear.set_tooltip_text(Some("Clear unsaved history"));
     header.append(&title);
     header.append(&clear);
 
+    let copy_callback: Rc<dyn Fn(&str)> = Rc::new(on_copy);
+    let (history_widget, history) = build_clipboard_list(
+        ClipboardMode::History,
+        store.clone(),
+        Rc::clone(&copy_callback),
+    );
+    let (saved_widget, saved) = build_clipboard_list(
+        ClipboardMode::Saved,
+        store.clone(),
+        copy_callback,
+    );
+
+    let stack = Stack::new();
+    stack.set_transition_type(StackTransitionType::None);
+    stack.set_hhomogeneous(true);
+    stack.set_vhomogeneous(true);
+    stack.set_vexpand(true);
+    stack.add_titled(&history_widget, Some(ClipboardMode::History.page_name()), "History");
+    stack.add_titled(&saved_widget, Some(ClipboardMode::Saved.page_name()), "Saved");
+
+    let switcher = gtk::StackSwitcher::new();
+    switcher.set_stack(Some(&stack));
+    switcher.set_halign(Align::Start);
+    switcher.add_css_class("tupai-clipboard-tabs");
+
+    page_widget.append(&header);
+    page_widget.append(&switcher);
+    page_widget.append(&stack);
+
+    let page = Rc::new(ClipboardPage {
+        store: store.clone(),
+        stack: stack.clone(),
+        clear: clear.clone(),
+        history: Rc::clone(&history),
+        saved: Rc::clone(&saved),
+    });
+
+    let refresh: Rc<dyn Fn()> = {
+        let page = Rc::downgrade(&page);
+        Rc::new(move || {
+            if let Some(page) = page.upgrade() {
+                page.refresh();
+            }
+        })
+    };
+    *history.on_change.borrow_mut() = Some(refresh.clone());
+    *saved.on_change.borrow_mut() = Some(refresh.clone());
+
+    {
+        let page = Rc::downgrade(&page);
+        clear.connect_clicked(move |_| {
+            let Some(page) = page.upgrade() else {
+                return;
+            };
+            page.store.borrow_mut().clear_unpinned();
+            page.refresh();
+        });
+    }
+    {
+        let page = Rc::downgrade(&page);
+        stack.connect_visible_child_name_notify(move |_| {
+            if let Some(page) = page.upgrade() {
+                page.sync_tab_chrome();
+                page.focus();
+            }
+        });
+    }
+
+    page.refresh();
+    (page_widget, refresh, page)
+}
+
+fn build_clipboard_list(
+    mode: ClipboardMode,
+    store: Rc<RefCell<ClipboardStore>>,
+    on_copy: Rc<dyn Fn(&str)>,
+) -> (GtkBox, Rc<ClipboardList>) {
     let list = gtk::ListBox::new();
     list.add_css_class("tupai-clipboard-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
+    list.set_vexpand(true);
 
-    let empty = label("Nothing copied yet", Some("tupai-caption"));
-    empty.add_css_class("tupai-clipboard-empty");
-    empty.set_halign(Align::Center);
-    empty.set_margin_top(12);
-    empty.set_margin_bottom(12);
-
-    let scroller = gtk::ScrolledWindow::new();
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_max_content_height(400);
-    scroller.set_propagate_natural_height(true);
-    scroller.set_child(Some(&list));
-
-    page.append(&header);
-    page.append(&empty);
-    page.append(&scroller);
-
-    let on_copy: Rc<dyn Fn(&str)> = Rc::new(on_copy);
-    // Rows call back into the renderer after a pin/delete, so the renderer has
-    // to exist before them; the slot keeps that reference indirect.
-    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
-
-    let refresh: Rc<dyn Fn()> = {
-        let list = list.clone();
-        let empty = empty.clone();
-        let clear = clear.clone();
-        let store = store.clone();
-        let on_copy = on_copy.clone();
-        let refresh_slot = refresh_slot.clone();
-        Rc::new(move || {
-            let (entries, unpinned, is_empty) = {
-                let store = store.borrow();
-                (
-                    store.entries().to_vec(),
-                    store.unpinned_len(),
-                    store.is_empty(),
-                )
-            };
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
-            empty.set_visible(is_empty);
-            clear.set_sensitive(unpinned > 0);
-            for entry in &entries {
-                list.append(&build_clipboard_row(
-                    entry,
-                    &store,
-                    &list,
-                    &on_copy,
-                    &refresh_slot,
-                ));
-            }
-        })
-    };
-    *refresh_slot.borrow_mut() = Some(refresh.clone());
-
-    // Enter (or a double click) on the selected row sends its text.
-    {
-        let store = store.clone();
-        let on_copy = on_copy.clone();
-        list.connect_row_activated(move |_, row| {
-            let text = store
-                .borrow()
-                .entries()
-                .get(row.index() as usize)
-                .map(|entry| entry.text.clone());
-            if let Some(text) = text {
-                on_copy(&text);
-            }
-        });
-    }
-    {
-        let store = store.clone();
-        let refresh = refresh.clone();
-        clear.connect_clicked(move |_| {
-            store.borrow_mut().clear_unpinned();
-            refresh();
-        });
-    }
-
-    (page, refresh, list)
-}
-
-/// One clipboard history row: preview, pin toggle, delete.
-fn build_clipboard_row(
-    entry: &clipboard::ClipboardEntry,
-    store: &Rc<RefCell<ClipboardStore>>,
-    list: &gtk::ListBox,
-    on_copy: &Rc<dyn Fn(&str)>,
-    refresh: &RefreshSlot,
-) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("tupai-clipboard-row");
-    let content = GtkBox::new(Orientation::Horizontal, 8);
-    content.set_margin_top(2);
-    content.set_margin_bottom(2);
-
-    let labels = GtkBox::new(Orientation::Vertical, 2);
-    labels.set_hexpand(true);
-    let preview_label = label(&clipboard::preview(&entry.text), None);
-    preview_label.add_css_class("tupai-clipboard-preview");
-    preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let meta = label(
-        &format!(
-            "{} {} · {} chars",
-            entry.text.lines().count().max(1),
-            if entry.text.lines().count() == 1 {
-                "line"
-            } else {
-                "lines"
-            },
-            entry.text.chars().count()
-        ),
+    let empty = label(
+        if mode == ClipboardMode::History {
+            "Nothing copied this session"
+        } else {
+            "No saved snippets yet"
+        },
         Some("tupai-caption"),
     );
-    labels.append(&preview_label);
-    labels.append(&meta);
+    empty.add_css_class("tupai-clipboard-empty");
+    empty.set_halign(Align::Center);
+    empty.set_valign(Align::Center);
+    empty.set_can_target(false);
 
-    let pin = icon_button(
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    scroller.set_propagate_natural_height(false);
+    scroller.set_propagate_natural_width(false);
+    scroller.set_child(Some(&list));
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&scroller));
+    overlay.add_overlay(&empty);
+
+    let root = GtkBox::new(Orientation::Vertical, 0);
+    root.set_vexpand(true);
+    root.append(&overlay);
+
+    let list_state = Rc::new(ClipboardList {
+        mode,
+        store,
+        list: list.clone(),
+        empty,
+        on_copy,
+        on_change: RefCell::new(None),
+        rows: RefCell::new(HashMap::new()),
+    });
+
+    {
+        let weak = Rc::downgrade(&list_state);
+        list.connect_row_activated(move |_, row| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let Some(id) = state.row_id_for_row(row) else {
+                return;
+            };
+            if let Some(text) = state.text_for(id) {
+                (state.on_copy)(&text);
+            }
+        });
+    }
+
+    (root, list_state)
+}
+
+impl ClipboardPage {
+    fn refresh(self: &Rc<Self>) {
+        self.history.refresh();
+        self.saved.refresh();
+        self.sync_tab_chrome();
+    }
+
+    fn sync_tab_chrome(&self) {
+        match self.active_mode() {
+            ClipboardMode::History => {
+                self.clear.set_opacity(1.0);
+                self.clear.set_can_target(true);
+                self.clear.set_sensitive(self.store.borrow().unpinned_len() > 0);
+            }
+            ClipboardMode::Saved => {
+                // Keep the header's geometry; Saved has no Clear action.
+                self.clear.set_opacity(0.0);
+                self.clear.set_can_target(false);
+                self.clear.set_sensitive(false);
+            }
+        }
+    }
+
+    fn active_mode(&self) -> ClipboardMode {
+        match self.stack.visible_child_name().as_deref() {
+            Some("saved") => ClipboardMode::Saved,
+            _ => ClipboardMode::History,
+        }
+    }
+
+    fn active_list(&self) -> &Rc<ClipboardList> {
+        match self.active_mode() {
+            ClipboardMode::History => &self.history,
+            ClipboardMode::Saved => &self.saved,
+        }
+    }
+
+    fn focus(&self) {
+        self.active_list().focus();
+    }
+}
+
+impl ClipboardList {
+    fn entries(&self) -> Vec<clipboard::ClipboardEntry> {
+        let store = self.store.borrow();
+        match self.mode {
+            ClipboardMode::History => store.entries().to_vec(),
+            ClipboardMode::Saved => store.saved().to_vec(),
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(refresh) = self.on_change.borrow().as_ref() {
+            refresh();
+        }
+    }
+
+    fn text_for(&self, id: u64) -> Option<String> {
+        self.entries()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.text)
+    }
+
+    fn focus(&self) {
+        self.list.grab_focus();
+        if self.list.selected_row().is_none()
+            && let Some(first) = self.list.row_at_index(0)
+        {
+            self.list.select_row(Some(&first));
+        }
+    }
+
+    /// Reconciles the visible rows with this list's model by stable entry id.
+    fn refresh(self: &Rc<Self>) {
+        let entries = self.entries();
+        let entry_ids: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
+
+        let focus_widget = self
+            .list
+            .root()
+            .and_then(|root| root.downcast::<gtk::Window>().ok())
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        let focus_inside = focus_widget
+            .as_ref()
+            .is_some_and(|widget| widget_is_within(widget, self.list.upcast_ref()));
+        let focused_id = focus_widget
+            .as_ref()
+            .and_then(|widget| self.row_id_containing(widget));
+        let selected_id = self
+            .list
+            .selected_row()
+            .and_then(|row| self.row_id_for_row(&row));
+        let old_order = self.visual_ids();
+        let selected_index = selected_id
+            .and_then(|id| old_order.iter().position(|candidate| *candidate == id));
+
+        for entry in &entries {
+            let existing = self.rows.borrow().get(&entry.id).is_some();
+            if existing {
+                if let Some(row) = self.rows.borrow().get(&entry.id) {
+                    Self::apply_entry(row, entry, self.mode);
+                }
+            } else {
+                let row = self.build_row(entry);
+                self.rows.borrow_mut().insert(entry.id, row);
+            }
+        }
+
+        // Deleting is immediate: no revealer and no delayed removal pass.
+        let stale_ids: Vec<u64> = self
+            .rows
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|id| !entry_ids.contains(id))
+            .collect();
+        for id in stale_ids {
+            self.remove_row_now(id);
+        }
+
+        for (index, id) in entry_ids.iter().enumerate() {
+            let Some(row) = self.rows.borrow().get(id).map(|row| row.row.clone()) else {
+                continue;
+            };
+            if row.parent().is_some() {
+                if row.index() != index as i32 {
+                    self.list.remove(&row);
+                    self.list.insert(&row, index as i32);
+                }
+            } else {
+                self.list.insert(&row, index as i32);
+            }
+        }
+
+        let empty_visible = entries.is_empty();
+        if self.empty.is_visible() != empty_visible {
+            self.empty.set_visible(empty_visible);
+        }
+
+        let target_selected = selected_id
+            .filter(|id| entry_ids.contains(id))
+            .or_else(|| {
+                if entry_ids.is_empty() {
+                    None
+                } else {
+                    Some(entry_ids[selected_index.unwrap_or(0).min(entry_ids.len() - 1)])
+                }
+            })
+            .or_else(|| {
+                if selected_id.is_none() && focus_inside {
+                    entry_ids.first().copied()
+                } else {
+                    None
+                }
+            });
+        match target_selected.and_then(|id| self.rows.borrow().get(&id).map(|row| row.row.clone())) {
+            Some(row) => {
+                if self.list.selected_row().as_ref() != Some(&row) {
+                    self.list.select_row(Some(&row));
+                }
+            }
+            None if entry_ids.is_empty() => {
+                if self.list.selected_row().is_some() {
+                    self.list.select_row(None::<&gtk::ListBoxRow>);
+                }
+            }
+            None => {}
+        }
+
+        if focus_inside && focused_id.is_some_and(|id| !entry_ids.contains(&id)) {
+            self.focus();
+        }
+    }
+
+    fn build_row(self: &Rc<Self>, entry: &clipboard::ClipboardEntry) -> ClipboardRow {
+        let row = gtk::ListBoxRow::new();
+        row.add_css_class("tupai-clipboard-row");
+        let content = GtkBox::new(Orientation::Horizontal, 8);
+        content.set_margin_top(2);
+        content.set_margin_bottom(2);
+
+        let labels = GtkBox::new(Orientation::Vertical, 2);
+        labels.set_hexpand(true);
+        let preview_label = label(&clipboard::preview(&entry.text), None);
+        preview_label.add_css_class("tupai-clipboard-preview");
+        preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let meta = label(&clipboard_meta(&entry.text), Some("tupai-caption"));
+        labels.append(&preview_label);
+        labels.append(&meta);
+
+        let save = icon_button(
+            if entry.pinned {
+                "starred-symbolic"
+            } else {
+                "non-starred-symbolic"
+            },
+            match self.mode {
+                ClipboardMode::History if entry.pinned => "Remove from Saved",
+                ClipboardMode::History => "Save",
+                ClipboardMode::Saved => "Remove from Saved",
+            },
+        );
+        save.add_css_class("tupai-flat");
         if entry.pinned {
+            save.add_css_class("tupai-clipboard-pinned");
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let id = entry.id;
+            save.connect_clicked(move |_| {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                match state.mode {
+                    ClipboardMode::History => state.store.borrow_mut().toggle_pin(id),
+                    ClipboardMode::Saved => {
+                        state.store.borrow_mut().remove_saved(id);
+                    }
+                }
+                state.changed();
+            });
+        }
+
+        let delete = icon_button("user-trash-symbolic", "Delete");
+        delete.add_css_class("tupai-flat");
+        {
+            let weak = Rc::downgrade(self);
+            let id = entry.id;
+            delete.connect_clicked(move |_| {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                match state.mode {
+                    ClipboardMode::History => {
+                        state.store.borrow_mut().remove(id);
+                    }
+                    ClipboardMode::Saved => {
+                        state.store.borrow_mut().remove_saved(id);
+                    }
+                }
+                state.changed();
+            });
+        }
+
+        // A single click on the text area copies this entry, looked up by
+        // stable id so reordered rows can never send another entry's text.
+        {
+            let weak = Rc::downgrade(self);
+            let id = entry.id;
+            let click = gtk::GestureClick::new();
+            click.set_button(gtk::gdk::BUTTON_PRIMARY);
+            click.set_propagation_phase(gtk::PropagationPhase::Bubble);
+            let labels_weak = labels.downgrade();
+            click.connect_released(move |_, _, _, _| {
+                if labels_weak.upgrade().is_none() {
+                    return;
+                }
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(text) = state.text_for(id) {
+                    (state.on_copy)(&text);
+                }
+            });
+            labels.add_controller(click);
+        }
+
+        content.append(&labels);
+        content.append(&save);
+        content.append(&delete);
+        row.set_child(Some(&content));
+
+        ClipboardRow {
+            id: entry.id,
+            row,
+            preview: preview_label,
+            meta,
+            save,
+        }
+    }
+
+    fn apply_entry(row: &ClipboardRow, entry: &clipboard::ClipboardEntry, mode: ClipboardMode) {
+        let preview = clipboard::preview(&entry.text);
+        if row.preview.text() != preview {
+            row.preview.set_text(&preview);
+        }
+        let meta = clipboard_meta(&entry.text);
+        if row.meta.text() != meta {
+            row.meta.set_text(&meta);
+        }
+        let saved = mode == ClipboardMode::Saved || entry.pinned;
+        let icon = if saved {
             "starred-symbolic"
         } else {
             "non-starred-symbolic"
+        };
+        if row.save.icon_name().as_deref() != Some(icon) {
+            row.save.set_icon_name(icon);
+        }
+        let tooltip = match mode {
+            ClipboardMode::History if saved => "Remove from Saved",
+            ClipboardMode::History => "Save",
+            ClipboardMode::Saved => "Remove from Saved",
+        };
+        if row.save.tooltip_text().as_deref() != Some(tooltip) {
+            row.save.set_tooltip_text(Some(tooltip));
+            row.save
+                .update_property(&[gtk::accessible::Property::Label(tooltip)]);
+        }
+        if saved != row.save.has_css_class("tupai-clipboard-pinned") {
+            if saved {
+                row.save.add_css_class("tupai-clipboard-pinned");
+            } else {
+                row.save.remove_css_class("tupai-clipboard-pinned");
+            }
+        }
+    }
+
+    fn visual_ids(&self) -> Vec<u64> {
+        let rows = self.rows.borrow();
+        let mut ids = Vec::new();
+        let mut index = 0;
+        while let Some(widget) = self.list.row_at_index(index) {
+            if let Some(row) = rows
+                .values()
+                .find(|row| row.row.as_ptr() == widget.as_ptr())
+            {
+                ids.push(row.id);
+            }
+            index += 1;
+        }
+        ids
+    }
+
+    fn row_id_for_row(&self, target: &gtk::ListBoxRow) -> Option<u64> {
+        self.rows
+            .borrow()
+            .values()
+            .find(|row| row.row.as_ptr() == target.as_ptr())
+            .map(|row| row.id)
+    }
+
+    fn row_id_containing(&self, widget: &gtk::Widget) -> Option<u64> {
+        let rows = self.rows.borrow();
+        let mut current = Some(widget.clone());
+        while let Some(widget) = current {
+            if let Some(row) = rows.values().find(|row| {
+                row.row.clone().upcast::<gtk::Widget>().as_ptr() == widget.as_ptr()
+            }) {
+                return Some(row.id);
+            }
+            current = widget.parent();
+        }
+        None
+    }
+
+    fn remove_row_now(&self, id: u64) {
+        let removed = self.rows.borrow_mut().remove(&id);
+        if let Some(row) = removed
+            && row.row.parent().is_some()
+        {
+            self.list.remove(&row.row);
+        }
+    }
+}
+
+fn clipboard_meta(text: &str) -> String {
+    format!(
+        "{} {} · {} chars",
+        text.lines().count().max(1),
+        if text.lines().count() == 1 {
+            "line"
+        } else {
+            "lines"
         },
-        if entry.pinned { "Unpin" } else { "Pin" },
-    );
-    pin.add_css_class("tupai-flat");
-    if entry.pinned {
-        pin.add_css_class("tupai-clipboard-pinned");
-    }
-    {
-        let store = store.clone();
-        let id = entry.id;
-        let refresh = refresh.clone();
-        pin.connect_clicked(move |_| {
-            store.borrow_mut().toggle_pin(id);
-            if let Some(refresh) = refresh.borrow().as_ref() {
-                refresh();
-            }
-        });
-    }
+        text.chars().count()
+    )
+}
 
-    let delete = icon_button("user-trash-symbolic", "Delete");
-    delete.add_css_class("tupai-flat");
-    {
-        let store = store.clone();
-        let id = entry.id;
-        let refresh = refresh.clone();
-        delete.connect_clicked(move |_| {
-            store.borrow_mut().remove(id);
-            if let Some(refresh) = refresh.borrow().as_ref() {
-                refresh();
-            }
-        });
+fn widget_is_within(widget: &gtk::Widget, ancestor: &gtk::Widget) -> bool {
+    let mut current = Some(widget.clone());
+    while let Some(widget) = current {
+        if widget.as_ptr() == ancestor.as_ptr() {
+            return true;
+        }
+        current = widget.parent();
     }
-
-    // A single click on the entry means "paste this": the popover closes as
-    // the text goes out, so a second click on the same row is not expected.
-    {
-        let on_copy = on_copy.clone();
-        let text = entry.text.clone();
-        let click = gtk::GestureClick::new();
-        click.set_button(gtk::gdk::BUTTON_PRIMARY);
-        click.set_propagation_phase(gtk::PropagationPhase::Bubble);
-        let labels_weak = labels.downgrade();
-        click.connect_released(move |_, _, _, _| {
-            // Only a click on the text area pastes; the buttons handle their
-            // own presses and never bubble up to a copy.
-            if labels_weak.upgrade().is_some() {
-                on_copy(&text);
-            }
-        });
-        labels.add_controller(click);
-    }
-
-    content.append(&labels);
-    content.append(&pin);
-    content.append(&delete);
-    row.set_child(Some(&content));
-    let _ = list;
-    row
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1942,4 +2326,243 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+    fn find_button(root: &gtk::Widget, tooltip: &str) -> Option<Button> {
+        let mut stack = vec![root.clone()];
+        while let Some(widget) = stack.pop() {
+            if let Ok(button) = widget.clone().downcast::<Button>()
+                && button.tooltip_text().as_deref() == Some(tooltip)
+            {
+                return Some(button);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                stack.push(current);
+            }
+        }
+        None
+    }
+
+    fn pump_ui(millis: u64) {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                let _ = context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn row_count(list: &gtk::ListBox) -> usize {
+        (0..)
+            .take_while(|index| list.row_at_index(*index).is_some())
+            .count()
+    }
+
+    fn scroller_for(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+        let mut current = widget.parent();
+        while let Some(widget) = current {
+            if let Ok(scroller) = widget.clone().downcast::<gtk::ScrolledWindow>() {
+                return Some(scroller);
+            }
+            current = widget.parent();
+        }
+        None
+    }
+
+    #[gtk::test]
+    fn clipboard_panel_is_fixed_two_tab_and_deletes_immediately() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let store = Rc::new(RefCell::new(ClipboardStore::new()));
+        store.borrow_mut().record("newest", 30);
+        store.borrow_mut().record("middle", 20);
+        store.borrow_mut().record("oldest", 10);
+        let ids: Vec<u64> = store
+            .borrow()
+            .entries()
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
+        assert_eq!(page_widget.width_request(), CLIPBOARD_PANEL_WIDTH);
+        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+
+        let window = gtk::Window::new();
+        window.set_child(Some(&page_widget));
+        window.present();
+        gtk::test_widget_wait_for_draw(&page_widget);
+        pump_ui(30);
+
+        let history = page.history.list.clone();
+        let rows: Vec<gtk::ListBoxRow> = (0..3)
+            .map(|index| history.row_at_index(index).expect("history row"))
+            .collect();
+        history.select_row(Some(&rows[1]));
+
+        // Saving updates the same history row and adds one Saved row.
+        find_button(rows[1].upcast_ref(), "Save")
+            .expect("save button")
+            .emit_clicked();
+        assert_eq!(
+            history.row_at_index(1).map(|row| row.as_ptr()),
+            Some(rows[1].as_ptr()),
+            "saving must not rebuild the history row"
+        );
+        assert_eq!(row_count(&page.saved.list), 1);
+        assert!(store.borrow().saved().iter().any(|entry| entry.id == ids[1]));
+        assert!(store.borrow().entries().iter().find(|entry| entry.id == ids[1]).unwrap().pinned);
+
+        // Switching tabs keeps the fixed outer size and hides Clear on Saved.
+        page.stack.set_visible_child_name("saved");
+        pump_ui(20);
+        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        assert!(page.clear.opacity() < 0.01);
+        assert!(!page.clear.is_sensitive());
+        assert_eq!(row_count(&page.saved.list), 1);
+        page.stack.set_visible_child_name("history");
+        pump_ui(20);
+        assert!(page.clear.is_sensitive());
+
+        // Saved delete removes the saved copy but leaves the session row.
+        page.stack.set_visible_child_name("saved");
+        let saved_row = page.saved.list.row_at_index(0).expect("saved row");
+        find_button(saved_row.upcast_ref(), "Remove from Saved")
+            .expect("unstar saved")
+            .emit_clicked();
+        assert_eq!(row_count(&page.saved.list), 0);
+        assert!(store.borrow().entries().iter().any(|entry| entry.id == ids[1]));
+        assert!(!store.borrow().saved().iter().any(|entry| entry.id == ids[1]));
+
+        // Save the middle row again, then delete it from History. Deleting the
+        // focused row removes it in this pass, keeps row identity for
+        // neighbors, and hands focus to the list at its neighbor.
+        page.stack.set_visible_child_name("history");
+        find_button(rows[1].upcast_ref(), "Save")
+            .expect("save again")
+            .emit_clicked();
+        let delete = find_button(rows[1].upcast_ref(), "Delete").expect("delete");
+        delete.grab_focus();
+        delete.emit_clicked();
+        assert_eq!(row_count(&history), 2);
+        assert_eq!(
+            history.row_at_index(0).map(|row| row.as_ptr()),
+            Some(rows[0].as_ptr())
+        );
+        assert_eq!(
+            history.row_at_index(1).map(|row| row.as_ptr()),
+            Some(rows[2].as_ptr())
+        );
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&window)
+                .map(|focused| focused.as_ptr() == history.clone().upcast::<gtk::Widget>().as_ptr()),
+            Some(true),
+            "focus stays in the list after deleting a focused row"
+        );
+
+        // Clear keeps saved snippets but clears unsaved history immediately.
+        store.borrow_mut().record("loose one", 40);
+        store.borrow_mut().record("loose two", 50);
+        page.refresh();
+        page.stack.set_visible_child_name("history");
+        page.clear.emit_clicked();
+        assert_eq!(row_count(&history), 0);
+        assert_eq!(store.borrow().saved().len(), 1);
+        assert_eq!(row_count(&page.saved.list), 1);
+        assert!(store.borrow().entries().is_empty());
+        window.close();
+    }
+
+    #[gtk::test]
+    fn clipboard_panel_deletes_first_last_and_rapid_rows_immediately() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let store = Rc::new(RefCell::new(ClipboardStore::new()));
+        for (index, text) in ["a", "b", "c", "d"].iter().enumerate() {
+            store.borrow_mut().record(text, index as u64);
+        }
+        let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
+        let window = gtk::Window::new();
+        window.set_child(Some(&page_widget));
+        window.present();
+        gtk::test_widget_wait_for_draw(&page_widget);
+        pump_ui(20);
+        let list = page.history.list.clone();
+        let rows: Vec<gtk::ListBoxRow> = (0..4)
+            .map(|index| list.row_at_index(index).expect("row"))
+            .collect();
+
+        find_button(rows[0].upcast_ref(), "Delete").unwrap().emit_clicked();
+        assert_eq!(row_count(&list), 3);
+        assert_eq!(list.row_at_index(0).map(|row| row.as_ptr()), Some(rows[1].as_ptr()));
+        find_button(rows[3].upcast_ref(), "Delete").unwrap().emit_clicked();
+        assert_eq!(row_count(&list), 2);
+        assert_eq!(list.row_at_index(0).map(|row| row.as_ptr()), Some(rows[1].as_ptr()));
+        assert_eq!(list.row_at_index(1).map(|row| row.as_ptr()), Some(rows[2].as_ptr()));
+
+        // Rapid deletes are each visible in the same pass; no delayed removal.
+        find_button(rows[1].upcast_ref(), "Delete").unwrap().emit_clicked();
+        find_button(rows[2].upcast_ref(), "Delete").unwrap().emit_clicked();
+        assert_eq!(row_count(&list), 0);
+        assert!(page.history.empty.is_visible());
+        window.close();
+    }
+
+    #[gtk::test]
+    fn clipboard_panel_scrolls_overflow_without_resizing() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let store = Rc::new(RefCell::new(ClipboardStore::new()));
+        for index in 0..30 {
+            store.borrow_mut().record(&format!("row {index}"), index);
+        }
+        let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
+        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        let window = gtk::Window::new();
+        window.set_child(Some(&page_widget));
+        window.present();
+        gtk::test_widget_wait_for_draw(&page_widget);
+        pump_ui(30);
+        assert_eq!(row_count(&page.history.list), clipboard::HISTORY_LIMIT);
+        let scroller = scroller_for(page.history.list.upcast_ref()).expect("history scroller");
+        let adjustment = scroller.vadjustment();
+        assert!(adjustment.upper() > adjustment.page_size(), "list overflows");
+        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        window.close();
+    }
+
+    #[gtk::test]
+    fn clipboard_panel_restores_saved_rows_under_saved_only() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "delima-clipboard-panel-saved-{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "pinned 7 10 remember%20this\n").unwrap();
+        let store = Rc::new(RefCell::new(ClipboardStore::open(path.clone())));
+        let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
+        let window = gtk::Window::new();
+        window.set_child(Some(&page_widget));
+        window.present();
+        gtk::test_widget_wait_for_draw(&page_widget);
+        pump_ui(20);
+        assert_eq!(row_count(&page.history.list), 0);
+        assert_eq!(row_count(&page.saved.list), 1);
+        page.stack.set_visible_child_name("saved");
+        assert_eq!(row_count(&page.saved.list), 1);
+        assert!(store.borrow().entries().is_empty());
+        window.close();
+        let _ = std::fs::remove_file(path);
+    }
+
 }

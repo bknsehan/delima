@@ -313,9 +313,31 @@ impl Runtime {
     }
 
     /// Opens the context menu of one Side Panel tray chip.
-    pub fn context_menu_tray_item(&self, id: &str) {
+    ///
+    /// `x`/`y` are the click position in the shell's root surface so an item
+    /// that draws its own popup can anchor it to the tray icon.
+    pub fn context_menu_tray_item(&self, id: &str, x: i32, y: i32) {
         if let Some(service) = self.sni.borrow().as_ref() {
-            service.context_menu(id, 0, 0);
+            service.context_menu(id, x, y);
+        }
+    }
+
+    /// Fetches the application-exported tray menu for `id`.
+    ///
+    /// `on_menu` receives `None` when the item has no `com.canonical.dbusmenu`
+    /// menu, which is the cue to fall back to `ContextMenu`.
+    pub fn request_tray_menu(&self, id: &str, on_menu: impl Fn(Option<sni::Menu>) + 'static) {
+        if let Some(service) = self.sni.borrow().as_ref() {
+            service.request_menu(id, on_menu);
+        } else {
+            on_menu(None);
+        }
+    }
+
+    /// Sends one interaction back to an application-exported tray menu.
+    pub fn tray_menu_event(&self, id: &str, item_id: i32, event: &str) {
+        if let Some(service) = self.sni.borrow().as_ref() {
+            service.send_menu_event(id, item_id, event);
         }
     }
 

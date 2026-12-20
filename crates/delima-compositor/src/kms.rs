@@ -2108,18 +2108,24 @@ impl Kms {
             perf.max_mapped_age_ms = perf.max_mapped_age_ms.max(stats.max_mapped_age_ms);
         }
         self.maybe_flush_perf_log();
-        // Without a flip event, only idle outputs and async clients need
-        // callbacks. Never deliver twice on the same dispatch.
+        // Without a flip event, only idle outputs, async clients and clients
+        // with a queued frame callback need one. A pending callback that is
+        // skipped here can freeze a lower layer (the panel while the Overview
+        // is open) until unrelated damage wakes the loop again. Never deliver
+        // twice on the same dispatch.
         let outputs_idle = self
             .outputs
             .values()
             .filter(|output| output.enabled)
             .all(|output| !output.submitted);
-        if needs_late_callbacks(
-            vblank_fired,
-            outputs_idle,
-            state.active_fullscreen_wants_tearing(),
-        )
+        let tearing = state.active_fullscreen_wants_tearing();
+        // Only walk every surface tree on the narrow path the old condition
+        // skipped; normal vblank frames already flushed their callbacks.
+        let pending_callbacks = !vblank_fired
+            && !outputs_idle
+            && !tearing
+            && crate::state::has_pending_frame_callbacks(state);
+        if needs_late_callbacks(vblank_fired, outputs_idle, tearing, pending_callbacks)
         {
             crate::scene::deliver_frame_callbacks(state, start.elapsed());
         }
@@ -3203,8 +3209,17 @@ pub fn desired_vrr(
 
 /// VBlank callbacks were already flushed before rendering. Otherwise a
 /// synchronous submission must wait until the output retires its frame.
-fn needs_late_callbacks(vblank: bool, outputs_idle: bool, tearing: bool) -> bool {
-    !vblank && (outputs_idle || tearing)
+///
+/// `pending` covers the layer surfaces a submitted flip does not wake: the
+/// panel can ask for a frame while the Overview owns the screen, and skipping
+/// it left the bar frozen until the overlay closed.
+fn needs_late_callbacks(
+    vblank: bool,
+    outputs_idle: bool,
+    tearing: bool,
+    pending: bool,
+) -> bool {
+    !vblank && (outputs_idle || tearing || pending)
 }
 
 /// Presentation timing for one retired frame.
@@ -4162,12 +4177,21 @@ mod tests {
 
     #[test]
     fn frame_callbacks_wait_for_vblank_but_startup_and_tearing_fire() {
-        assert!(!needs_late_callbacks(false, false, false));
-        assert!(needs_late_callbacks(false, true, false));
-        assert!(needs_late_callbacks(false, false, true));
+        assert!(!needs_late_callbacks(false, false, false, false));
+        assert!(needs_late_callbacks(false, true, false, false));
+        assert!(needs_late_callbacks(false, false, true, false));
+        assert!(
+            needs_late_callbacks(false, false, false, true),
+            "a queued layer callback must not wait for unrelated damage"
+        );
         for idle in [false, true] {
             for tearing in [false, true] {
-                assert!(!needs_late_callbacks(true, idle, tearing), "already flushed");
+                for pending in [false, true] {
+                    assert!(
+                        !needs_late_callbacks(true, idle, tearing, pending),
+                        "already flushed"
+                    );
+                }
             }
         }
     }

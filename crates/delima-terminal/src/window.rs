@@ -36,6 +36,49 @@ fn icon_button(icon: &str, tooltip: &str) -> Button {
     button
 }
 
+/// Whether a press at widget-local `(x, y)` landed on a header control.
+fn press_hits_control(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let Some(widget) = root.pick(x, y, gtk::PickFlags::DEFAULT) else {
+        return false;
+    };
+    ancestor_is_header_control(widget, root)
+}
+
+/// Whether `widget` or an ancestor below `root` is a header control.
+///
+/// A control owns its press: moving the terminal's focus over it would steal
+/// clicks from buttons, the tab strip, the search entry and the window
+/// controls. The set matches Tupai's own header gesture guard, so "this press
+/// is interactive" means the same thing to both.
+fn ancestor_is_header_control(mut widget: gtk::Widget, root: &gtk::Widget) -> bool {
+    loop {
+        if widget == *root {
+            return false;
+        }
+        if is_header_control(&widget) {
+            return true;
+        }
+        let Some(parent) = widget.parent() else {
+            return false;
+        };
+        widget = parent;
+    }
+}
+
+fn is_header_control(widget: &gtk::Widget) -> bool {
+    widget.is::<Button>()
+        || widget.is::<gtk::ToggleButton>()
+        || widget.is::<MenuButton>()
+        || widget.is::<gtk::CheckButton>()
+        || widget.is::<gtk::LinkButton>()
+        || widget.is::<Entry>()
+        || widget.is::<gtk::Text>()
+        || widget.is::<DropDown>()
+        || widget.is::<gtk::Switch>()
+        || widget.is::<gtk::SpinButton>()
+        || widget.is::<gtk::Scale>()
+}
+
 /// The terminal window.
 #[derive(Clone)]
 pub struct TerminalWindow {
@@ -340,6 +383,7 @@ impl TerminalWindow {
             &zoom_reset,
             &zoom_in,
         );
+        this.wire_header_focus();
         this.wire_tab_scroll();
         this.wire_search(
             &entry_for_wiring,
@@ -697,6 +741,7 @@ impl TerminalWindow {
         }
         if index == *self.inner.active.borrow() {
             self.refresh_zoom_readout();
+            self.refresh_title_labels();
         }
     }
 
@@ -1100,25 +1145,25 @@ impl TerminalWindow {
     }
 
     fn on_pane_title(&self, id: u64, title: String) {
-        let effective_changed = {
+        let visible_changed = {
             let mut tabs = self.inner.tabs.borrow_mut();
-            let Some(index) = tabs
-                .iter()
-                .position(|state| state.tab.panes().contains(&id))
+            let Some(state) = tabs
+                .iter_mut()
+                .find(|state| state.tab.panes().contains(&id))
             else {
                 return;
             };
-            let state = &mut tabs[index];
-            // Rapid OSC titles often repeat the same string (prompt repaints,
-            // clock ticks); identical titles are a strict no-op.
-            if state.tab.title() == title {
+            // Titles belong to the pane that emitted them. A background pane
+            // may change its title freely without disturbing the visible tab;
+            // only the focused pane feeds the tab strip and window title.
+            if state.tab.pane_title(id) == title {
                 return;
             }
-            let visible_before = state.title_override.is_none();
-            state.tab.set_title(title);
-            visible_before
+            let focused = state.tab.focus() == id;
+            state.tab.set_pane_title(id, title);
+            focused && state.title_override.is_none()
         };
-        if effective_changed {
+        if visible_changed {
             self.schedule_title_refresh();
         }
     }
@@ -1155,9 +1200,11 @@ impl TerminalWindow {
             *self.inner.active.borrow_mut() = index;
             self.sync();
         } else if changed {
-            // Focus moved inside the visible tab: the zoom readout follows the
-            // focused pane even though the layout itself did not change.
+            // Focus moved inside the visible tab: the zoom readout and the
+            // displayed title follow the focused pane even though the layout
+            // itself did not change.
             self.refresh_zoom_readout();
+            self.refresh_title_labels();
         }
     }
 
@@ -1562,8 +1609,9 @@ impl TerminalWindow {
                     widget.root.set_tooltip_text(Some(&text));
                 }
                 let show_dot = *running || *failed;
-                if widget.dot.is_visible() != show_dot {
-                    widget.dot.set_visible(show_dot);
+                let opacity = if show_dot { 1.0 } else { 0.0 };
+                if (widget.dot.opacity() - opacity).abs() > f64::EPSILON {
+                    widget.dot.set_opacity(opacity);
                 }
                 if show_dot {
                     let failed_class = *failed;
@@ -1604,12 +1652,19 @@ impl TerminalWindow {
         // A dot, not a spinner: it changes on the `OSC 133` mark and needs
         // no animation frames while a build runs for minutes.
         let dot = Label::new(Some("●"));
-        dot.set_visible(false);
+        // Keep the dot's width reserved even while hidden so the running
+        // indicator never shifts the title or neighboring tabs.
+        dot.set_opacity(0.0);
         tab.append(&dot);
 
         let label = Label::new(None);
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        // Fixed character width keeps every tab the same size as titles
+        // change; max-width alone would let short titles shrink the tab and
+        // move its neighbors.
+        label.set_width_chars(22);
         label.set_max_width_chars(22);
+        label.set_single_line_mode(true);
         tab.append(&label);
 
         let close = Button::builder()
@@ -2021,6 +2076,70 @@ impl TerminalWindow {
         {
             let this = self.clone();
             zoom_in.connect_clicked(move |_| this.zoom(1.0));
+        }
+    }
+
+    /// Returns keyboard focus to the active pane when the blank part of the
+    /// header is pressed.
+    ///
+    /// A click on the bar's background (or the empty run of the tab strip)
+    /// targets no focusable control, so GTK leaves the window's focus widget
+    /// wherever it was — a header button, or nothing at all after another
+    /// window had keyboard focus. Typing then never reaches the terminal. The
+    /// tab tree already names the pane to use ([`Self::active_pane`]), including
+    /// the second half of a split, so the press simply hands it the focus.
+    ///
+    /// The handler sits at the capture phase and never claims the event:
+    /// buttons, tabs, the search entry and the window controls keep their own
+    /// press, click, drag and maximize handling, and the header's drag gesture
+    /// is untouched.
+    fn wire_header_focus(&self) {
+        let header = self.inner.window.header().widget().clone();
+        // Motion supplies widget-local coordinates; press events alone would
+        // need a surface-to-widget conversion for the pick.
+        let last = Rc::new(Cell::new(None::<(f64, f64)>));
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let last = last.clone();
+            motion.connect_motion(move |_, x, y| last.set(Some((x, y))));
+        }
+        header.add_controller(motion);
+
+        let press = gtk::EventControllerLegacy::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let root = header.clone().upcast::<gtk::Widget>();
+            press.connect_event(move |_, event| {
+                if event.event_type() != gdk::EventType::ButtonPress {
+                    return glib::Propagation::Proceed;
+                }
+                let Some(button) = event.downcast_ref::<gdk::ButtonEvent>() else {
+                    return glib::Propagation::Proceed;
+                };
+                if button.button() != gdk::BUTTON_PRIMARY {
+                    return glib::Propagation::Proceed;
+                }
+                let Some((x, y)) = last.get().or_else(|| event.position()) else {
+                    return glib::Propagation::Proceed;
+                };
+                if press_hits_control(&root, x, y) {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(inner) = weak.upgrade() {
+                    TerminalWindow { inner }.focus_active_pane();
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        header.add_controller(press);
+    }
+
+    /// Hands keyboard focus to the tab's focused pane.
+    fn focus_active_pane(&self) {
+        if let Some(pane) = self.active_pane() {
+            pane.focus();
         }
     }
 
@@ -2883,5 +3002,151 @@ mod tests {
             "surviving pane must stay parented to tab root after old GtkOverlay drops"
         );
         let _ = std::fs::remove_file(theme_path);
+    }
+    #[gtk::test]
+    fn split_panes_store_their_own_titles_with_stable_tab_geometry() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let Ok(theme_path) = std::env::temp_dir()
+            .join(format!("delima-term-split-titles-{}.conf", std::process::id()))
+            .into_os_string()
+            .into_string()
+        else {
+            return;
+        };
+        let theme = ThemeManager::install_with_path(PathBuf::from(&theme_path));
+        let app = crate::gtk_test_lock::application();
+        let win = TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/sh");
+        win.split(SplitOrientation::Horizontal);
+        let panes = win.inner.tabs.borrow()[0].tab.panes();
+        assert_eq!(panes.len(), 2);
+        let (first, second) = (panes[0], panes[1]);
+        assert_eq!(win.inner.tabs.borrow()[0].tab.focus(), second);
+        let row = win.inner.tab_widgets.borrow()[0].root.clone();
+        let row_ptr = row.as_ptr();
+        let label = win.inner.tab_widgets.borrow()[0].label.clone();
+        assert_eq!(label.width_chars(), 22);
+        assert_eq!(label.max_width_chars(), 22);
+        assert_eq!(label.ellipsize(), gtk::pango::EllipsizeMode::Middle);
+
+        // A background pane's title is remembered without touching the visible
+        // label or scheduling a refresh.
+        win.on_pane_title(first, "first-pane-title".to_owned());
+        assert!(win.inner.title_timeout.borrow().is_none());
+        assert_eq!(win.inner.tab_widgets.borrow()[0].label.text(), "Terminal 1");
+
+        win.on_pane_title(second, "second-pane-title".to_owned());
+        flush_title_timeout(&win, "second-pane-title");
+        assert_eq!(win.inner.tab_widgets.borrow()[0].root.as_ptr(), row_ptr);
+
+        // Focusing the sibling shows its own title, not the last speaker's.
+        win.focus_direction(Direction::Left);
+        assert_eq!(win.inner.tabs.borrow()[0].tab.focus(), first);
+        assert_eq!(win.inner.tab_widgets.borrow()[0].label.text(), "first-pane-title");
+
+        // Long titles keep the same fixed label geometry and ellipsize.
+        let long = "x".repeat(200);
+        win.on_pane_title(first, long.clone());
+        flush_title_timeout(&win, &long);
+        assert_eq!(win.inner.tab_widgets.borrow()[0].root.as_ptr(), row_ptr);
+        assert_eq!(win.inner.tab_widgets.borrow()[0].label.width_chars(), 22);
+        assert_eq!(win.inner.tab_widgets.borrow()[0].label.max_width_chars(), 22);
+
+        // Two panes emitting the same text keep independent entries.
+        win.on_pane_title(first, "shared".to_owned());
+        win.on_pane_title(second, "shared".to_owned());
+        win.focus_direction(Direction::Right);
+        flush_title_timeout(&win, "shared");
+        assert_eq!(win.inner.tab_widgets.borrow()[0].label.text(), "shared");
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    /// A blank header press hands keyboard focus back to the tab's focused pane.
+    ///
+    /// Clicking into another window and then clicking the terminal's empty
+    /// header leaves no control owning the press, so without the handoff the
+    /// focus widget is whatever it was (or none) and typing never reaches the
+    /// terminal. The second half of a split must win because the tab tree, not
+    /// widget order, names the active pane.
+    #[gtk::test]
+    fn blank_header_press_focuses_the_active_split_pane() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gdk::Display::default().is_none() {
+            return;
+        }
+        let Ok(theme_path) = std::env::temp_dir()
+            .join(format!(
+                "delima-term-header-focus-{}.conf",
+                std::process::id()
+            ))
+            .into_os_string()
+            .into_string()
+        else {
+            return;
+        };
+        let theme = ThemeManager::install_with_path(PathBuf::from(&theme_path));
+        let app = crate::gtk_test_lock::application();
+        let win = TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/sh");
+        win.split(SplitOrientation::Horizontal);
+        let panes = win.pane_ids_for_test();
+        assert_eq!(panes.len(), 2);
+
+        // Splitting focuses the new pane, i.e. the second half of the split.
+        let second = win.active_pane().expect("active pane");
+        assert_eq!(second.id(), panes[1]);
+
+        // What a click into another window leaves behind: no focus widget.
+        gtk::prelude::GtkWindowExt::set_focus(win.window(), None::<&gtk::Widget>);
+        assert!(gtk::prelude::RootExt::focus(win.window()).is_none());
+
+        win.focus_active_pane();
+
+        let focused = gtk::prelude::RootExt::focus(win.window()).expect("the pane took focus");
+        assert_eq!(
+            focused.as_ptr(),
+            second.area().upcast_ref::<gtk::Widget>().as_ptr(),
+            "focus must land on the split's focused pane, not the first pane"
+        );
+        assert_eq!(win.active_pane().expect("active pane").id(), panes[1]);
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    /// An interactive header target keeps its own press.
+    ///
+    /// Buttons, the tab strip, the search entry and the window controls must
+    /// never be treated as empty bar, or the focus handoff would steal their
+    /// clicks; a label or a plain box is empty bar.
+    #[gtk::test]
+    fn header_control_predicate_keeps_controls_interactive() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() {
+            return;
+        }
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        let button = Button::with_label("New Tab");
+        let label = Label::new(Some("Title"));
+        let wrapper = GtkBox::new(Orientation::Horizontal, 0);
+        let nested = Button::from_icon_name("list-add-symbolic");
+        wrapper.append(&nested);
+        root.append(&button);
+        root.append(&label);
+        root.append(&wrapper);
+        let root = root.upcast_ref::<gtk::Widget>();
+
+        assert!(ancestor_is_header_control(
+            button.clone().upcast::<gtk::Widget>(),
+            root
+        ));
+        assert!(ancestor_is_header_control(
+            nested.clone().upcast::<gtk::Widget>(),
+            root
+        ));
+        assert!(!ancestor_is_header_control(
+            label.clone().upcast::<gtk::Widget>(),
+            root
+        ));
+        assert!(!ancestor_is_header_control((*root).clone(), root));
     }
 }

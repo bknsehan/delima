@@ -13,7 +13,7 @@ makepkg -f                      # AUR release tarball
 makepkg -p PKGBUILD.local -f    # local checkout
 ```
 
-Produces `delima-desktop-1.0.0-1-x86_64.pkg.tar.zst` here.
+Produces `delima-desktop-1.1.0-1-x86_64.pkg.tar.zst` here.
 
 `makepkg -fc` additionally runs `check()` (the workspace test suite, muted via
 `DELIMA_DISABLE_SOUNDS=1`).
@@ -37,7 +37,7 @@ without an external path.
 ## Install / remove
 
 ```sh
-sudo pacman -U delima-desktop-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U delima-desktop-1.1.0-1-x86_64.pkg.tar.zst
 sudo pacman -R delima-desktop
 ```
 

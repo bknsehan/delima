@@ -944,7 +944,9 @@ button.tupai-notification-close:active {
 .tupai-app-tile {
   padding: 6px 4px;
   min-width: 0;
-  min-height: 78px;
+  /* The Rust side requests the scaled tile height; a CSS floor would defeat
+   * every Launcher Scale below 100%. */
+  min-height: 0;
   border: none;
   border-radius: 8px;
   background-color: transparent;
@@ -1469,6 +1471,21 @@ popover.tupai-window-preview > contents {
   color: @cr_text;
 }
 
+.tupai-workspace-center {
+  min-height: 28px;
+  padding: 2px 14px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: alpha(#000000, 0.16);
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-workspace-center:hover {
+  background-color: @cr_hover;
+}
+
 /* ---------------------------------------------------------- Start canvas
  *
  * Windows 8.1-inspired Pinned groups: calm named sections of Compact and Wide
@@ -1511,7 +1528,7 @@ popover.tupai-window-preview > contents {
 .tupai-start-wide {
   padding: 6px 4px;
   min-width: 0;
-  min-height: 78px;
+  min-height: 0;
   border: 1px solid @cr_border;
   border-radius: 8px;
   background-color: @cr_surface;
@@ -1814,6 +1831,22 @@ text selection, selection { background-color: @cr_accent; color: @cr_on_accent; 
 
 .tupai-clipboard-list > row {
   border-radius: 6px;
+  min-height: 0;
+  padding: 0;
+}
+
+.tupai-clipboard-tabs {
+  margin: 0 0 2px 0;
+}
+
+.tupai-clipboard-tabs > button {
+  border-radius: 6px;
+  padding: 4px 12px;
+}
+
+.tupai-clipboard-tabs > button:checked {
+  background-color: @cr_accent_soft;
+  color: @cr_text;
 }
 
 .tupai-clipboard-list > row:hover {

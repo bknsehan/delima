@@ -32,7 +32,12 @@ use delima_keyring::control::Request;
 use zeroize::Zeroizing;
 
 /// How long to wait for a freshly spawned daemon to bind its control socket.
-const SPAWN_TIMEOUT: Duration = Duration::from_secs(20);
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to keep polling when another session component (systemd user unit, D-Bus
+/// activation, `delima-session`) wins the control socket just after our spawn attempt.
+const UNLOCK_GRACE: Duration = Duration::from_secs(3);
+/// Poll interval while waiting for the session daemon.
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Status byte returned by the daemon (`control::Status` discriminant).
 const STATUS_OK: u8 = 0;
@@ -70,9 +75,7 @@ impl TargetUser {
         ) {
             return PathBuf::from(explicit);
         }
-        let runtime = nonempty_env("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", self.uid)));
+        let runtime = self.runtime_dir();
         let current = runtime.join("delima-keyring").join("control.sock");
         let legacy = runtime.join("cherry-keyring").join("control.sock");
         if !current.exists() && legacy.exists() {
@@ -81,18 +84,29 @@ impl TargetUser {
         current
     }
 
-    /// Vault directory: explicit `DELIMA_KEYRING_PAM_VAULT_DIR`, else production default
-    /// `<home>/.local/share/delima-keyring/vault`.
-    pub fn vault_dir(&self) -> PathBuf {
-        if let Some(explicit) = explicit_vault_dir() {
-            return explicit;
+    /// The target user's runtime directory. PAM's process environment is imported by
+    /// greetd, but `pam_systemd` publishes `XDG_RUNTIME_DIR` through the PAM environment
+    /// only, so it can be absent or belong to root here. Trust it only when the target
+    /// user owns it; otherwise derive the standard path from the resolved uid.
+    pub fn runtime_dir(&self) -> PathBuf {
+        match nonempty_env("XDG_RUNTIME_DIR").map(PathBuf::from) {
+            Some(dir) if path_owned_by(&dir, self.uid) => dir,
+            _ => PathBuf::from(format!("/run/user/{}", self.uid)),
         }
-        self.home.join(".local/share/delima-keyring/vault")
     }
 
-    /// Legacy prototype vault directory, used only for diagnostics on spawn failure.
-    fn legacy_vault_dir(&self) -> PathBuf {
-        self.home.join(".local/share/cherry-keyring/vault")
+    /// The user session bus to hand to a daemon spawned from PAM.
+    ///
+    /// An explicit address is used only when its socket belongs to the target user, so a
+    /// root or system-bus address inherited by greetd can never make the daemon claim
+    /// `org.freedesktop.secrets` on the wrong bus. Otherwise the per-user bus socket is
+    /// used when it exists (`pam_systemd` creates it before this module runs).
+    fn bus_address(&self, runtime: &Path) -> Option<String> {
+        select_bus_address(
+            self.uid,
+            runtime,
+            nonempty_env("DBUS_SESSION_BUS_ADDRESS"),
+        )
     }
 
     fn needs_privilege_drop(&self) -> bool {
@@ -108,6 +122,34 @@ fn nonempty_env(name: &str) -> Option<String> {
 
 fn nonempty_env_compat(name: &str, legacy: &str) -> Option<String> {
     nonempty_env(name).or_else(|| nonempty_env(legacy))
+}
+
+/// Whether `path` exists and is owned by `uid`.
+fn path_owned_by(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.uid() == uid)
+        .unwrap_or(false)
+}
+
+/// Pick the user bus address for a PAM-spawned daemon. See [`TargetUser::bus_address`].
+fn select_bus_address(uid: u32, runtime: &Path, explicit: Option<String>) -> Option<String> {
+    if let Some(address) = explicit {
+        if unix_socket_path(&address).is_some_and(|path| path_owned_by(&path, uid)) {
+            return Some(address);
+        }
+    }
+    let bus = runtime.join("bus");
+    bus.exists().then(|| format!("unix:path={}", bus.display()))
+}
+
+/// Extract the filesystem path from a `unix:path=...` D-Bus address.
+fn unix_socket_path(address: &str) -> Option<PathBuf> {
+    let transport = address.strip_prefix("unix:")?;
+    transport
+        .split(',')
+        .find_map(|field| field.strip_prefix("path="))
+        .map(PathBuf::from)
 }
 
 fn explicit_vault_dir() -> Option<PathBuf> {
@@ -336,7 +378,8 @@ fn spawn_daemon(user: &TargetUser, socket: &Path, passphrase: &[u8]) -> Option<u
     let binary =
         nonempty_env_compat("DELIMA_KEYRINGD", "CHERRY_KEYRINGD")
             .unwrap_or_else(|| "delima-keyringd".to_string());
-    let bus = nonempty_env("DBUS_SESSION_BUS_ADDRESS");
+    let runtime = user.runtime_dir();
+    let bus = user.bus_address(&runtime);
     let mut command = Command::new(&binary);
     command
         .arg("--production")
@@ -352,6 +395,7 @@ fn spawn_daemon(user: &TargetUser, socket: &Path, passphrase: &[u8]) -> Option<u
         .env("USER", &user.name)
         .env("LOGNAME", &user.name)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("XDG_RUNTIME_DIR", &runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -368,9 +412,6 @@ fn spawn_daemon(user: &TargetUser, socket: &Path, passphrase: &[u8]) -> Option<u
         None => {
             command.arg("--control-only");
         }
-    }
-    if let Some(runtime) = nonempty_env("XDG_RUNTIME_DIR") {
-        command.env("XDG_RUNTIME_DIR", runtime);
     }
     if let Some(data_home) = nonempty_env("XDG_DATA_HOME") {
         command.env("XDG_DATA_HOME", data_home);
@@ -402,24 +443,28 @@ fn spawn_daemon(user: &TargetUser, socket: &Path, passphrase: &[u8]) -> Option<u
             }
         }
         match child.try_wait() {
-            Ok(Some(status)) => {
-                // The daemon refused the vault (wrong passphrase) or could not start.
-                let initialized = user.vault_dir().join("vault.ckv").exists()
-                    || user.legacy_vault_dir().join("vault.ckv").exists();
-                return Some(if status.success() {
-                    4
-                } else if initialized {
-                    STATUS_WRONG_PASSPHRASE
-                } else {
-                    4
-                });
-            }
+            // A concurrent daemon (systemd user unit, D-Bus activation, delima-session)
+            // may have won the socket or the bus name. Treat our child's exit as
+            // "unavailable" and let the caller poll for the winner rather than
+            // reporting a wrong passphrase the daemon never evaluated.
+            Ok(Some(_status)) => return Some(4),
             Ok(None) => {}
             Err(_) => return None,
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(POLL_INTERVAL);
     }
     None
+}
+
+/// Map a control-socket status byte to a final session outcome. Transient statuses
+/// (denied while credentials settle, failed while another writer holds the vault) are
+/// not final: the caller may retry against the daemon that wins the socket.
+fn classify(status: u8, spawned: bool) -> Option<SessionOutcome> {
+    match status {
+        STATUS_OK => Some(SessionOutcome::Unlocked { spawned }),
+        STATUS_WRONG_PASSPHRASE => Some(SessionOutcome::Rejected),
+        _ => None,
+    }
 }
 
 /// Unlock `user`'s vault for the session. Never logs or returns secret material.
@@ -429,16 +474,30 @@ pub fn unlock_for_user(name: &str, passphrase: &[u8]) -> SessionOutcome {
     };
     let socket = user.control_socket();
     if let Some(status) = try_existing_daemon(&user, &socket, passphrase) {
-        return match status {
-            STATUS_OK => SessionOutcome::Unlocked { spawned: false },
-            STATUS_WRONG_PASSPHRASE => SessionOutcome::Rejected,
-            _ => SessionOutcome::SocketUnavailable,
-        };
+        if let Some(outcome) = classify(status, false) {
+            return outcome;
+        }
     }
-    match spawn_daemon(&user, &socket, passphrase) {
-        Some(STATUS_OK) => SessionOutcome::Unlocked { spawned: true },
-        Some(STATUS_WRONG_PASSPHRASE) => SessionOutcome::Rejected,
-        Some(_) | None => SessionOutcome::SocketUnavailable,
+    if let Some(status) = spawn_daemon(&user, &socket, passphrase) {
+        if let Some(outcome) = classify(status, true) {
+            return outcome;
+        }
+    }
+    // We lost the startup race or the daemon that answered was still settling. The
+    // winner (systemd unit, D-Bus activation, or delima-session) may bind the socket a
+    // few hundred milliseconds later; retry instead of leaving the vault locked until
+    // the next login.
+    let deadline = Instant::now() + UNLOCK_GRACE;
+    loop {
+        if let Some(status) = try_existing_daemon(&user, &socket, passphrase) {
+            if let Some(outcome) = classify(status, false) {
+                return outcome;
+            }
+        }
+        if Instant::now() >= deadline {
+            return SessionOutcome::SocketUnavailable;
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -451,6 +510,59 @@ pub fn lock_for_user(name: &str) -> Result<(), String> {
     match send_request(&user, &socket, &Request::Lock) {
         Some(STATUS_OK) | None => Ok(()),
         Some(_) => Err("the daemon refused the lock request".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "delima-pam-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).expect("create scratch dir");
+        path
+    }
+
+    #[test]
+    fn bus_address_uses_the_user_runtime_bus() {
+        let dir = scratch("bus");
+        let bus = dir.join("bus");
+        std::fs::write(&bus, b"").unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        assert_eq!(
+            select_bus_address(uid, &dir, None),
+            Some(format!("unix:path={}", bus.display()))
+        );
+        // A foreign explicit address is ignored in favour of the owned runtime bus.
+        assert_eq!(
+            select_bus_address(uid, &dir, Some("unix:path=/does/not/exist".to_string())),
+            Some(format!("unix:path={}", bus.display()))
+        );
+        // An explicit address owned by the target user is preserved verbatim.
+        let explicit = format!("unix:path={}", bus.display());
+        assert_eq!(
+            select_bus_address(uid, &dir, Some(explicit.clone())),
+            Some(explicit)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_runtime_bus_falls_back_to_control_only() {
+        let dir = scratch("no-bus");
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        assert_eq!(select_bus_address(uid, &dir, None), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

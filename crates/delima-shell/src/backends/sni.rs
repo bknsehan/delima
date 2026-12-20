@@ -27,6 +27,10 @@ pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const DEFAULT_ITEM_PATH: &str = "/StatusNotifierItem";
 /// Standard D-Bus properties interface.
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+/// Canonical exported menu interface used by most StatusNotifierItems.
+pub const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
+/// Object path some libraries use to mean "this item has no D-Bus menu".
+const NO_DBUSMENU: &str = "/NO_DBUSMENU";
 /// D-Bus daemon interface (name-owner tracking).
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -152,6 +156,137 @@ pub struct Item {
     pub tooltip: Option<String>,
     /// Whether activating the item should invoke `ContextMenu` instead.
     pub item_is_menu: bool,
+    /// Object path exporting `com.canonical.dbusmenu`, when the item has one.
+    pub menu: Option<String>,
+}
+
+/// One row of an application-exported `com.canonical.dbusmenu` menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MenuEntry {
+    /// D-Bus menu item id passed back to `Event`.
+    pub id: i32,
+    /// Visible row text.
+    pub label: String,
+    /// Whether the row can be activated.
+    pub enabled: bool,
+    /// Whether the row should be displayed at all.
+    pub visible: bool,
+    /// `type=separator` row.
+    pub separator: bool,
+    /// `checkmark` or `radio` for toggle rows.
+    pub toggle_type: Option<String>,
+    /// `0` unchecked, `1` checked, `-1`/other indeterminate.
+    pub toggle_state: i32,
+    /// Optional themed icon name.
+    pub icon_name: Option<String>,
+    /// Nested rows when the entry owns a submenu.
+    pub children: Vec<MenuEntry>,
+}
+
+impl MenuEntry {
+    /// Whether this entry opens a submenu rather than firing a command.
+    #[must_use]
+    pub fn is_submenu(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    /// Whether a toggle row should paint the checked indicator.
+    #[must_use]
+    pub fn is_checked(&self) -> bool {
+        self.toggle_type.is_some() && self.toggle_state == 1
+    }
+
+    /// Whether activating this row should reveal the application window.
+    ///
+    /// StatusNotifierItem has no standard "show window" role: applications
+    /// export a plain command row (`Show Serein`, `Open`, `Restore`, ...).
+    /// Matching the leading verb lets the shell restore a window the
+    /// application minimized itself without treating `Mute`, `Minimize`,
+    /// `Restart` or `Quit` as reveal actions.
+    #[must_use]
+    pub fn opens_window(&self) -> bool {
+        if self.separator
+            || !self.enabled
+            || self.is_submenu()
+            || self.toggle_type.is_some()
+        {
+            return false;
+        }
+        let label = self.label.trim().to_ascii_lowercase();
+        if label.is_empty() {
+            return false;
+        }
+        let phrase = |text: &str| {
+            label == text
+                || label
+                    .strip_prefix(text)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        };
+        if phrase("bring to front") {
+            return true;
+        }
+        matches!(
+            label.split_whitespace().next(),
+            Some("show" | "open" | "restore" | "unminimize" | "activate" | "present" | "focus" | "raise")
+        )
+    }
+
+    /// Whether this row is the application's explicit hide-to-tray action.
+    ///
+    /// Only the app's own `Minimize`/`Hide` row qualifies. A compositor
+    /// minimize, the window's close button, and every other minimized tray app
+    /// stay in the taskbar: treating `minimized` alone as tray-only would make
+    /// ordinary minimizes disappear.
+    #[must_use]
+    pub fn hides_window(&self) -> bool {
+        if self.separator
+            || !self.enabled
+            || self.is_submenu()
+            || self.toggle_type.is_some()
+        {
+            return false;
+        }
+        let label = self.label.trim().to_ascii_lowercase();
+        matches!(
+            label.split_whitespace().next(),
+            Some("minimize" | "minimise" | "hide")
+        )
+    }
+
+    /// Whether activating this row only completes after the window is shown.
+    ///
+    /// Serein queues `Quit Serein` while minimized but does not run it until
+    /// its tray item is activated (the same path as a tray left-click). The
+    /// shell therefore re-activates/restores the window after this row, while
+    /// still letting the application own any confirmation dialog or veto.
+    #[must_use]
+    pub fn activates_when_hidden(&self) -> bool {
+        if self.separator
+            || !self.enabled
+            || self.is_submenu()
+            || self.toggle_type.is_some()
+        {
+            return false;
+        }
+        let label = self.label.trim().to_ascii_lowercase();
+        if label.starts_with("close to tray") {
+            return false;
+        }
+        matches!(
+            label.split_whitespace().next(),
+            Some("quit" | "exit" | "close" | "restart" | "shutdown")
+        ) || label.starts_with("log out")
+            || label.starts_with("sign out")
+    }
+}
+
+/// A menu snapshot fetched from an application's exported menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Menu {
+    /// Item key the menu belongs to.
+    pub key: String,
+    /// Top-level rows, already ordered as the application sent them.
+    pub entries: Vec<MenuEntry>,
 }
 
 struct RegisteredItem {
@@ -187,6 +322,7 @@ impl Registry {
             attention: false,
             tooltip: None,
             item_is_menu: false,
+            menu: None,
         };
         self.items.insert(
             key,
@@ -520,12 +656,7 @@ impl Service {
             };
             (entry.address.clone(), entry.item.item_is_menu)
         };
-        let method = if context_menu {
-            "ContextMenu"
-        } else {
-            "Activate"
-        };
-        self.call_item(&address, method, x, y);
+        self.call_item(&address, activation_method(context_menu), x, y);
     }
 
     /// Calls `ContextMenu(x, y)` on the registered item addressed by `key`.
@@ -534,6 +665,109 @@ impl Service {
             return;
         };
         self.call_item(&address, "ContextMenu", x, y);
+    }
+
+    /// Fetches the application-exported `com.canonical.dbusmenu` layout for
+    /// `key`, or reports `None` when the item has no usable D-Bus menu.
+    ///
+    /// `AboutToShow` runs before `GetLayout` so applications that build their
+    /// rows lazily see the same open sequence a native host performs. Its
+    /// boolean reply is not treated as a veto: several toolkits return `false`
+    /// for the virtual root id while still exporting a populated layout (Serein
+    /// does exactly that). Only a missing path, a failed/empty layout is
+    /// reported as `None`, which makes the caller fall back to the item's own
+    /// `ContextMenu` popup.
+    pub fn request_menu(&self, key: &str, on_menu: impl Fn(Option<Menu>) + 'static) {
+        let (address, menu_path) = {
+            let registry = self.shared.registry.borrow();
+            let Some(entry) = registry.items.get(key) else {
+                on_menu(None);
+                return;
+            };
+            (entry.address.clone(), entry.item.menu.clone())
+        };
+        let Some(menu_path) = menu_path else {
+            on_menu(None);
+            return;
+        };
+        let key = key.to_string();
+        let connection = self.connection.clone();
+        let destination = address.bus_name.clone();
+        let first_destination = destination.clone();
+        let about_path = menu_path.clone();
+        self.connection.call(
+            Some(&first_destination),
+            &menu_path,
+            DBUSMENU_INTERFACE,
+            "AboutToShow",
+            Some(&(0i32,).to_variant()),
+            Some(glib::VariantTy::new("(b)").expect("valid type")),
+            gio::DBusCallFlags::NO_AUTO_START,
+            // A menu that cannot answer promptly falls back to the item's own
+            // popup instead of leaving the click unanswered for D-Bus' default.
+            2_000,
+            gio::Cancellable::NONE,
+            move |_result| {
+                // The reply only means the application finished preparing the
+                // menu; its boolean is not a veto (see the method docs).
+                let layout_destination = destination.clone();
+                let layout_path = about_path.clone();
+                connection.call(
+                    Some(&layout_destination),
+                    &layout_path,
+                    DBUSMENU_INTERFACE,
+                    "GetLayout",
+                    Some(&(0i32, -1i32, Vec::<String>::new()).to_variant()),
+                    Some(glib::VariantTy::new("(u(ia{sv}av))").expect("valid type")),
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    2_000,
+                    gio::Cancellable::NONE,
+                    move |result| {
+                        let menu = result
+                            .ok()
+                            .and_then(|reply| menu_from_layout(&key, &reply))
+                            .filter(|menu| !menu.entries.is_empty());
+                        on_menu(menu);
+                    },
+                );
+            },
+        );
+    }
+
+    /// Sends one `Event` back to the application's exported menu.
+    pub fn send_menu_event(&self, key: &str, item_id: i32, event: &str) {
+        let (address, menu_path) = {
+            let registry = self.shared.registry.borrow();
+            let Some(entry) = registry.items.get(key) else {
+                return;
+            };
+            (entry.address.clone(), entry.item.menu.clone())
+        };
+        let Some(menu_path) = menu_path else {
+            return;
+        };
+        let event = event.to_string();
+        let event_for_log = event.clone();
+        let destination = address.bus_name.clone();
+        let menu_path_for_log = menu_path.clone();
+        self.connection.call(
+            Some(&destination),
+            &menu_path,
+            DBUSMENU_INTERFACE,
+            "Event",
+            Some(&(item_id, event, 0i32.to_variant(), 0u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            -1,
+            gio::Cancellable::NONE,
+            move |result| {
+                if let Err(error) = result {
+                    eprintln!(
+                        "delima-shell: tray menu {event_for_log} on {menu_path_for_log} failed: {error}"
+                    );
+                }
+            },
+        );
     }
 
     fn call_item(&self, address: &ItemAddress, method: &str, x: i32, y: i32) {
@@ -701,6 +935,15 @@ fn emit_watcher_signal(
     );
 }
 
+/// SNI method a primary click must invoke for this item.
+///
+/// `ItemIsMenu` means the item has no independent window to activate, so the
+/// click opens its menu instead; that behavior predates D-Bus menu rendering and
+/// must survive it.
+fn activation_method(item_is_menu: bool) -> &'static str {
+    if item_is_menu { "ContextMenu" } else { "Activate" }
+}
+
 /// Reduces a `GetAll` property dictionary to a display-ready [`Item`].
 fn item_from_properties(key: &str, properties: &glib::Variant) -> Item {
     let dict = glib::VariantDict::new(Some(properties));
@@ -739,6 +982,8 @@ fn item_from_properties(key: &str, properties: &glib::Variant) -> Item {
         .ok()
         .flatten()
         .unwrap_or(false);
+    let menu = text("Menu")
+        .filter(|path| path != NO_DBUSMENU && valid_object_path(path));
 
     Item {
         key: key.to_string(),
@@ -750,7 +995,82 @@ fn item_from_properties(key: &str, properties: &glib::Variant) -> Item {
         attention,
         tooltip,
         item_is_menu,
+        menu,
     }
+}
+
+/// Reduces a `GetLayout` reply to the rows the Side Panel renders.
+fn menu_from_layout(key: &str, reply: &glib::Variant) -> Option<Menu> {
+    if reply.n_children() < 2 {
+        return None;
+    }
+    let root = reply.child_value(1);
+    if root.n_children() < 3 {
+        return None;
+    }
+    Some(Menu {
+        key: key.to_string(),
+        entries: menu_children(&root.child_value(2)),
+    })
+}
+
+fn menu_children(children: &glib::Variant) -> Vec<MenuEntry> {
+    if !children.is_container() {
+        return Vec::new();
+    }
+    (0..children.n_children())
+        .filter_map(|index| menu_entry(&children.child_value(index)))
+        .collect()
+}
+
+/// Parses one `(ia{sv}av)` row. Array elements arrive as variants in some
+/// bindings and as bare structs in others, so both shapes are accepted.
+fn menu_entry(value: &glib::Variant) -> Option<MenuEntry> {
+    let owned;
+    let entry = if value.is_type(glib::VariantTy::VARIANT) {
+        owned = value.child_value(0);
+        &owned
+    } else {
+        value
+    };
+    if entry.n_children() < 3 {
+        return None;
+    }
+    let id = entry.child_value(0).get::<i32>()?;
+    let dict = glib::VariantDict::new(Some(&entry.child_value(1)));
+    let text = |name: &str| -> Option<String> {
+        dict.lookup::<String>(name)
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty())
+    };
+    let kind = text("type");
+    let separator = kind.as_deref() == Some("separator");
+    let toggle_type = text("toggle-type")
+        .filter(|kind| matches!(kind.as_str(), "checkmark" | "radio"));
+    Some(MenuEntry {
+        id,
+        label: text("label").unwrap_or_default(),
+        enabled: dict
+            .lookup::<bool>("enabled")
+            .ok()
+            .flatten()
+            .unwrap_or(true),
+        visible: dict
+            .lookup::<bool>("visible")
+            .ok()
+            .flatten()
+            .unwrap_or(true),
+        separator,
+        toggle_type,
+        toggle_state: dict
+            .lookup::<i32>("toggle-state")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        icon_name: text("icon-name"),
+        children: menu_children(&entry.child_value(2)),
+    })
 }
 
 /// Extracts a human-readable tooltip from `(sa(iiay)ss)`.
@@ -1157,6 +1477,221 @@ mod tests {
         id_only.insert("Id", "Steam");
         let item = item_from_properties(":1.42", &id_only.end());
         assert_eq!(item.icon_name, "steam");
+    }
+
+    #[test]
+    fn menu_only_items_keep_context_menu_activation() {
+        assert_eq!(activation_method(false), "Activate");
+        assert_eq!(activation_method(true), "ContextMenu");
+    }
+
+    #[test]
+    fn reveal_labels_are_distinct_from_state_and_lifecycle_rows() {
+        let entry = |label: &str| MenuEntry {
+            id: 1,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            toggle_type: None,
+            toggle_state: 0,
+            icon_name: None,
+            children: Vec::new(),
+        };
+        for label in [
+            "Show Serein",
+            "Open",
+            "Restore Window",
+            "Unminimize",
+            "Activate",
+            "Bring to front",
+        ] {
+            assert!(entry(label).opens_window(), "{label}");
+        }
+        for label in [
+            "Minimize Serein",
+            "Restart Serein",
+            "Quit Serein",
+            "Close",
+            "Mute",
+            "Deafen",
+            "",
+        ] {
+            assert!(!entry(label).opens_window(), "{label}");
+        }
+
+        let mut checked = entry("Show");
+        checked.toggle_type = Some("checkmark".into());
+        checked.toggle_state = 1;
+        assert!(!checked.opens_window(), "toggle rows never reveal");
+
+        let mut disabled = entry("Open");
+        disabled.enabled = false;
+        assert!(!disabled.opens_window(), "disabled rows never reveal");
+    }
+
+    #[test]
+    fn explicit_hide_and_lifecycle_rows_are_distinct() {
+        let entry = |label: &str| MenuEntry {
+            id: 1,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            toggle_type: None,
+            toggle_state: 0,
+            icon_name: None,
+            children: Vec::new(),
+        };
+        for label in ["Minimize Serein", "Hide", "Minimise to tray"] {
+            assert!(entry(label).hides_window(), "{label}");
+        }
+        for label in ["Quit Serein", "Restart Serein", "Show Serein", ""] {
+            assert!(!entry(label).hides_window(), "{label}");
+        }
+        for label in [
+            "Quit Serein",
+            "Exit",
+            "Close",
+            "Restart Serein",
+            "Log out",
+            "Sign out",
+        ] {
+            assert!(entry(label).activates_when_hidden(), "{label}");
+        }
+        for label in ["Close to tray", "Show Serein", "Minimize Serein"] {
+            assert!(!entry(label).activates_when_hidden(), "{label}");
+        }
+        let mut toggle = entry("Quit");
+        toggle.toggle_type = Some("checkmark".into());
+        assert!(!toggle.hides_window());
+        assert!(!toggle.activates_when_hidden());
+        let mut disabled = entry("Minimize");
+        disabled.enabled = false;
+        assert!(!disabled.hides_window());
+        assert!(!disabled.activates_when_hidden());
+        assert!(!entry("Quit Serein").opens_window());
+        assert!(!entry("Minimize Serein").opens_window());
+    }
+
+    #[test]
+    fn exported_menu_path_is_read_from_item_properties() {
+        let dict = glib::VariantDict::new(None);
+        dict.insert("Menu", "/MenuBar");
+        let item = item_from_properties(":1.42", &dict.end());
+        assert_eq!(item.menu.as_deref(), Some("/MenuBar"));
+
+        let sentinel = glib::VariantDict::new(None);
+        sentinel.insert("Menu", "/NO_DBUSMENU");
+        let item = item_from_properties(":1.42", &sentinel.end());
+        assert_eq!(item.menu, None, "the sentinel path means no menu");
+
+        let missing = glib::VariantDict::new(None);
+        let item = item_from_properties(":1.42", &missing.end());
+        assert_eq!(item.menu, None);
+    }
+
+    #[test]
+    fn dbusmenu_layout_parses_labels_toggles_and_submenus() {
+        let properties = |pairs: &[(&str, glib::Variant)]| {
+            let dict = glib::VariantDict::new(None);
+            for (key, value) in pairs {
+                dict.insert_value(key, value);
+            }
+            dict.end()
+        };
+        let text = |value: &str| value.to_variant();
+        let row = |id: i32, props: glib::Variant, children: Vec<glib::Variant>| {
+            glib::Variant::tuple_from_iter([
+                id.to_variant(),
+                props,
+                glib::Variant::array_from_iter::<glib::Variant>(children),
+            ])
+        };
+        let wrapped = |row: glib::Variant| glib::Variant::from_variant(&row);
+        let reply = glib::Variant::tuple_from_iter([
+            1u32.to_variant(),
+            row(
+                0,
+                properties(&[("children-display", text("submenu"))]),
+                vec![
+                    wrapped(row(
+                        11,
+                        properties(&[
+                            ("enabled", false.to_variant()),
+                            ("label", text("bknsehan")),
+                        ]),
+                        vec![],
+                    )),
+                    wrapped(row(12, properties(&[("type", text("separator"))]), vec![])),
+                    wrapped(row(
+                        13,
+                        properties(&[("label", text("Show Serein"))]),
+                        vec![],
+                    )),
+                    wrapped(row(
+                        14,
+                        properties(&[
+                            ("label", text("Hidden")),
+                            ("visible", false.to_variant()),
+                        ]),
+                        vec![],
+                    )),
+                    wrapped(row(
+                        15,
+                        properties(&[
+                            ("label", text("Mute")),
+                            ("toggle-state", 1i32.to_variant()),
+                            ("toggle-type", text("checkmark")),
+                        ]),
+                        vec![],
+                    )),
+                    wrapped(row(
+                        20,
+                        properties(&[("label", text("More"))]),
+                        vec![wrapped(row(
+                            21,
+                            properties(&[("label", text("Nested"))]),
+                            vec![],
+                        ))],
+                    )),
+                ],
+            ),
+        ]);
+        let menu = menu_from_layout(":1.668", &reply).expect("menu");
+        assert_eq!(menu.key, ":1.668");
+        assert_eq!(menu.entries.len(), 6);
+
+        assert_eq!(menu.entries[0].id, 11);
+        assert_eq!(menu.entries[0].label, "bknsehan");
+        assert!(!menu.entries[0].enabled);
+        assert!(menu.entries[1].separator);
+        assert_eq!(menu.entries[2].label, "Show Serein");
+        assert!(menu.entries[2].enabled);
+        assert!(!menu.entries[3].visible);
+
+        let mute = &menu.entries[4];
+        assert_eq!(mute.toggle_type.as_deref(), Some("checkmark"));
+        assert!(mute.is_checked());
+        assert!(!mute.is_submenu());
+
+        let more = &menu.entries[5];
+        assert!(more.is_submenu());
+        assert_eq!(more.children[0].label, "Nested");
+    }
+
+    #[test]
+    fn empty_or_malformed_menu_layouts_have_no_rows() {
+        let empty = glib::Variant::parse(
+            Some(glib::VariantTy::new("(u(ia{sv}av))").expect("layout type")),
+            "(1, (0, @a{sv} {}, @av []))",
+        )
+        .expect("parse empty layout");
+        let menu = menu_from_layout(":1.42", &empty).expect("menu");
+        assert!(menu.entries.is_empty());
+
+        let unrelated = glib::Variant::parse(None, "('not a layout',)").expect("parse tuple");
+        assert_eq!(menu_from_layout(":1.42", &unrelated), None);
     }
 
     #[test]

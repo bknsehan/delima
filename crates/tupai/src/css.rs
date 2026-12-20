@@ -992,6 +992,27 @@ mod tests {
         ] {
             assert!(css.contains(rule), "missing accent override for `{rule}`");
         }
+        // The stock themes put a 1px border in their own accent on the filled
+        // track. Overriding only the background leaves that rim behind, which
+        // is exactly the thin blue edge a custom accent exposed; the fill rule
+        // must clear it (and any stock gradient) itself.
+        for rule in ["scale > trough > highlight", "scale > trough > fill"] {
+            let body = rule_body(&css, rule);
+            assert!(
+                body.contains("border: none;"),
+                "`{rule}` keeps the stock theme's border: {body}"
+            );
+            assert!(
+                body.contains("background-image: none;"),
+                "`{rule}` keeps a stock theme gradient: {body}"
+            );
+        }
+        // One focus ring, in the accent: the stock ring on the trough/knob
+        // would otherwise stay blue under a custom accent.
+        assert!(
+            css.contains("scale:focus:focus-visible > trough > slider"),
+            "the inherited focus ring on the trough/knob must be cleared"
+        );
         // The accent rules must reference the token, never a literal colour.
         for line in css.lines().filter(|line| line.contains("@cr_accent")) {
             assert!(
@@ -1844,6 +1865,9 @@ mod rendered_accent {
     const DELIMA: (u8, u8, u8) = (0xe1, 0x1d, 0x48);
     /// The stock theme's accent, which must never appear.
     const STOCK_BLUE: (u8, u8, u8) = (0x35, 0x84, 0xe4);
+    /// The stock dark theme's accent, used by `scale > trough > highlight`'s
+    /// inherited border and therefore the exact blue this test pins.
+    const STOCK_BLUE_DARK: (u8, u8, u8) = (0x15, 0x53, 0x9e);
     /// Render size shared by every case: wide enough for a track, tall enough
     /// for a border ring.
     const SIZE: (i32, i32) = (240, 34);
@@ -2055,6 +2079,26 @@ mod rendered_accent {
             .count()
     }
 
+    /// How many opaque pixels are clearly blue.
+    ///
+    /// A rendered slider has no legitimate blue: the fill and knob use the
+    /// configured accent and `@cr_on_accent`, and the remaining strokes are
+    /// neutral. The stock themes' accents are the only blue that can appear
+    /// (the fill's inherited border), so any such pixel is leaked chrome.
+    /// Comparing channels rather than exact values also catches the light and
+    /// dark stock accents at any antialiasing alpha.
+    fn count_bluish(data: &[u8]) -> usize {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[3] > 24)
+            .filter(|pixel| {
+                pixel[2] > pixel[0].saturating_add(24)
+                    && pixel[2] > pixel[1].saturating_add(24)
+            })
+            .count()
+    }
+
     /// Presents `widget` in a window and renders it.
     ///
     /// `focus` runs after the window is presented but before the frame is
@@ -2109,27 +2153,35 @@ mod rendered_accent {
     fn a_slider_paints_its_fill_in_the_accent() {
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
         scale.set_value(80.0);
+        scale.set_valign(gtk::Align::Center);
         let Some(data) = present_and_render(&scale) else {
             eprintln!("no display; skipping rendered accent test");
             return;
         };
         let accent = count_near(&data, DELIMA, 40);
-        let blue = count_near(&data, STOCK_BLUE, 40);
         assert!(accent > 20, "slider fill is not the accent: {accent} px");
-        assert_eq!(blue, 0, "slider still paints the stock blue: {blue} px");
+        // The fill's inherited border is the exact stock accent in each
+        // scheme; both must be gone, not merely outside a loose tolerance.
+        for (name, stock) in [("light", STOCK_BLUE), ("dark", STOCK_BLUE_DARK)] {
+            let leaked = count_near(&data, stock, 8);
+            assert_eq!(leaked, 0, "slider paints the stock {name} blue: {leaked} px");
+        }
+        let bluish = count_bluish(&data);
+        assert_eq!(bluish, 0, "slider fill keeps a blue edge: {bluish} px");
     }
 
     #[gtk::test]
     fn a_focused_slider_paints_no_stock_blue() {
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
         scale.set_value(80.0);
+        scale.set_valign(gtk::Align::Center);
         let Some(data) = focused_frame(&scale) else {
             return;
         };
-        let blue = count_near(&data, STOCK_BLUE, 40);
+        let bluish = count_bluish(&data);
         assert_eq!(
-            blue, 0,
-            "focused slider still paints the stock blue: {blue} px"
+            bluish, 0,
+            "focused slider still paints the stock blue: {bluish} px"
         );
     }
 

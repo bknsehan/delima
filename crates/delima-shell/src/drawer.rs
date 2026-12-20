@@ -28,15 +28,25 @@ pub const OVERVIEW_MARGIN: i32 = 24;
 /// Fixed width ceiling for the compact Start Sheet on large displays.
 const LAUNCHER_MAX_W: i32 = 560;
 
-/// Computes the compact Start Sheet `(width, height)` (~30–35% screen area).
+/// Computes the compact Start Sheet `(width, height)` for `scale` percent.
+///
+/// `output_w`/`output_h` are logical work-area dimensions (already clear of
+/// the panel). The scaled sheet never grows past that area: the launcher grid
+/// keeps its own scroller, so a large scale on a small output scrolls instead
+/// of hanging off the display.
 #[must_use]
-pub fn compact_sheet_size(output_w: i32, output_h: i32) -> (i32, i32) {
-    let w = (output_w * 38 / 100)
-        .clamp(480, LAUNCHER_MAX_W)
-        .min((output_w - 32).max(320));
-    let h = (output_h * 46 / 100)
-        .clamp(360, 460)
-        .min((output_h - 80).max(260));
+pub fn compact_sheet_size(output_w: i32, output_h: i32, scale: u8) -> (i32, i32) {
+    let factor = f64::from(tupai::Appearance::clamp_launcher_scale(scale)) / 100.0;
+    let base_w = (output_w * 38 / 100).clamp(480, LAUNCHER_MAX_W);
+    let base_h = (output_h * 46 / 100).clamp(360, 460);
+    let scaled_w = (f64::from(base_w) * factor).round() as i32;
+    let scaled_h = (f64::from(base_h) * factor).round() as i32;
+    let max_w = (output_w - 32).max(320);
+    let max_h = (output_h - 80).max(260);
+    let w = scaled_w
+        .clamp(480, LAUNCHER_MAX_W * 3 / 2)
+        .min(max_w);
+    let h = scaled_h.clamp(360, 690).min(max_h);
     (w, h)
 }
 
@@ -125,6 +135,10 @@ pub struct Drawer {
     profile: ProfileCard,
     _profile_monitors: Vec<gtk::gio::FileMonitor>,
     on_close: Rc<dyn Fn()>,
+    /// Last requested overlay `(width, height)`, reapplied when the scale changes.
+    size: Cell<(i32, i32)>,
+    /// Start Sheet scale in percent.
+    scale: Cell<u8>,
 }
 
 impl Drawer {
@@ -203,6 +217,8 @@ impl Drawer {
             profile,
             _profile_monitors: monitors,
             on_close,
+            size: Cell::new((0, 0)),
+            scale: Cell::new(tupai::Appearance::DEFAULT_LAUNCHER_SCALE),
         };
         drawer.wire();
         drawer
@@ -214,8 +230,27 @@ impl Drawer {
 
     /// Locks the compact Start Sheet to fixed dimensions for the output.
     pub fn set_overview_size(&self, width: i32, height: i32) {
+        self.size.set((width, height));
+        self.apply_size();
+    }
+
+    /// Applies the Launcher Scale without changing tile choices or groups.
+    pub fn set_scale(&self, percent: u8) {
+        let percent = tupai::Appearance::clamp_launcher_scale(percent);
+        if self.scale.replace(percent) == percent {
+            return;
+        }
+        self.launcher.set_scale(percent);
+        self.apply_size();
+    }
+
+    fn apply_size(&self) {
+        let (width, height) = self.size.get();
+        if width <= 0 || height <= 0 {
+            return;
+        }
         self.root.set_size_request(width, height);
-        let (sheet_w, sheet_h) = compact_sheet_size(width, height);
+        let (sheet_w, sheet_h) = compact_sheet_size(width, height, self.scale.get());
         let grid_w = (sheet_w - 28).max(120);
         let grid_h = (sheet_h - 138).max(180);
         self.launcher.set_grid_viewport(grid_w, grid_h);
@@ -680,6 +715,38 @@ bob:x:1001:1001::/home/bob:/bin/bash
         assert!(profile_from_passwd(passwd, "missing", Path::new("/fallback")).is_none());
         assert_eq!(initials_for("Alice Example"), "AE");
         assert_eq!(initials_for("bob"), "BO");
+    }
+
+    #[test]
+    fn launcher_scale_stays_inside_every_work_area() {
+        // Logical work areas: 1080p at 1x, 1440p at 1.25x, 4K at 1.5x, and
+        // 4K at 1x. The panel already sits outside this box.
+        for (width, height) in [
+            (1920, 1042),
+            (2048, 1114),
+            (2560, 1402),
+            (3840, 2112),
+        ] {
+            for scale in [80, 100, 125, 150] {
+                let (sheet_w, sheet_h) = compact_sheet_size(width, height, scale);
+                assert!(
+                    sheet_w <= (width - 32).max(320),
+                    "sheet {sheet_w} exceeds {width} at {scale}%"
+                );
+                assert!(
+                    sheet_h <= (height - 80).max(260),
+                    "sheet {sheet_h} exceeds {height} at {scale}%"
+                );
+                // The grid keeps a usable viewport; taller content scrolls.
+                assert!((sheet_w - 28).max(120) > 0);
+                assert!((sheet_h - 138).max(180) > 0);
+            }
+        }
+
+        // The sheet grows with the scale on a display with room to spare.
+        assert_eq!(compact_sheet_size(3840, 2112, 100), (560, 460));
+        assert_eq!(compact_sheet_size(3840, 2112, 125), (700, 575));
+        assert_eq!(compact_sheet_size(3840, 2112, 150), (840, 690));
     }
 
     #[gtk::test]

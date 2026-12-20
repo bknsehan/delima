@@ -29,7 +29,7 @@ use crate::shell_config::ShellConfig;
 use crate::shell_ipc::Bridge;
 use crate::shell_state::{ShellEvent, ShellMode, ShellState, TrayPage};
 use crate::side_panel::{SidePanel, TrayAppItem};
-use crate::taskbar::{RunningWindow, TaskbarAction, WindowFeed};
+use crate::taskbar::{RunningWindow, TaskbarAction, TrayOnlyWindows, WindowFeed};
 use crate::tray_popover::TrayPopover;
 use crate::workspaces::{WorkspaceActions, WorkspaceOverviewHandle};
 
@@ -63,6 +63,9 @@ pub struct ShellView {
     island: FullscreenIsland,
     /// Live window snapshot shared by the panel and the workspace overview.
     windows: WindowFeed,
+    /// Windows explicitly hidden through their own tray menu. Kept separate
+    /// from `minimized` so an ordinary minimize never loses its taskbar slot.
+    tray_only: Rc<RefCell<TrayOnlyWindows>>,
     toast: NotificationToast,
     osd: VolumeOsd,
     alt_tab: AltTab,
@@ -202,6 +205,8 @@ impl ShellView {
         // mode and panel preset it loaded before building the surfaces.
         config.set_surface_mode(theme.surface_mode());
         config.set_panel_size(theme.panel_size());
+        config.set_panel_height(theme.panel_height());
+        config.set_panel_icon_size(theme.panel_icon_size());
         // A `--wallpaper` on the command line wins over an empty `wallpaper=`
         // in the shared file, and is written back so the next save by any other
         // process (a tint toggle, a panel preset) cannot erase the backdrop.
@@ -282,7 +287,11 @@ impl ShellView {
                     bridge.send(delima_ipc::Command::MoveWindowToWorkspace { id, workspace });
                 }
             };
-            WorkspaceActions::new(select, add, remove, focus, move_window)
+            let snap = {
+                let bridge = bridge.clone();
+                move || bridge.send(delima_ipc::Command::SnapDominant)
+            };
+            WorkspaceActions::new(select, add, remove, focus, move_window, snap)
         };
         // Persistent Start canvas: groups, tile sizes, hidden apps.
         let launcher_store = LauncherStore::load(launcher_config_path(), &apps);
@@ -319,11 +328,13 @@ impl ShellView {
                 },
             )
         };
+        drawer.set_scale(theme.launcher_scale());
         // Deferred Settings entry: tray pages can deep-link directly to
         // `network` or `audio`, while fallback entry points open the default page.
         let settings_slot: TraySettingsSlot = Rc::new(RefCell::new(None));
-        let clipboard_store: Rc<RefCell<ClipboardStore>> =
-            Rc::new(RefCell::new(ClipboardStore::new()));
+        let clipboard_store: Rc<RefCell<ClipboardStore>> = Rc::new(RefCell::new(
+            ClipboardStore::open(crate::clipboard::pins_file_path()),
+        ));
         // The popover is built before the view exists, so the copy callback
         // reaches the view through a weak handle installed after construction.
         let copy_slot: CopySlot = Rc::new(RefCell::new(None));
@@ -382,16 +393,23 @@ impl ShellView {
             )
         };
         // Tray chip clicks route back through the live SNI service once the
-        // shell is mounted.
+        // shell is mounted. Right-clicks are handled by the Side Panel itself
+        // because they need the tray icon as their popover anchor.
         {
             let activate_runtime = runtime.clone();
+            let tray_windows = windows.clone();
+            let tray_bridge = bridge.clone();
+            side_panel.tray_apps().set_activate_handler(move |key, restore_id| {
+                activate_runtime.activate_tray_item(key);
+                restore_tray_window(&tray_windows, &tray_bridge, restore_id);
+            });
+            let restore_windows = windows.clone();
+            let restore_bridge = bridge.clone();
             side_panel
                 .tray_apps()
-                .set_activate_handler(move |id| activate_runtime.activate_tray_item(id));
-            let menu_runtime = runtime.clone();
-            side_panel
-                .tray_apps()
-                .set_context_menu_handler(move |id| menu_runtime.context_menu_tray_item(id));
+                .set_restore_handler(move |id| {
+                    restore_tray_window(&restore_windows, &restore_bridge, id);
+                });
         }
 
         let scrim = GtkBox::new(Orientation::Vertical, 0);
@@ -455,6 +473,7 @@ impl ShellView {
             panel,
             island,
             windows,
+            tray_only: Rc::new(RefCell::new(TrayOnlyWindows::default())),
             toast: NotificationToast::new(),
             osd: VolumeOsd::new(),
             alt_tab: AltTab::new(),
@@ -469,7 +488,7 @@ impl ShellView {
                 drawer: drawer_revealer(),
                 ws_overview: drawer_revealer(),
                 toast: revealer(
-                    toast_placement(ShellMode::Normal, config.panel_size().height()).transition,
+                    toast_placement(ShellMode::Normal, config.panel_height()).transition,
                     Align::End,
                 ),
                 osd: osd_revealer,
@@ -528,6 +547,33 @@ impl ShellView {
         let weak = Rc::downgrade(&view);
         *view.self_weak.borrow_mut() = weak.clone();
         *cue_slot.borrow_mut() = weak.clone();
+        {
+            // An explicit `Minimize`/`Hide` row is the only signal that turns a
+            // window into a tray-only entry; the application decides when its
+            // window actually unmaps.
+            let weak = weak.clone();
+            view.side_panel
+                .tray_apps()
+                .set_hide_to_tray_handler(move |restore_id| {
+                    if let Some(view) = weak.upgrade() {
+                        view.mark_tray_only(restore_id);
+                    }
+                });
+        }
+        {
+            // Serein queues `Quit` while minimized and only runs it once its
+            // tray item is activated, exactly like a tray left-click. Replay
+            // that path after the app has handled the menu event, while the app
+            // still owns its confirmation dialog and exit.
+            let weak = weak.clone();
+            view.side_panel
+                .tray_apps()
+                .set_activate_when_hidden_handler(move |key, restore_id| {
+                    if let Some(view) = weak.upgrade() {
+                        view.activate_tray_after_action(key, restore_id);
+                    }
+                });
+        }
         {
             let weak = weak.clone();
             *session_slot.borrow_mut() = Some(Box::new(move |action| {
@@ -591,7 +637,11 @@ impl ShellView {
                 let limit = delima_ipc::prefs::get("clipboard_limit", "25");
                 if next != clear || limit != last {
                     if next != clear {
-                        *view.clipboard_store.borrow_mut() = ClipboardStore::new();
+                        // Reloading from disk keeps pinned entries while
+                        // dropping the in-memory unpinned history.
+                        *view.clipboard_store.borrow_mut() = ClipboardStore::open(
+                            crate::clipboard::pins_file_path(),
+                        );
                     }
                     view.clipboard_store.borrow_mut().trim_unpinned();
                     if view.active_tray() == Some(TrayPage::Clipboard) {
@@ -633,6 +683,16 @@ impl ShellView {
                     view.launch_desktop_app(app);
                 }
                 true
+            })
+        });
+        // Pin/unpin feedback is transient and announced, never a persistent
+        // line at the bottom of the Start sheet.
+        crate::launcher::set_toast_hook({
+            let weak = weak.clone();
+            Rc::new(move |title: &str, body: &str| {
+                if let Some(view) = weak.upgrade() {
+                    view.show_status_toast(title, body);
+                }
             })
         });
         // The inline calculator copies through the same compositor clipboard
@@ -690,8 +750,14 @@ impl ShellView {
         backdrop.set_child(Some(&desktop));
         backdrop.add_overlay(&self.placeholder);
 
-        self.revealers.panel.set_child(Some(self.panel.widget()));
+        // Native mounts host the panel directly in the `delima-shell` layer
+        // window; attaching it to the preview revealer as well leaves the
+        // revealer holding a stale child pointer, and hiding/reshowing the
+        // preview revealer (e.g. entering Workspace Overview) then unmaps the
+        // live native panel even though its surface stays mapped. Keep the
+        // preview tree empty in native mode.
         if !self.native {
+            self.revealers.panel.set_child(Some(self.panel.widget()));
             self.revealers
                 .bottom_island
                 .set_child(Some(self.island.widget()));
@@ -1117,8 +1183,73 @@ impl ShellView {
 
     /// Replaces the taskbar's and the overview's running-window snapshot.
     pub fn set_windows(&self, windows: Vec<RunningWindow>) {
-        self.panel.set_windows(windows.clone());
+        if self.tray_only.borrow().is_empty() {
+            self.panel.set_windows(windows.clone());
+            self.windows.set(windows);
+            return;
+        }
+        self.tray_only.borrow_mut().observe(&windows);
+        let taskbar_windows = self.tray_only.borrow().taskbar_windows(&windows);
+        self.panel.set_windows(taskbar_windows);
         self.windows.set(windows);
+    }
+
+    /// Marks an app whose tray menu explicitly hid its window.
+    fn mark_tray_only(&self, identity: &str) {
+        if identity.trim().is_empty() {
+            return;
+        }
+        self.tray_only.borrow_mut().mark(identity);
+        self.refresh_tray_only();
+    }
+
+    /// Completes a quit/close menu row for an app whose window is not visible.
+    ///
+    /// The first call waits for the application to process the menu event; a
+    /// second bounded attempt covers a window that was still animating its
+    /// minimize when the first activation landed. No force-kill and no bypass:
+    /// the application still runs its own quit/confirmation path.
+    fn activate_tray_after_action(&self, key: &str, restore_id: &str) {
+        let key = key.to_string();
+        let restore_id = restore_id.to_string();
+        self.activate_tray_once(key.clone(), restore_id.clone(), 350);
+        self.activate_tray_once(key, restore_id, 1_600);
+    }
+
+    fn activate_tray_once(&self, key: String, restore_id: String, delay_ms: u64) {
+        let weak = self.self_weak.borrow().clone();
+        gtk::glib::timeout_add_local_once(
+            std::time::Duration::from_millis(delay_ms),
+            move || {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                // The app may have completed the quit before this attempt.
+                // Do not call a dead bus name or focus a vanished window.
+                if !view
+                    .side_panel
+                    .tray_apps()
+                    .snapshot()
+                    .iter()
+                    .any(|item| item.id == key)
+                {
+                    return;
+                }
+                // A quit/close row is an explicit request, so a retry may
+                // re-activate the window even if a confirmation dialog is
+                // already visible. The application still owns the decision.
+                view.runtime.activate_tray_item(&key);
+                restore_tray_window(&view.windows, &view.bridge, &restore_id);
+            },
+        );
+    }
+
+    /// Re-applies tray-only markers to the current snapshot.
+    fn refresh_tray_only(&self) {
+        let windows = self.windows.get();
+        self.tray_only.borrow_mut().observe(&windows);
+        let taskbar_windows = self.tray_only.borrow().taskbar_windows(&windows);
+        self.panel.set_windows(taskbar_windows);
     }
 
     /// Adopts one live window thumbnail from the compositor.
@@ -1984,7 +2115,7 @@ impl ShellView {
         // margin follows the mode's chrome. Natively the toast has its own
         // layer surface and the placement is applied there instead.
         if !self.native {
-            let placement = toast_placement(mode, self.config.panel_size().height());
+            let placement = toast_placement(mode, self.config.panel_height());
             self.apply_preview_toast_placement(placement);
         }
 
@@ -2269,18 +2400,15 @@ impl ShellView {
             });
         }
 
-        for island in [false, true] {
-            let weak = weak.clone();
-            let snap = move || {
-                if let Some(view) = weak.upgrade() {
-                    view.bridge.send(delima_ipc::Command::SnapDominant);
-                }
-            };
-            if island {
-                self.island.set_workspace_snap(snap);
-            } else {
-                self.panel.set_workspace_snap(snap);
-            }
+        // The workspace indicator's middle-click and the overview's Center
+        // Workspace button dispatch the same compositor command.
+        {
+            let snap = self.ws_overview.snap_action();
+            self.island.set_workspace_snap(move || snap());
+        }
+        {
+            let snap = self.ws_overview.snap_action();
+            self.panel.set_workspace_snap(move || snap());
         }
         // Clicking the workspace indicator on the panel toggles Workspace Overview.
         {
@@ -2588,8 +2716,12 @@ impl ShellView {
             let apply = move |config: &crate::shell_config::ShellConfig| {
                 if let Some(view) = weak.upgrade() {
                     let preset = config.panel_size();
-                    view.panel.set_size(preset);
-                    view.sync_native_panel_height(preset.height());
+                    view.panel.set_metrics(
+                        preset,
+                        config.panel_height(),
+                        config.panel_icon_size(),
+                    );
+                    view.sync_native_panel_height(config.panel_height());
                     view.theme.set_surface_mode(config.surface_mode());
                     view.apply_surface_mode(config.surface_mode());
                     view.refresh_native_quick();
@@ -2612,6 +2744,9 @@ impl ShellView {
                 };
                 config.set_surface_mode(view.theme.surface_mode());
                 config.set_panel_size(view.theme.panel_size());
+                config.set_panel_height(view.theme.panel_height());
+                config.set_panel_icon_size(view.theme.panel_icon_size());
+                view.drawer.set_scale(view.theme.launcher_scale());
                 // Glass Opacity from another process: the CSS provider reloads
                 // itself, and the backdrop may have changed too.
                 let clock_24h = view.theme.clock_24h();
@@ -2709,8 +2844,18 @@ impl ShellView {
     /// the Side Panel's Background Apps slot.
     fn start_tray_apps(&self) {
         let registry = self.side_panel.tray_apps().clone();
+        let tray_only = self.tray_only.clone();
+        let weak = self.self_weak.borrow().clone();
         self.runtime.start_tray_apps(move |items| {
-            registry.set_items(items.into_iter().map(tray_app_item).collect());
+            let mapped: Vec<TrayAppItem> = items.into_iter().map(tray_app_item).collect();
+            let live: Vec<String> = mapped.iter().map(|item| item.restore_id.clone()).collect();
+            registry.set_items(mapped);
+            // A vanished tray icon is the only recovery path left for a
+            // tray-only window: clear its marker so the taskbar slot returns.
+            tray_only.borrow_mut().retain_trays(&live);
+            if let Some(view) = weak.upgrade() {
+                view.refresh_tray_only();
+            }
         });
     }
 
@@ -3107,7 +3252,7 @@ impl ShellView {
         // empty input region whenever no toast is shown.
         windows.set_toast_visible(
             toast,
-            toast_placement(mode, self.config.panel_size().height()),
+            toast_placement(mode, self.config.panel_height()),
         );
         windows.set_tray_visible(active_tray);
         windows.set_sidepanel_visible(side_panel);
@@ -3601,6 +3746,19 @@ impl ShellView {
         self.hide_toast();
     }
 
+    /// Shows a brief status toast and announces it to assistive technology.
+    fn show_status_toast(&self, title: &str, body: &str) {
+        self.show_toast(title, body);
+        let message = if body.trim().is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}. {body}")
+        };
+        self.toast
+            .widget()
+            .announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
     fn show_toast(&self, title: &str, body: &str) {
         let weak_revealer = self.revealers.toast.downgrade();
         let weak_toast = self.toast.widget().downgrade();
@@ -3880,7 +4038,7 @@ pub fn mount_preview(application: &gtk::Application, view: &Rc<ShellView>) -> tu
 }
 
 /// Reads the shared `reduced_motion` flag the compositor also honors.
-fn appearance_reduced_motion() -> bool {
+pub(crate) fn appearance_reduced_motion() -> bool {
     let Ok(text) = std::fs::read_to_string(tupai::appearance_path()) else {
         return false;
     };
@@ -4203,6 +4361,44 @@ pub fn toast_placement(mode: ShellMode, panel_height: i32) -> ToastPlacement {
     }
 }
 
+/// Picks the live window an SNI chip or its exported `Show`/`Open` row reveals.
+///
+/// The tray item id (`serein`) and the toplevel app id
+/// (`cz.viceverse.serein`) frequently differ, so both sides use the shared
+/// `app_ids_match` rule. A focused visible window wins, then the first visible
+/// one, then a minimized window so restore still has a target.
+fn tray_window_id(windows: &[RunningWindow], tray_id: &str) -> Option<u32> {
+    if tray_id.trim().is_empty() {
+        return None;
+    }
+    let mut first_visible = None;
+    let mut first = None;
+    for window in windows {
+        if !delima_ipc::app_ids_match(&window.app_id, tray_id) {
+            continue;
+        }
+        if window.focused && !window.minimized {
+            return Some(window.id);
+        }
+        if !window.minimized && first_visible.is_none() {
+            first_visible = Some(window.id);
+        }
+        first.get_or_insert(window.id);
+    }
+    first_visible.or(first)
+}
+
+/// Focuses the window behind a tray chip after the application's own action.
+///
+/// `Activate` and an exported `Show` row can leave a client-minimized window
+/// hidden; the compositor `FocusWindow` command restores it and switches to its
+/// workspace. A tray-only daemon with no toplevel simply has nothing to focus.
+fn restore_tray_window(windows: &WindowFeed, bridge: &Bridge, tray_id: &str) {
+    if let Some(id) = tray_window_id(&windows.get(), tray_id) {
+        bridge.send(delima_ipc::Command::FocusWindow(id));
+    }
+}
+
 /// Maps one SNI item onto the Side Panel chip model.
 fn tray_app_item(item: crate::backends::sni::Item) -> TrayAppItem {
     let crate::backends::sni::Item {
@@ -4232,6 +4428,7 @@ fn tray_app_item(item: crate::backends::sni::Item) -> TrayAppItem {
     };
     TrayAppItem {
         id: key,
+        restore_id: if !id.trim().is_empty() { id } else { name.clone() },
         name,
         icon_name,
         icon_path,
@@ -4282,6 +4479,147 @@ fn workspace_overview_card_hit(root: &gtk::Widget, cards: &[gtk::Widget], x: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gtk::test]
+    fn native_mode_never_attaches_the_panel_to_the_preview_revealer() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "delima-native-panel-{}-{unique}.conf",
+            std::process::id()
+        ));
+        let theme = ThemeManager::install_with_path(path.clone());
+        let view = ShellView::new_with_mode(Vec::new(), theme, None, true);
+        assert!(view.native);
+        assert!(
+            view.revealers.panel.child().is_none(),
+            "a native panel must be hosted only by the layer window"
+        );
+        assert!(
+            view.panel.widget().parent().is_none(),
+            "the panel is mounted by `mount_native`, not the preview tree"
+        );
+
+        // Entering Workspace Overview used to hide the preview revealer and
+        // unmap this reparented panel through its stale child pointer.
+        view.apply(ShellEvent::ToggleWorkspaceOverview);
+        assert_eq!(view.mode(), ShellMode::WorkspaceOverview);
+        assert!(view.revealers.panel.child().is_none());
+
+        view.shutdown();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gtk::test]
+    fn center_camera_refresh_updates_the_panel_while_overview_stays_open() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+        view.apply(ShellEvent::ToggleWorkspaceOverview);
+        assert_eq!(view.mode(), ShellMode::WorkspaceOverview);
+
+        // The compositor's `SnapDominant` answer arrives as `CameraPos`; the
+        // panel must adopt it without closing the Overview.
+        view.set_camera_pos(500, 2, 4);
+        assert_eq!(view.mode(), ShellMode::WorkspaceOverview);
+        assert_eq!(view.panel.workspace_camera(), (500, 1, 4));
+        assert_eq!(
+            view.panel.workspace_tooltip().as_deref(),
+            Some("Workspace 2 of 4 (scroll or drag to switch)")
+        );
+
+        view.set_camera_pos(0, 1, 4);
+        assert_eq!(view.mode(), ShellMode::WorkspaceOverview);
+        assert_eq!(view.panel.workspace_camera(), (0, 0, 4));
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
+    }
+
+    #[gtk::test]
+    fn tray_only_marker_filters_the_taskbar_but_keeps_the_restore_snapshot() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+        let hidden = RunningWindow {
+            id: 1,
+            app_id: "cz.viceverse.serein".into(),
+            title: "Serein".into(),
+            workspace: 1,
+            focused: false,
+            minimized: true,
+            visible: false,
+            geometry: delima_ipc::WindowGeometry::default(),
+            parent_id: None,
+        };
+        view.set_windows(vec![hidden.clone()]);
+        assert!(
+            !view.tray_only.borrow().hides(&hidden),
+            "an ordinary minimize stays in the taskbar"
+        );
+
+        view.mark_tray_only("serein");
+        assert!(view.tray_only.borrow().hides(&hidden));
+        assert_eq!(
+            view.windows.get(),
+            vec![hidden.clone()],
+            "the restore/overview snapshot still owns the hidden window"
+        );
+
+        // Restoring it clears the marker and the taskbar slot returns.
+        let mut restored = hidden;
+        restored.minimized = false;
+        restored.visible = true;
+        view.set_windows(vec![restored.clone()]);
+        assert!(!view.tray_only.borrow().hides(&restored));
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
+    }
+
+    #[test]
+    fn tray_chip_window_lookup_matches_app_ids_and_prefers_visible_windows() {
+        let window = |id, app_id: &str, focused, minimized, visible| RunningWindow {
+            id,
+            app_id: app_id.into(),
+            title: String::new(),
+            workspace: 1,
+            focused,
+            minimized,
+            visible,
+            geometry: delima_ipc::WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            parent_id: None,
+        };
+        let windows = vec![
+            window(1, "cz.viceverse.serein", false, true, false),
+            window(2, "cz.viceverse.serein", false, false, true),
+            window(3, "org.example.other", true, false, true),
+        ];
+        assert_eq!(tray_window_id(&windows, "serein"), Some(2));
+        assert_eq!(tray_window_id(&windows, "cz.viceverse.serein"), Some(2));
+        assert_eq!(tray_window_id(&windows, "other"), Some(3));
+        assert_eq!(tray_window_id(&windows, "unknown"), None);
+        assert_eq!(tray_window_id(&windows, ""), None);
+
+        let minimized_only = vec![window(4, "cz.viceverse.serein", false, true, false)];
+        assert_eq!(
+            tray_window_id(&minimized_only, "serein"),
+            Some(4),
+            "a minimized window is still a restore target"
+        );
+
+        let focused = vec![
+            window(5, "serein", false, false, true),
+            window(6, "serein", true, false, true),
+        ];
+        assert_eq!(tray_window_id(&focused, "serein"), Some(6));
+    }
 
     #[test]
     fn initial_wallpaper_prefers_the_theme_wallpaper_when_cli_is_absent() {

@@ -199,6 +199,10 @@ struct DragState {
     pressed: bool,
     start: (f64, f64),
     moved: bool,
+    /// Button whose press the terminal handled itself (link activation or
+    /// Shift+right-click menu); its release must be consumed too, never
+    /// forwarded to a mouse-reporting TUI.
+    terminal_button: Option<u32>,
 }
 
 /// Explicit navigation input awaiting PTY-confirmed cursor movement.
@@ -885,10 +889,21 @@ impl TerminalPane {
         Some(text)
     }
 
+    /// Publishes text to one GTK clipboard and flushes the Wayland connection
+    /// immediately, so a paste in the next focused app cannot race a queued
+    /// `set_selection` request and read the previous owner's text.
+    fn publish_clipboard_text(&self, target: ClipboardTarget, text: &str) {
+        match target {
+            ClipboardTarget::Clipboard => self.inner.area.clipboard().set_text(text),
+            ClipboardTarget::Primary => self.inner.area.primary_clipboard().set_text(text),
+        }
+        self.inner.area.display().flush();
+    }
+
     /// Copies the selection to `CLIPBOARD` (explicit `Copy`).
     pub fn copy_selection(&self) {
         if let Some(text) = self.selection_for_clipboard() {
-            self.inner.area.clipboard().set_text(&text);
+            self.publish_clipboard_text(ClipboardTarget::Clipboard, &text);
         }
     }
 
@@ -897,7 +912,7 @@ impl TerminalPane {
     fn copy_drag_selection(&self) {
         if let Some(text) = self.selection_for_clipboard() {
             self.inner.area.primary_clipboard().set_text(&text);
-            self.inner.area.clipboard().set_text(&text);
+            self.publish_clipboard_text(ClipboardTarget::Clipboard, &text);
         }
     }
 
@@ -1565,10 +1580,9 @@ impl TerminalPane {
                     hook(self.inner.id, title);
                 }
             }
-            SessionEvent::ClipboardStore(kind, text) => match clipboard_target(kind) {
-                ClipboardTarget::Clipboard => self.inner.area.clipboard().set_text(&text),
-                ClipboardTarget::Primary => self.inner.area.primary_clipboard().set_text(&text),
-            },
+            SessionEvent::ClipboardStore(kind, text) => {
+                self.publish_clipboard_text(clipboard_target(kind), &text);
+            }
             SessionEvent::Bell => self.inner.area.queue_draw(),
             SessionEvent::Exited => {
                 self.inner.session.borrow_mut().mark_exited();
@@ -1658,8 +1672,10 @@ impl TerminalPane {
                 .current_modifiers()
                 .contains(gdk::ModifierType::SHIFT_MASK);
             if !reporting || shift {
+                self.inner.drag.borrow_mut().terminal_button = Some(gdk::BUTTON_SECONDARY);
                 self.show_context_menu(x, y);
             } else {
+                self.inner.drag.borrow_mut().terminal_button = None;
                 let (row, column) = self.cell_at(x, y);
                 let sequence =
                     mouse::mouse_report(mode, Button::Right, column, row, true, self.modifiers());
@@ -1676,6 +1692,22 @@ impl TerminalPane {
             let session = self.inner.session.borrow();
             cell_and_side_at(&metrics, x, y, session.columns(), session.rows())
         };
+        let ctrl = self
+            .current_modifiers()
+            .contains(gdk::ModifierType::CONTROL_MASK);
+        // Ctrl+click on a recognized link is a terminal gesture: consume the
+        // press here so a mouse-reporting TUI never sees it, then open the
+        // target on release if the pointer did not drag.
+        if ctrl && self.link_at(row, column).is_some() {
+            *self.inner.drag.borrow_mut() = DragState {
+                pressed: true,
+                start: (x, y),
+                moved: false,
+                terminal_button: Some(gdk::BUTTON_PRIMARY),
+            };
+            self.inner.area.queue_draw();
+            return;
+        }
         let mode = self.inner.session.borrow().mode();
         let reporting = mouse::mouse_reporting(mode);
         if reporting {
@@ -1692,6 +1724,7 @@ impl TerminalPane {
             pressed: true,
             start: (x, y),
             moved: false,
+            terminal_button: None,
         };
         self.inner.area.queue_draw();
     }
@@ -1716,18 +1749,22 @@ impl TerminalPane {
                 self.inner.area.queue_draw();
             }
         }
-        let pressed = {
+        let (pressed, terminal_owned) = {
             let mut drag = self.inner.drag.borrow_mut();
             if !drag.pressed {
-                false
+                (false, false)
             } else {
                 if (x - drag.start.0).abs() > 2.0 || (y - drag.start.1).abs() > 2.0 {
                     drag.moved = true;
                 }
-                true
+                (true, drag.terminal_button.is_some())
             }
         };
         if !pressed {
+            return;
+        }
+        // A terminal-owned gesture never leaks motion into the TUI.
+        if terminal_owned {
             return;
         }
         let mode = self.inner.session.borrow().mode();
@@ -1754,6 +1791,18 @@ impl TerminalPane {
         let reporting = mouse::mouse_reporting(mode);
         let (row, column) = self.cell_at(x, y);
         if button == gdk::BUTTON_SECONDARY {
+            let consumed = {
+                let mut drag = self.inner.drag.borrow_mut();
+                if drag.terminal_button == Some(gdk::BUTTON_SECONDARY) {
+                    drag.terminal_button = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if consumed {
+                return;
+            }
             if reporting {
                 let sequence =
                     mouse::mouse_report(mode, Button::Right, column, row, false, self.modifiers());
@@ -1764,19 +1813,32 @@ impl TerminalPane {
         if button != gdk::BUTTON_PRIMARY {
             return;
         }
+
+        let drag = std::mem::take(&mut *self.inner.drag.borrow_mut());
+        let state = self.current_modifiers();
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = state.contains(gdk::ModifierType::ALT_MASK);
+
+        // A Ctrl+click link activation owns both press and release. Even a
+        // mouse-reporting TUI must not see the release.
+        if drag.terminal_button == Some(gdk::BUTTON_PRIMARY) {
+            if ctrl && !drag.moved {
+                if let Some(span) = self.link_at(row, column) {
+                    self.open_link(&span.target);
+                    self.inner.session.borrow_mut().clear_selection();
+                }
+            }
+            self.inner.area.queue_draw();
+            return;
+        }
         if reporting {
             let sequence =
                 mouse::mouse_report(mode, Button::Left, column, row, false, self.modifiers());
             self.inner.session.borrow_mut().write(sequence.as_bytes());
         }
-
-        let drag = std::mem::take(&mut *self.inner.drag.borrow_mut());
         if !drag.pressed {
             return;
         }
-        let state = self.current_modifiers();
-        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-        let alt = state.contains(gdk::ModifierType::ALT_MASK);
 
         // Ctrl+Click on a link opens it before any cursor logic runs.
         if ctrl && !drag.moved {
@@ -2152,7 +2214,7 @@ impl TerminalPane {
     }
 
     fn copy_text(&self, text: &str) {
-        self.inner.area.clipboard().set_text(text);
+        self.publish_clipboard_text(ClipboardTarget::Clipboard, text);
     }
 
     /// Cursor cell rectangle in widget coordinates.
@@ -2939,6 +3001,210 @@ mod tests {
         assert!(!other.clipboard().is_local());
         assert_eq!(read_clipboard(&other.clipboard()).as_deref(), Some("345678"));
         assert_eq!(read_clipboard(&other.primary_clipboard()).as_deref(), Some("345678"));
+        receiver.destroy();
+        win.window().destroy();
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    #[gtk::test]
+    fn terminal_menu_copy_action_uses_the_selection() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gdk::Display::default().is_none() {
+            return;
+        }
+        let theme_path = temp_theme_path("menu-copy");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let clipboard = pane.area().clipboard();
+        if !clipboard_usable(&clipboard, "before") { return; }
+        let selected = select_text(&pane, "MENUCOPY");
+        assert_eq!(selected, "MENUCOPY");
+        let (x, y) = cell_center(&pane, 0, 3);
+        pane.show_context_menu(x, y);
+        let popover = pane.inner.context_popover.borrow().clone().expect("menu");
+        let body = popover.child().unwrap();
+        let mut stack = vec![body];
+        let mut found = false;
+        while let Some(widget) = stack.pop() {
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                stack.push(current.clone());
+            }
+            if let Ok(button) = widget.downcast::<gtk::Button>() {
+                if let Some(label) = button.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+                    if label.text().as_str() == "Copy" {
+                        assert!(button.is_sensitive(), "Copy must be enabled");
+                        button.emit_clicked();
+                        found = true;
+                    }
+                }
+            }
+        }
+        assert!(found, "menu has a Copy item");
+        assert_eq!(read_clipboard(&clipboard).as_deref(), Some("MENUCOPY"));
+        if let Some(popover) = pane.inner.context_popover.borrow_mut().take() { popover.popdown(); }
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    #[gtk::test]
+    fn tui_mouse_gestures_consume_shift_right_and_ctrl_click_but_forward_drags() {
+        let _lock = crate::gtk_test_lock::lock();
+        use std::os::unix::fs::PermissionsExt;
+        if gtk::init().is_err() || gdk::Display::default().is_none() {
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let input_path =
+            std::env::temp_dir().join(format!("delima-gesture-in-{}-{stamp}.bin", std::process::id()));
+        let link_path = std::env::temp_dir().join(format!("delima-link-{}-{stamp}.txt", std::process::id()));
+        std::fs::write(&link_path, b"x").unwrap();
+        let script = std::env::temp_dir().join(format!("delima-gesture-{}-{stamp}.sh", std::process::id()));
+        let body = format!(
+            "#!/bin/sh\nstty raw -echo\nprintf '\\033[?1000h\\033[?1006h\\033[2J\\033[H{} https://example.com'\ndd bs=1 count=256 of='{}' 2>/dev/null\nsleep 5\n",
+            link_path.display(),
+            input_path.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let theme_path = temp_theme_path("gestures");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(
+            &app,
+            &theme,
+            script.to_str().unwrap(),
+        );
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let wait_input = |duration: Duration| -> String {
+            let deadline = Instant::now() + duration;
+            loop {
+                let data = pane.inner.session.borrow().data_receiver();
+                while let Ok(chunk) = data.try_recv() {
+                    pane.inner.session.borrow_mut().feed(&chunk);
+                }
+                let text = std::fs::read(&input_path)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                if !text.is_empty() || Instant::now() >= deadline {
+                    return text;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Wait for the fixture to enable SGR mouse reporting and draw the link.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let data = pane.inner.session.borrow().data_receiver();
+            while let Ok(chunk) = data.try_recv() {
+                pane.inner.session.borrow_mut().feed(&chunk);
+            }
+            if mouse::mouse_reporting(pane.inner.session.borrow().mode())
+                && !pane.inner.session.borrow().visible_lines()[0].trim().is_empty()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture never became ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let metrics = pane.inner.renderer.borrow().metrics().clone();
+        let x = crate::render::PADDING + 1.5 * metrics.cell_width;
+        let y = crate::render::PADDING + 0.5 * metrics.cell_height;
+
+        // Shift+right-click opens the terminal menu and consumes both edges.
+        pane.inner.modifiers.set(gdk::ModifierType::SHIFT_MASK);
+        pane.on_press(gdk::BUTTON_SECONDARY, x, y);
+        pane.on_release(gdk::BUTTON_SECONDARY, x, y);
+        assert_eq!(pane.inner.drag.borrow().terminal_button, None);
+        assert!(pane.inner.context_popover.borrow().is_some(), "menu opened");
+        let popover = pane.inner.context_popover.borrow_mut().take();
+        if let Some(popover) = popover {
+            popover.popdown();
+        }
+        assert_eq!(
+            wait_input(Duration::from_millis(120)),
+            "",
+            "Shift+right-click must not reach the TUI"
+        );
+
+        // Ctrl+left-click on the recognized path consumes press and release.
+        pane.inner.modifiers.set(gdk::ModifierType::CONTROL_MASK);
+        let link_chars = link_path.to_string_lossy().chars().count() as f64;
+        let link_x = crate::render::PADDING + (link_chars * 0.5) * metrics.cell_width;
+        pane.on_press(gdk::BUTTON_PRIMARY, link_x, y);
+        assert!(pane.inner.drag.borrow().terminal_button.is_some());
+        pane.on_motion(link_x + 10.0, y);
+        pane.inner.modifiers.set(gdk::ModifierType::empty());
+        pane.on_release(gdk::BUTTON_PRIMARY, link_x + 10.0, y);
+        assert_eq!(
+            wait_input(Duration::from_millis(120)),
+            "",
+            "Ctrl+click must not reach the TUI"
+        );
+
+        // A normal drag is forwarded to a mouse-reporting application.
+        pane.inner.drag.borrow_mut().terminal_button = None;
+        pane.on_press(gdk::BUTTON_PRIMARY, x, y);
+        pane.on_motion(x + 8.0, y);
+        pane.on_release(gdk::BUTTON_PRIMARY, x + 8.0, y);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut captured = String::new();
+        while Instant::now() < deadline {
+            captured = std::fs::read_to_string(&input_path).unwrap_or_default();
+            if captured.contains('M') && captured.contains('m') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(captured.contains("\x1b[<0;"), "drag press/release must reach TUI: {captured:?}");
+        assert!(captured.contains('m'), "drag release must reach TUI: {captured:?}");
+
+        let _ = std::fs::remove_file(script);
+        let _ = std::fs::remove_file(link_path);
+        let _ = std::fs::remove_file(input_path);
+        let _ = std::fs::remove_file(theme_path);
+        drop(win);
+    }
+
+    #[gtk::test]
+    #[ignore = "requires two focused windows on an isolated Wayland display"]
+    fn explicit_copy_reaches_another_wayland_client() {
+        let _lock = crate::gtk_test_lock::lock();
+        let theme_path = temp_theme_path("explicit-copy-transfer");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let wait_active = |window: &gtk::Window| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !window.is_active() {
+                assert!(Instant::now() < deadline, "window did not gain focus");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        win.present();
+        wait_active(win.window().upcast_ref());
+        assert_eq!(select_text(&pane, "FIRST_EXPLICIT"), "FIRST_EXPLICIT");
+        pane.copy_selection();
+        assert_eq!(select_text(&pane, "SECOND_EXPLICIT"), "SECOND_EXPLICIT");
+        pane.copy_selection();
+        pane.area().display().flush();
+        let other = gdk::Display::open(None).expect("second Wayland connection");
+        let receiver = gtk::Window::new();
+        receiver.set_display(&other);
+        receiver.present();
+        wait_active(&receiver);
+        assert_eq!(
+            read_clipboard(&other.clipboard()).as_deref(),
+            Some("SECOND_EXPLICIT")
+        );
         receiver.destroy();
         win.window().destroy();
         let _ = std::fs::remove_file(theme_path);

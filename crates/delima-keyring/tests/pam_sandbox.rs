@@ -326,6 +326,7 @@ impl Drop for Daemon {
 
 fn start_locked_daemon(sandbox: &Sandbox) -> Daemon {
     let ready = sandbox.path("ready-pam");
+    let _ = fs::remove_file(&ready);
     let log = sandbox.path("daemon-pam.log");
     let log_file = File::create(&log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_delima-keyringd"));
@@ -542,6 +543,41 @@ fn pam_sandbox_end_to_end() {
     }
     assert!(found, "a delima-keyringd process must exist");
 
+    // --- 4b. a session daemon that appears just after the PAM spawn attempt
+    // is still unlocked, instead of PAM giving up in the startup race that
+    // systemd user units and delima-session create on logout/login. ---------
+    kill_spawned_daemons(&sandbox);
+    let clean = Instant::now() + Duration::from_secs(5);
+    while control::status(&sandbox.socket()).is_ok() && Instant::now() < clean {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    pam_delima_keyring::test_support::set_env_var("DELIMA_KEYRINGD", "/bin/false");
+    harness.reset();
+    harness.set_user(&user_name);
+    harness.set_authtok(Some(PASS));
+    assert_eq!(harness.authenticate(handle), PAM_SUCCESS);
+    let (daemon_tx, daemon_rx) = std::sync::mpsc::channel();
+    let raced_daemon = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            daemon_tx.send(start_locked_daemon(&sandbox)).unwrap();
+        });
+        let opened = harness.open_session(handle);
+        assert_eq!(
+            opened, PAM_SUCCESS,
+            "PAM must wait for a daemon that starts moments after its own spawn failed"
+        );
+        let daemon = daemon_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("delayed daemon");
+        assert_status(&sandbox, "unlocked=1");
+        daemon
+    });
+    pam_delima_keyring::test_support::set_env_var(
+        "DELIMA_KEYRINGD",
+        env!("CARGO_BIN_EXE_delima-keyringd"),
+    );
+
     // --- 5. pam_sm_chauthtok rotates the vault password --------------------
     harness.reset();
     harness.set_user(&user_name);
@@ -584,6 +620,7 @@ fn pam_sandbox_end_to_end() {
         "the old password must no longer open the vault"
     );
     kill_spawned_daemons(&sandbox);
+    drop(raced_daemon);
 
     // --- 6. real libpam stack in a temporary pam.d --------------------------
     // `pam_sm_chauthtok` rotated the vault password, so the real stack must present it.

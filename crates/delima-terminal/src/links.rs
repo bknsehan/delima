@@ -240,9 +240,15 @@ pub fn links_on_row(row: usize, lines: &[String], base: Option<&Path>) -> Vec<Li
 /// Classifies a URI or path-like string.
 #[must_use]
 pub fn classify(text: &str, base: Option<&Path>) -> LinkTarget {
-    if let Some(path) = text.strip_prefix("file://") {
+    if text.starts_with("file://") {
+        if let Some(path) = crate::osc::parse_file_uri(text) {
+            return LinkTarget::Path {
+                raw: path.to_string_lossy().into_owned(),
+                base: None,
+            };
+        }
         LinkTarget::Path {
-            raw: path.to_owned(),
+            raw: text.trim_start_matches("file://").to_owned(),
             base: base.map(Path::to_path_buf),
         }
     } else if text.contains("://") || text.starts_with("mailto:") {
@@ -276,7 +282,7 @@ pub fn find_links(lines: &[String], base: Option<&Path>) -> Vec<LinkSpan> {
                 index = end;
                 continue;
             }
-            if let Some((end, text)) = path_at(&chars, index) {
+            if let Some((end, text)) = path_at(&chars, index, base.is_some()) {
                 spans.push(LinkSpan {
                     row,
                     start: index,
@@ -319,15 +325,12 @@ fn url_at(chars: &[char], start: usize) -> Option<(usize, String)> {
     (end > start + scheme.chars().count()).then_some((end, text))
 }
 
-fn path_at(chars: &[char], start: usize) -> Option<(usize, String)> {
+fn path_at(chars: &[char], start: usize, allow_relative: bool) -> Option<(usize, String)> {
     if start > 0 && !is_boundary(chars[start - 1]) {
         return None;
     }
     let first = *chars.get(start)?;
     let looks_absolute = first == '/' || (first == '~' && chars.get(start + 1) == Some(&'/'));
-    if !looks_absolute {
-        return None;
-    }
     let mut end = start;
     while end < chars.len()
         && !chars[end].is_whitespace()
@@ -340,6 +343,13 @@ fn path_at(chars: &[char], start: usize) -> Option<(usize, String)> {
     }
     if end <= start + 1 {
         return None;
+    }
+    if !looks_absolute {
+        // Relative paths need the shell's cwd and a path-looking token
+        // (contains a slash, is not a flag).
+        if !allow_relative || first == '-' || !chars[start..end].contains(&'/') {
+            return None;
+        }
     }
     let text: String = chars[start..end].iter().collect();
     Some((end, text))
@@ -403,6 +413,34 @@ mod tests {
             },
         };
         assert_eq!(span.uri(), "file:///home/user/project/./x");
+    }
+
+    #[test]
+    fn relative_paths_are_detected_only_with_a_reported_directory() {
+        let lines = vec!["see src/main.rs and ./run.sh and --flag=x".to_owned()];
+        assert!(find_links(&lines, None).is_empty());
+        let spans = find_links(&lines, Some(Path::new("/tmp/project")));
+        let texts: Vec<String> = spans
+            .iter()
+            .map(|span| match &span.target {
+                LinkTarget::Path { raw, .. } => raw.clone(),
+                LinkTarget::Url(url) => url.clone(),
+            })
+            .collect();
+        assert_eq!(texts, ["src/main.rs", "./run.sh"]);
+    }
+
+    #[test]
+    fn file_uri_spaces_decode_to_a_local_path() {
+        let lines = vec!["file link".to_owned()];
+        let span = link_at(0, 0, &lines, Some("file:///tmp/a%20b.txt"), None).unwrap();
+        assert_eq!(
+            span.target,
+            LinkTarget::Path {
+                raw: "/tmp/a b.txt".to_owned(),
+                base: None,
+            }
+        );
     }
 
     #[test]

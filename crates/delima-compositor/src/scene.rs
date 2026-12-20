@@ -138,8 +138,9 @@ pub enum UiElement {
     Border(Box<WindowBorderElement>),
     /// A direct element cropped to its window/work-area slot.
     Cropped(Box<CropRenderElement<UiElement>>),
-    /// The opaque fallback painted underneath a lock surface while locked.
-    LockBackdrop(SolidColorRenderElement),
+    /// A compositor-painted solid rectangle: the opaque lock fallback or the
+    /// translucent top-edge maximize preview.
+    Solid(SolidColorRenderElement),
 }
 
 impl From<SurfaceElement> for UiElement {
@@ -160,7 +161,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.id(),
             Self::Border(element) => element.id(),
             Self::Cropped(element) => element.id(),
-            Self::LockBackdrop(element) => element.id(),
+            Self::Solid(element) => element.id(),
         }
     }
 
@@ -175,7 +176,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.current_commit(),
             Self::Border(element) => element.current_commit(),
             Self::Cropped(element) => element.current_commit(),
-            Self::LockBackdrop(element) => element.current_commit(),
+            Self::Solid(element) => element.current_commit(),
         }
     }
 
@@ -190,7 +191,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.location(scale),
             Self::Border(element) => element.location(scale),
             Self::Cropped(element) => element.location(scale),
-            Self::LockBackdrop(element) => element.location(scale),
+            Self::Solid(element) => element.location(scale),
         }
     }
 
@@ -205,7 +206,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.src(),
             Self::Border(element) => element.src(),
             Self::Cropped(element) => element.src(),
-            Self::LockBackdrop(element) => element.src(),
+            Self::Solid(element) => element.src(),
         }
     }
 
@@ -220,7 +221,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.transform(),
             Self::Border(element) => element.transform(),
             Self::Cropped(element) => element.transform(),
-            Self::LockBackdrop(element) => element.transform(),
+            Self::Solid(element) => element.transform(),
         }
     }
 
@@ -235,7 +236,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.geometry(scale),
             Self::Border(element) => element.geometry(scale),
             Self::Cropped(element) => element.geometry(scale),
-            Self::LockBackdrop(element) => element.geometry(scale),
+            Self::Solid(element) => element.geometry(scale),
         }
     }
 
@@ -254,7 +255,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.damage_since(scale, commit),
             Self::Border(element) => element.damage_since(scale, commit),
             Self::Cropped(element) => element.damage_since(scale, commit),
-            Self::LockBackdrop(element) => element.damage_since(scale, commit),
+            Self::Solid(element) => element.damage_since(scale, commit),
         }
     }
 
@@ -269,7 +270,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.opaque_regions(scale),
             Self::Border(element) => element.opaque_regions(scale),
             Self::Cropped(element) => element.opaque_regions(scale),
-            Self::LockBackdrop(element) => element.opaque_regions(scale),
+            Self::Solid(element) => element.opaque_regions(scale),
         }
     }
 
@@ -284,7 +285,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.alpha(),
             Self::Border(element) => element.alpha(),
             Self::Cropped(element) => element.alpha(),
-            Self::LockBackdrop(element) => element.alpha(),
+            Self::Solid(element) => element.alpha(),
         }
     }
 
@@ -299,7 +300,7 @@ impl Element for UiElement {
             Self::Clipped(element) => element.kind(),
             Self::Border(element) => element.kind(),
             Self::Cropped(element) => element.kind(),
-            Self::LockBackdrop(element) => element.kind(),
+            Self::Solid(element) => element.kind(),
         }
     }
 }
@@ -358,7 +359,7 @@ impl RenderElement<GlesRenderer> for UiElement {
                 damage,
                 opaque_regions,
             ),
-            Self::LockBackdrop(element) => RenderElement::<GlesRenderer>::draw(
+            Self::Solid(element) => RenderElement::<GlesRenderer>::draw(
                 element,
                 frame,
                 src,
@@ -380,7 +381,7 @@ impl RenderElement<GlesRenderer> for UiElement {
             Self::Clipped(element) => element.underlying_storage(renderer),
             Self::Border(element) => element.underlying_storage(renderer),
             Self::Cropped(element) => element.underlying_storage(renderer),
-            Self::LockBackdrop(element) => element.underlying_storage(renderer),
+            Self::Solid(element) => element.underlying_storage(renderer),
         }
     }
 }
@@ -3191,6 +3192,8 @@ pub struct Scene {
     /// Opaque fallback painted beneath lock surfaces, one per output origin so
     /// differently sized outputs cannot churn each other's commit counters.
     lock_backdrops: HashMap<(i32, i32), SolidColorBuffer>,
+    /// Solid fill of the top-edge maximize preview, allocated on first use.
+    drag_preview: Option<SolidColorBuffer>,
     /// Rasterized placeholder cards keyed by launch token.
     launch_cards: HashMap<u64, LaunchCardBuffers>,
     /// System sans font shared by placeholder cards, loaded on first use.
@@ -3208,6 +3211,7 @@ impl Scene {
             frame_cache: WindowFrameCache::new(),
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
+            drag_preview: None,
             launch_cards: HashMap::new(),
             launch_font: None,
             launch_font_loaded: false,
@@ -3262,6 +3266,7 @@ impl Scene {
             frame_cache,
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
+            drag_preview: None,
             launch_cards: HashMap::new(),
             launch_font: None,
             launch_font_loaded: false,
@@ -3409,15 +3414,13 @@ impl Scene {
             );
         }
         // Front-to-back: the lock surface draws above the opaque fallback.
-        out.push(UiElement::LockBackdrop(
-            SolidColorRenderElement::from_buffer(
-                backdrop,
-                Point::<i32, Physical>::from((0, 0)),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            ),
-        ));
+        out.push(UiElement::Solid(SolidColorRenderElement::from_buffer(
+            backdrop,
+            Point::<i32, Physical>::from((0, 0)),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        )));
         out
     }
 
@@ -3553,6 +3556,11 @@ impl Scene {
         // An IME candidate window floats over the application it belongs to and
         // below shell chrome, exactly where a client-side popup would sit.
         out.extend(ime_popup_elements(state, renderer, origin));
+        // The top-edge maximize preview covers the work area the window would
+        // fill: above every app window, below shell Overlay/Top chrome.
+        if let Some(rect) = state.drag_maximize_preview_rect() {
+            out.push(self.drag_preview_element(state, origin, rect));
+        }
         // Windows sit between Top and Bottom. `visible_window_stack` is already
         // front-to-back and carries the SSD flag, so the damage-tracked path draws
         // the same animated elements as the scene element list.
@@ -3579,6 +3587,32 @@ impl Scene {
         out
     }
 
+    /// One translucent solid covering the maximize preview at `rect`.
+    fn drag_preview_element(
+        &mut self,
+        state: &State,
+        origin: Point<i32, Logical>,
+        rect: Rect,
+    ) -> UiElement {
+        let scale = state.output().current_scale().fractional_scale();
+        let size = Size::<i32, Logical>::from((rect.width.max(1), rect.height.max(1)));
+        let color = drag_preview_color(state);
+        let buffer = self
+            .drag_preview
+            .get_or_insert_with(|| SolidColorBuffer::new(size, color));
+        // `update` is a no-op when neither size nor color changed, so a drag
+        // held still allocates nothing and bumps no commit counter.
+        buffer.update(size, color);
+        let local = Point::<i32, Logical>::from((rect.x - origin.x, rect.y - origin.y));
+        UiElement::Solid(SolidColorRenderElement::from_buffer(
+            buffer,
+            local.to_physical_precise_round(scale),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        ))
+    }
+
     /// The unified window frame shader, when compiled.
     #[must_use]
     pub fn frame_program(&self) -> Option<&GlesTexProgram> {
@@ -3600,6 +3634,27 @@ impl Scene {
         self.frame_cache.border_commits.clear();
         self.launch_cards.clear();
     }
+}
+
+/// Opacity of the maximize preview fill.
+///
+/// Low enough that the window under it stays readable, high enough to read as
+/// a destination rather than a tint.
+const DRAG_PREVIEW_ALPHA: f32 = 0.32;
+
+/// Fill of the top-edge maximize preview, derived from the theme accent.
+///
+/// `draw_solid` blends with `ONE, ONE_MINUS_SRC_ALPHA`, so the color is
+/// premultiplied: a translucent accent must carry its alpha in RGB as well.
+fn drag_preview_color(state: &State) -> Color32F {
+    let accent = state.appearance().tokens().accent;
+    let alpha = DRAG_PREVIEW_ALPHA;
+    Color32F::new(
+        f32::from(accent[0]) / 255.0 * alpha,
+        f32::from(accent[1]) / 255.0 * alpha,
+        f32::from(accent[2]) / 255.0 * alpha,
+        alpha,
+    )
 }
 
 /// Builds one pre-multiplied launch card texture as a render element at `rect`.

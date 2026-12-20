@@ -203,9 +203,15 @@ impl NativeWindows {
         self.panel.set_mode(mode);
     }
 
-    /// Updates the panel height preset (`Compact`, `Standard`, `Large`).
+    /// Updates the panel height in logical pixels.
+    ///
+    /// The panel's exclusive zone follows immediately, and an open overlay
+    /// keeps sitting exactly above the bar instead of using the old height.
     pub fn set_panel_height(&self, height: i32) {
         self.panel.set_height(height);
+        if self.overlay.expanded.get() {
+            self.overlay.apply_panel_clearance();
+        }
     }
 
     /// Shows, switches anchor/size for, or hides the reusable tray popover.

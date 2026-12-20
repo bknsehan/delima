@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use delima_keyring::control;
 use tempfile::TempDir;
 
 const DBUS_DAEMON: &str = "/usr/bin/dbus-daemon";
@@ -188,6 +189,116 @@ fn assert_success(output: &Output, label: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn only_the_bus_name_owner_binds_the_control_socket() {
+    assert!(
+        Path::new(DBUS_DAEMON).exists(),
+        "{DBUS_DAEMON} is required for the sandbox test"
+    );
+    let env = Env::new();
+    let vault = env.path("vault-race");
+    let init = cli(
+        &env,
+        &vault,
+        &["init"],
+        &[("DELIMA_KEYRING_PASSPHRASE", PASS_A)],
+    );
+    assert_success(&init, "init race vault");
+
+    let runtime = env.path("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = runtime.join("control.sock");
+    let bus = PrivateBus::start();
+
+    let start = |_tag: &str, ready: &Path, log: &Path| {
+        let log_file = File::create(log).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_delima-keyringd"));
+        command
+            .args([
+                "--vault-dir",
+                vault.to_str().unwrap(),
+                "--start-locked",
+                "--control-socket",
+                socket.to_str().unwrap(),
+                "--ready-file",
+                ready.to_str().unwrap(),
+            ])
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env_remove("DELIMA_KEYRING_PASSPHRASE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        env.apply(&mut command);
+        command.spawn().expect("spawn delima-keyringd")
+    };
+
+    let ready_a = env.path("ready-race-a");
+    let log_a = env.path("daemon-race-a.log");
+    let mut child_a = start("a", &ready_a, &log_a);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !ready_a.exists() {
+        if let Some(status) = child_a.try_wait().expect("query daemon a") {
+            panic!(
+                "daemon a exited with {status}: {}",
+                fs::read_to_string(&log_a).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready_a.exists(), "daemon a must become ready");
+    assert!(socket.exists(), "daemon a must bind the control socket");
+
+    // A second daemon on the same bus and socket must lose the bus name and exit
+    // cleanly without touching the socket. Before the ordering fix it bound the
+    // socket first and failed with "control socket is already in use", which made
+    // the login-time startup race split ownership between two processes.
+    let ready_b = env.path("ready-race-b");
+    let log_b = env.path("daemon-race-b.log");
+    let mut child_b = start("b", &ready_b, &log_b);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child_b.try_wait().expect("query daemon b") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon b must exit instead of waiting for the socket"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        status.success(),
+        "daemon b must exit cleanly: {status}: {}",
+        fs::read_to_string(&log_b).unwrap_or_default()
+    );
+    assert!(!ready_b.exists(), "daemon b must not claim readiness");
+    assert!(
+        !fs::read_to_string(&log_b)
+            .unwrap_or_default()
+            .contains("control socket"),
+        "daemon b must not bind the control socket: {}",
+        fs::read_to_string(&log_b).unwrap_or_default()
+    );
+    assert!(
+        fs::read_to_string(&log_b)
+            .unwrap_or_default()
+            .contains("already owned"),
+        "daemon b must report the bus-name owner: {}",
+        fs::read_to_string(&log_b).unwrap_or_default()
+    );
+
+    // The owner still serves the control socket and the vault stays locked until PAM.
+    let status = control::status(&socket).expect("status from the bus owner");
+    assert!(
+        status.payload.contains("initialized=1 unlocked=0"),
+        "{}",
+        status.payload
+    );
+    let _ = child_a.kill();
+    let _ = child_a.wait();
 }
 
 #[test]

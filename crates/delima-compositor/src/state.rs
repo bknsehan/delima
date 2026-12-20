@@ -900,6 +900,18 @@ struct SsdPress {
     start: Point<f64, Logical>,
 }
 
+/// What the topmost visible window owns at one pointer position.
+///
+/// SSD chrome extends above the client content, so a window can own a point
+/// over its compositor-drawn titlebar before either rectangle would overlap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowHit {
+    /// The point is over the window's client content.
+    Content(usize),
+    /// The point is over the window's compositor-drawn SSD titlebar.
+    Ssd(usize, crate::ssd::SsdPart),
+}
+
 /// Layer-shell state that requires `LayerMap::arrange` to run again.
 ///
 /// Buffer-only redraw commits (toast fades, panel clock ticks, recording-pill
@@ -1002,6 +1014,10 @@ pub struct State {
     layer_work_area_inputs: Option<LayerWorkAreaInputs>,
     /// Window currently owned by an interactive move grab, if any.
     move_grab_window: Option<usize>,
+    /// Window whose titlebar drag is previewing a maximize at the work area's
+    /// top edge. Drawn by the scene; cleared on release or when the drag moves
+    /// away from the edge.
+    drag_maximize_preview: Option<usize>,
     /// Test-only count of full layer-layout passes.
     #[cfg(test)]
     layer_arrange_count: u64,
@@ -1533,6 +1549,7 @@ impl State {
             layer_layout_states: HashMap::new(),
             layer_work_area_inputs: None,
             move_grab_window: None,
+            drag_maximize_preview: None,
             #[cfg(test)]
             layer_arrange_count: 0,
             #[cfg(test)]
@@ -6324,7 +6341,14 @@ impl State {
 
     /// Whether `geometry` is the exact content rectangle of a maximized window.
     fn geometry_matches_maximized(&self, geometry: Rect, server_decorated: bool) -> bool {
-        geometry == self.maximized_content_target(server_decorated)
+        if geometry == self.maximized_content_target(server_decorated) {
+            return true;
+        }
+        // Self-maximizing clients ask for the whole work area without
+        // subtracting a titlebar they do not draw. With SSD the client content
+        // rectangle is one titlebar shorter, so accept both rectangles.
+        server_decorated
+            && geometry == crate::snapping::snapped_geometry(SnapState::Maximized, self.work_area)
     }
 
     /// Applies an X11 maximize request, remembering pre-map requests by X11 id.
@@ -6380,8 +6404,7 @@ impl State {
         }
         let state = entry.snap.state();
         let server_decorated = entry.server_decorated && !entry.fullscreen;
-        let target = self.maximized_content_target(server_decorated);
-        let matches = geometry == target;
+        let matches = self.geometry_matches_maximized(geometry, server_decorated);
         let explicit = x11.is_maximized();
         if matches || (explicit && state == SnapState::Floating) {
             if state != SnapState::Maximized {
@@ -9081,6 +9104,98 @@ impl State {
         self.overlay_watcher.force(config);
     }
 
+    /// True when `point` lies inside `rect` (right/bottom exclusive).
+    fn rect_contains_point(rect: Rect, point: Point<f64, Logical>) -> bool {
+        point.x >= f64::from(rect.x)
+            && point.x < f64::from(rect.right())
+            && point.y >= f64::from(rect.y)
+            && point.y < f64::from(rect.bottom())
+    }
+
+    /// Whether a shell layer above the window stack owns `point`.
+    ///
+    /// Layer hit testing uses each surface's input region, so the transparent
+    /// parts of a panel or overlay still let clicks through to the window
+    /// below, exactly as [`Self::focus_target_under`] does for clients.
+    fn shell_layer_owns(&self, point: Point<f64, Logical>) -> bool {
+        [WlrLayer::Overlay, WlrLayer::Top]
+            .into_iter()
+            .any(|layer| self.layer_target_under(point, layer).is_some())
+    }
+
+    /// What the topmost visible window owns at `point`, front-to-back.
+    ///
+    /// The walk stops at the first window whose client input region (including
+    /// its popups) or SSD titlebar covers the point instead of scanning every
+    /// titlebar below it. Without that stop, a CSD window's header would let
+    /// clicks fall through to the SSD chrome of a window it visibly covers.
+    ///
+    /// Client content is tested through the surface input region, so a shaped
+    /// or transparent part that deliberately accepts no input still lets the
+    /// click through, exactly like [`Self::focus_target_under`].
+    ///
+    /// `None` means no desktop window owns the point: a shell layer or an
+    /// override-redirect X11 window is above the stack, or the point is empty
+    /// desktop.
+    fn topmost_window_at(&self, point: Point<f64, Logical>) -> Option<WindowHit> {
+        if self.shell_layer_owns(point) {
+            return None;
+        }
+        for window in self.space.elements().rev() {
+            let id = window
+                .wl_surface()
+                .and_then(|surface| self.surface_to_window.get(surface.as_ref()).copied());
+            let Some(id) = id else {
+                // Override-redirect X11 windows (menus, tooltips, Wine
+                // dialogs) sit above the managed stack at their root
+                // coordinates. They never focus, but they still occlude the
+                // chrome below them.
+                if self.space.element_geometry(window).is_some_and(|geometry| {
+                    Self::rect_contains_point(
+                        Rect::new(
+                            geometry.loc.x,
+                            geometry.loc.y,
+                            geometry.size.w,
+                            geometry.size.h,
+                        ),
+                        point,
+                    )
+                }) {
+                    return None;
+                }
+                continue;
+            };
+            let Some(entry) = self.windows.get(&id) else {
+                continue;
+            };
+            if entry.minimized {
+                continue;
+            }
+            if let Some(bar) = self.ssd_bar_rect(id)
+                && Self::rect_contains_point(bar, point)
+            {
+                return Some(WindowHit::Ssd(
+                    id,
+                    crate::ssd::hit_part(bar.width, (point.x - f64::from(bar.x)) as i32),
+                ));
+            }
+            let Some(location) = self.space.element_location(&entry.window) else {
+                continue;
+            };
+            if entry
+                .window
+                .surface_under(
+                    point - location.to_f64(),
+                    smithay::desktop::WindowSurfaceType::ALL,
+                )
+                .is_some()
+            {
+                return Some(WindowHit::Content(id));
+            }
+        }
+        None
+    }
+
     /// The titlebar rectangle of `id` in output coordinates, if decorated.
     fn ssd_bar_rect(&self, id: usize) -> Option<Rect> {
         let entry = self.windows.get(&id)?;
@@ -9096,31 +9211,17 @@ impl State {
         ))
     }
 
-    /// Hit-tests the SSD titlebars, front-to-back.
+    /// Hit-tests the SSD titlebars of the window that visibly owns `point`.
+    ///
+    /// This is deliberately not a scan for any titlebar containing the point:
+    /// a foreground window's client content or its own titlebar ends the
+    /// search, so occluded chrome below it can never steal the click.
     #[must_use]
     pub fn ssd_hit(&self, point: Point<f64, Logical>) -> Option<(usize, crate::ssd::SsdPart)> {
-        for window in self.space.elements().rev() {
-            let Some(surface) = window.wl_surface() else {
-                continue;
-            };
-            let Some(&id) = self.surface_to_window.get(surface.as_ref()) else {
-                continue;
-            };
-            let Some(bar) = self.ssd_bar_rect(id) else {
-                continue;
-            };
-            if point.x >= f64::from(bar.x)
-                && point.x < f64::from(bar.right())
-                && point.y >= f64::from(bar.y)
-                && point.y < f64::from(bar.bottom())
-            {
-                return Some((
-                    id,
-                    crate::ssd::hit_part(bar.width, (point.x - f64::from(bar.x)) as i32),
-                ));
-            }
+        match self.topmost_window_at(point) {
+            Some(WindowHit::Ssd(id, part)) => Some((id, part)),
+            Some(WindowHit::Content(_)) | None => None,
         }
-        None
     }
 
     /// Hit-tests the outer resize borders and corners of floating windows.
@@ -9138,17 +9239,43 @@ impl State {
         const INNER: f64 = 3.0;
         const CORNER: f64 = 14.0;
 
+        if self.shell_layer_owns(point) {
+            return None;
+        }
         for window in self.space.elements().rev() {
-            let Some(surface) = window.wl_surface() else {
-                continue;
-            };
-            let Some(&id) = self.surface_to_window.get(surface.as_ref()) else {
+            let id = window
+                .wl_surface()
+                .and_then(|surface| self.surface_to_window.get(surface.as_ref()).copied());
+            let Some(id) = id else {
+                // An override-redirect X11 window above the stack owns its
+                // visible rectangle; never resize a window through it.
+                if self.space.element_geometry(window).is_some_and(|geometry| {
+                    Self::rect_contains_point(
+                        Rect::new(
+                            geometry.loc.x,
+                            geometry.loc.y,
+                            geometry.size.w,
+                            geometry.size.h,
+                        ),
+                        point,
+                    )
+                }) {
+                    return None;
+                }
                 continue;
             };
             let Some(entry) = self.windows.get(&id) else {
                 continue;
             };
-            if entry.minimized || entry.fullscreen {
+            if entry.minimized {
+                continue;
+            }
+            if entry.fullscreen {
+                // A fullscreen window covers the whole output; a border
+                // gesture behind it is not reachable through its surface.
+                if Self::rect_contains_point(self.fullscreen_rect(), point) {
+                    return None;
+                }
                 continue;
             }
             let Some(location) = self.space.element_location(&entry.window) else {
@@ -9184,9 +9311,11 @@ impl State {
             // click on Minimize/Maximize/Close must never become a resize or
             // titlebar drag.
             if entry.server_decorated
+                && let Some(bar) = self.ssd_bar_rect(id)
+                && Self::rect_contains_point(bar, point)
                 && matches!(
-                    self.ssd_hit(point),
-                    Some((hit_id, crate::ssd::SsdPart::Button(_))) if hit_id == id
+                    crate::ssd::hit_part(bar.width, (point.x - f64::from(bar.x)) as i32),
+                    crate::ssd::SsdPart::Button(_)
                 )
             {
                 return None;
@@ -9472,6 +9601,7 @@ impl State {
             crate::grabs::MoveGrab::new(crate::grabs::MoveStart {
                 window,
                 origin,
+                from_titlebar: true,
                 start: smithay::input::pointer::GrabStartData {
                     focus: None,
                     button,
@@ -10903,6 +11033,9 @@ impl State {
         if self.move_grab_window == Some(id) {
             self.move_grab_window = None;
         }
+        if self.drag_maximize_preview == Some(id) {
+            self.drag_maximize_preview = None;
+        }
         self.z_order.retain(|existing| *existing != id);
         if let Some(surface) = entry.surface.as_ref() {
             self.surface_to_window.remove(surface);
@@ -11036,6 +11169,136 @@ impl State {
         self.move_grab_window == Some(id)
     }
 
+    /// Updates the top-edge maximize preview for a titlebar drag of `id`.
+    ///
+    /// Called on every motion of a titlebar `MoveGrab`. The preview follows the
+    /// pointer: it appears only while the pointer is in the work area's top
+    /// band and disappears again as soon as the drag moves away, so releasing
+    /// after a cancel never maximizes.
+    pub(crate) fn update_drag_maximize_preview(
+        &mut self,
+        id: usize,
+        pointer: Point<f64, Logical>,
+    ) {
+        let eligible = self
+            .windows
+            .get(&id)
+            .is_some_and(|entry| !entry.fullscreen && !entry.minimized);
+        let armed = eligible
+            && crate::snapping::reaches_maximize_edge(self.work_area, pointer.x, pointer.y);
+        let next = armed.then_some(id);
+        if self.drag_maximize_preview != next {
+            self.drag_maximize_preview = next;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Cancels a top-edge maximize preview without changing the window.
+    pub(crate) fn clear_drag_maximize_preview(&mut self) {
+        if self.drag_maximize_preview.take().is_some() {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// The window a titlebar drag is previewing maximize for, if any.
+    #[must_use]
+    pub(crate) fn drag_maximize_preview_window(&self) -> Option<usize> {
+        self.drag_maximize_preview
+    }
+
+    /// The work area the maximize preview covers, if a preview is visible.
+    #[must_use]
+    pub fn drag_maximize_preview_rect(&self) -> Option<Rect> {
+        self.drag_maximize_preview.map(|_| self.work_area)
+    }
+
+    /// Maximizes a window whose titlebar drag ended on the top edge.
+    ///
+    /// Runs after [`Self::finish_window_move`], so the workspace the window was
+    /// dropped on is settled and the floating geometry saved by
+    /// [`Self::snap_window`] is exactly the geometry the drag left it at.
+    pub(crate) fn maximize_after_drag(&mut self, window: &Window) {
+        let Some(id) = self.window_id_of(window) else {
+            return;
+        };
+        if self
+            .windows
+            .get(&id)
+            .is_some_and(|entry| entry.fullscreen || entry.minimized)
+        {
+            return;
+        }
+        self.snap_window(id, SnapState::Maximized);
+    }
+
+    /// Resolves the compositor id of a mapped `Space` element.
+    #[must_use]
+    pub(crate) fn window_id_of(&self, window: &Window) -> Option<usize> {
+        if let Some(toplevel) = window.toplevel() {
+            self.window_id_for_surface(toplevel.wl_surface())
+        } else if let Some(x11) = window.x11_surface() {
+            self.window_id_for_x11(x11.window_id())
+        } else {
+            None
+        }
+    }
+
+    /// Starts the interactive move a client requested for `id`.
+    ///
+    /// This is the client-decorated (CSD) headerbar path: `xdg_toplevel.move`
+    /// and the X11 WM move request both land here, so the top-edge maximize
+    /// preview behaves exactly like a DELIMA-drawn titlebar drag.
+    pub(crate) fn begin_move_request_grab(&mut self, id: usize) {
+        self.focused = Some(id);
+        self.release_pointer_constraint();
+        self.clear_floating_restore(id);
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let location = pointer.current_location();
+        if self
+            .focus_target_under(location)
+            .is_some_and(|(top, _)| self.layer_surface_for(&top).is_some())
+        {
+            return;
+        }
+        // Headerbar drags of a snapped/maximized window restore it first,
+        // anchored under the cursor (drag-to-unmaximize).
+        let rebased = self.begin_drag_unmaximize(id, location);
+        let Some(entry) = self.windows.get(&id) else {
+            return;
+        };
+        let window = entry.window.clone();
+        let origin = match rebased {
+            Some(origin) => origin,
+            None => self
+                .space
+                .element_location(&window)
+                .unwrap_or_else(|| Point::from((0, 0))),
+        };
+        // Track the button that is actually held: the grab ends when *that*
+        // button is released, so hardcoding the left button would leave the
+        // grab stuck for middle/right initiated moves.
+        let button = self.pressed_button().unwrap_or(0x110);
+        let start = crate::grabs::MoveStart {
+            window,
+            origin,
+            from_titlebar: true,
+            start: smithay::input::pointer::GrabStartData {
+                focus: None,
+                button,
+                location,
+            },
+        };
+        self.begin_move_grab_window(id);
+        pointer.set_grab(
+            self,
+            crate::grabs::MoveGrab::new(start),
+            SERIAL_COUNTER.next_serial(),
+            smithay::input::pointer::Focus::Clear,
+        );
+    }
+
     /// Moves a window in screen coordinates, updating its continuous `world_x`.
     pub fn move_window(&mut self, id: usize, location: Point<i32, Logical>) {
         self.move_window_inner(id, location, false);
@@ -11078,15 +11341,7 @@ impl State {
 
     /// Re-evaluates a window's logical workspace when an interactive move ends.
     pub fn finish_window_move(&mut self, window: &Window) {
-        let id = window
-            .toplevel()
-            .and_then(|toplevel| self.window_id_for_surface(toplevel.wl_surface()))
-            .or_else(|| {
-                window.x11_surface().and_then(|surface| {
-                    self.window_id_for_x11(surface.window_id())
-                })
-            });
-        let Some(id) = id else {
+        let Some(id) = self.window_id_of(window) else {
             return;
         };
         self.end_move_grab_window(id);
@@ -12411,53 +12666,7 @@ impl XdgShellHandler for State {
         let Some(&id) = self.surface_to_window.get(surface.wl_surface()) else {
             return;
         };
-        self.focused = Some(id);
-        self.release_pointer_constraint();
-        self.clear_floating_restore(id);
-        let Some(pointer) = self.seat.get_pointer() else {
-            return;
-        };
-        let location = pointer.current_location();
-        if self
-            .focus_target_under(location)
-            .is_some_and(|(top, _)| self.layer_surface_for(&top).is_some())
-        {
-            return;
-        }
-        // Headerbar drags of a snapped/maximized window restore it first,
-        // anchored under the cursor (drag-to-unmaximize).
-        let rebased = self.begin_drag_unmaximize(id, location);
-        let Some(entry) = self.windows.get(&id) else {
-            return;
-        };
-        let window = entry.window.clone();
-        let origin = match rebased {
-            Some(origin) => origin,
-            None => self
-                .space
-                .element_location(&window)
-                .unwrap_or_else(|| Point::from((0, 0))),
-        };
-        // Track the button that is actually held: the grab ends when *that*
-        // button is released, so hardcoding the left button would leave the
-        // grab stuck for middle/right initiated moves.
-        let button = self.pressed_button().unwrap_or(0x110);
-        let start = crate::grabs::MoveStart {
-            window,
-            origin,
-            start: smithay::input::pointer::GrabStartData {
-                focus: None,
-                button,
-                location,
-            },
-        };
-        self.begin_move_grab_window(id);
-        pointer.set_grab(
-            self,
-            crate::grabs::MoveGrab::new(start),
-            SERIAL_COUNTER.next_serial(),
-            smithay::input::pointer::Focus::Clear,
-        );
+        self.begin_move_request_grab(id);
     }
 
     fn resize_request(
@@ -14628,6 +14837,17 @@ mod tests {
                 self.surface_size.unwrap_or(WINDOW_SIZE)
             }
 
+            /// Asks for an interactive move of window `index`, exactly as a
+            /// CSD client does from `xdg_toplevel.move` after a header press.
+            fn request_move(&mut self, index: usize) {
+                let (Some(seat), Some(window)) =
+                    (self.seat.clone(), self.windows.get(index))
+                else {
+                    return;
+                };
+                window._toplevel._move(&seat, 0);
+            }
+
             /// Asks the compositor for a token and activates window `index`
             /// with it, mirroring an app calling `present()`.
             fn start_activation(&mut self, qh: &QueueHandle<Self>, index: usize) {
@@ -15160,6 +15380,7 @@ mod tests {
             configure_sizes: Arc<Mutex<Vec<(i32, i32)>>>,
             resize_request: Arc<Mutex<Option<(i32, i32)>>>,
             activation_request: Arc<Mutex<Option<usize>>>,
+            move_request: Arc<Mutex<Option<usize>>>,
             closed: mpsc::Receiver<()>,
             stop: Option<mpsc::Sender<()>>,
             client: Option<std::thread::JoinHandle<()>>,
@@ -15423,6 +15644,8 @@ mod tests {
                 let client_resize_request = resize_request.clone();
                 let activation_request = Arc::new(Mutex::new(None));
                 let client_activation_request = activation_request.clone();
+                let move_request = Arc::new(Mutex::new(None));
+                let client_move_request = move_request.clone();
                 let client_path = socket_path.clone();
                 let client = std::thread::spawn(move || {
                     let stream = UnixStream::connect(&client_path).expect("connect");
@@ -15484,6 +15707,11 @@ mod tests {
                             && let Some(index) = pending.take()
                         {
                             state.start_activation(&qh, index);
+                        }
+                        if let Ok(mut pending) = client_move_request.lock()
+                            && let Some(index) = pending.take()
+                        {
+                            state.request_move(index);
                         }
                         pump(&conn, &mut queue, &mut state);
                         std::thread::sleep(Duration::from_millis(5));
@@ -15587,6 +15815,7 @@ mod tests {
                     configure_sizes,
                     resize_request,
                     activation_request,
+                    move_request,
                     closed: closed_rx,
                     stop: Some(stop_tx),
                     client: Some(client),
@@ -15635,6 +15864,14 @@ mod tests {
                     let _ = self.display.dispatch_clients(&mut self.state);
                     let _ = self.display.flush_clients();
                     std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+
+            /// Asks the harness client to issue `xdg_toplevel.move` for
+            /// window `index`, the request a CSD headerbar drag sends.
+            pub fn request_move(&self, index: usize) {
+                if let Ok(mut pending) = self.move_request.lock() {
+                    *pending = Some(index);
                 }
             }
 
@@ -20217,6 +20454,148 @@ mod tests {
         assert!(session.saw_close(), "close must reach the client");
     }
 
+    /// A foreground client-side-decorated window owns the pointer over its
+    /// header: the SSD titlebar and resize bands of a window it visibly covers
+    /// must not receive clicks, drags or resize gestures through it.
+    #[test]
+    fn foreground_csd_window_occludes_ssd_chrome() {
+        let mut session = harness::Session::spawn(2);
+        let background = session.ids[0];
+        let foreground = session.ids[1];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state
+            .windows
+            .get_mut(&background)
+            .expect("background window")
+            .server_decorated = true;
+        // The background's 44px SSD bar spans y=356..400. The foreground's
+        // client content starts at y=350, so it covers the whole bar the way
+        // a CSD header bar overlaps an SSD titlebar in the live session.
+        state.move_window(background, Point::from((100, 400)));
+        state.move_window(foreground, Point::from((100, 350)));
+        state.focus_window(foreground);
+        state.sync_space_to_camera();
+
+        let width = state
+            .window(background)
+            .expect("background element")
+            .geometry()
+            .size
+            .w;
+        let segment = crate::ssd::control_width(width);
+        let minimize = Point::from((
+            f64::from(100 + width - 8 - segment * 2 - 4),
+            f64::from(400 - SSD_TITLEBAR_HEIGHT + 22),
+        ));
+        let bar = Point::from((
+            f64::from(100 + 4),
+            f64::from(400 - SSD_TITLEBAR_HEIGHT + 22),
+        ));
+        // Inside the background's right 3px resize band, but visibly covered
+        // by the foreground's content.
+        let border = Point::from((419.0, 500.0));
+
+        assert_eq!(
+            state.ssd_hit(minimize),
+            None,
+            "an occluded SSD Minimize button must not own the click"
+        );
+        assert_eq!(
+            state.ssd_hit(bar),
+            None,
+            "an occluded SSD titlebar must not own the click"
+        );
+        assert_eq!(
+            state.ssd_resize_hit(border),
+            None,
+            "an occluded SSD resize border must not own the gesture"
+        );
+
+        // The full pointer path: no compositor chrome action, no grab, and the
+        // foreground keeps focus.
+        crate::input::pointer_motion(state, minimize);
+        crate::input::pointer_button(state, 0x110, true);
+        crate::input::pointer_button(state, 0x110, false);
+        assert!(
+            !state
+                .windows
+                .get(&background)
+                .is_some_and(|entry| entry.minimized),
+            "clicking the foreground header must never minimize the window below"
+        );
+        assert_eq!(state.focused(), Some(foreground));
+        assert!(!state.grab_active());
+        assert!(!state.handle_ssd_press(bar, 0x110));
+        assert!(!state.update_ssd_press_motion(Point::from((160.0, 378.0))));
+        assert!(!state.grab_active(), "an occluded titlebar must not drag");
+        assert!(!state.handle_ssd_press(border, 0x110));
+        assert!(!state.grab_active(), "an occluded border must not resize");
+
+        // Moving the foreground away exposes the background chrome again.
+        state.move_window(foreground, Point::from((1000, 700)));
+        state.sync_space_to_camera();
+        assert_eq!(
+            state.ssd_hit(minimize),
+            Some((
+                background,
+                crate::ssd::SsdPart::Button(crate::ssd::SsdButton::Minimize)
+            )),
+            "the exposed SSD button must be reachable after the foreground moves"
+        );
+        assert!(state.handle_ssd_press(minimize, 0x110));
+        assert!(state.handle_ssd_release(minimize, 0x110));
+        assert!(
+            state
+                .windows
+                .get(&background)
+                .is_some_and(|entry| entry.minimized),
+            "the exposed Minimize button must still act"
+        );
+    }
+
+    /// An XWayland override-redirect menu above the stack owns the point
+    /// exactly like a managed window: the SSD chrome below it cannot be hit.
+    #[test]
+    fn override_redirect_window_occludes_ssd_chrome() {
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state.windows.get_mut(&id).expect("window").server_decorated = true;
+        state.move_window(id, Point::from((100, 400)));
+        state.sync_space_to_camera();
+        let width = state.window(id).expect("window element").geometry().size.w;
+        let segment = crate::ssd::control_width(width);
+        let minimize = Point::from((
+            f64::from(100 + width - 8 - segment * 2 - 4),
+            f64::from(400 - SSD_TITLEBAR_HEIGHT + 22),
+        ));
+        assert!(state.ssd_hit(minimize).is_some());
+
+        let menu = test_x11_surface(0x5001, geometry_at(340, 360, 40, 40), true);
+        state.register_override_redirect_window(menu);
+        state.sync_space_to_camera();
+        assert_eq!(
+            state.ssd_hit(minimize),
+            None,
+            "an override-redirect menu above the SSD bar owns the click"
+        );
+        assert!(!state.handle_ssd_press(minimize, 0x110));
+        assert!(!state.grab_active());
+
+        state.forget_override_redirect_window(0x5001);
+        state.sync_space_to_camera();
+        assert!(
+            state.ssd_hit(minimize).is_some(),
+            "closing the menu restores the SSD button"
+        );
+    }
+
     #[test]
     fn move_grab_cancels_active_transition_and_leaves_other_windows_alone() {
         use crate::appearance::WindowAnimation;
@@ -20342,6 +20721,332 @@ mod tests {
         assert!(state.handle_ssd_release(close_edge, 0x110));
         session.pump(200);
         assert!(session.saw_close(), "close edge click must reach the client");
+    }
+
+    /// Dragging a DELIMA-decorated (SSD) titlebar to the top edge previews the
+    /// maximize, applies it on release, and keeps the dragged geometry as the
+    /// floating target for the next restore.
+    #[test]
+    fn ssd_titlebar_drag_to_top_previews_and_maximizes() {
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state.windows.get_mut(&id).expect("window").server_decorated = true;
+        state.move_window(id, Point::from((300, 400)));
+        state.sync_space_to_camera();
+        let work = state.work_area();
+        let float_outer = state.window_outer_bounds(id).expect("floating outline");
+        let bar = Point::from((
+            f64::from(float_outer.x + 40),
+            f64::from(float_outer.y + SSD_TITLEBAR_HEIGHT / 2),
+        ));
+
+        // An ordinary titlebar click still does nothing but focus.
+        crate::input::pointer_motion(state, bar);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+        assert!(!state.grab_active());
+        assert_eq!(state.window_outer_bounds(id), Some(float_outer));
+
+        // Past the drag threshold the grab starts, but the window is not
+        // maximized or previewed until the pointer reaches the top band.
+        crate::input::pointer_motion(state, bar);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        crate::input::pointer_motion(state, Point::from((bar.x + 40.0, bar.y + 120.0)));
+        assert!(state.grab_active());
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+
+        crate::input::pointer_motion(state, Point::from((bar.x + 40.0, f64::from(work.y) + 2.0)));
+        assert_eq!(state.drag_maximize_preview_rect(), Some(work));
+        assert_eq!(state.drag_maximize_preview_window(), Some(id));
+        assert_eq!(
+            state.windows[&id].snap.state(),
+            SnapState::Floating,
+            "the preview must not move the window into the snapped state"
+        );
+        let dragged_outer = state.outer_rect(id).expect("dragged outline");
+
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert!(!state.grab_active());
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
+        assert_eq!(
+            state.window_outer_bounds(id),
+            Some(work),
+            "the release fills the destination work area"
+        );
+
+        // A restore (toggle/double-click path) reinstates the geometry the
+        // drag left the window at, not its pre-drag placement.
+        state.snap_window(id, SnapState::Floating);
+        assert_eq!(state.outer_rect(id), Some(dragged_outer));
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+    }
+
+    /// Dragging the maximized SSD titlebar away restores the float under the
+    /// pointer, and a drag that leaves the top band cancels the preview.
+    #[test]
+    fn ssd_drag_from_maximized_restores_under_pointer_and_cancels() {
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state.windows.get_mut(&id).expect("window").server_decorated = true;
+        state.move_window(id, Point::from((300, 400)));
+        state.sync_space_to_camera();
+        let float_outer = state.window_outer_bounds(id).expect("floating outline");
+        let bar = Point::from((
+            f64::from(float_outer.x + 40),
+            f64::from(float_outer.y + SSD_TITLEBAR_HEIGHT / 2),
+        ));
+
+        // Maximize through the same drag path.
+        crate::input::pointer_motion(state, bar);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        crate::input::pointer_motion(state, Point::from((bar.x + 40.0, 2.0)));
+        assert_eq!(
+            state.drag_maximize_preview_rect(),
+            Some(state.work_area())
+        );
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
+
+        // Grab the maximized titlebar and drag it away. The harness client has
+        // not committed the maximized size yet, so its bar is still as wide as
+        // the last buffer it drew; grab inside that.
+        let grip = Point::from((100.0, 20.0));
+        crate::input::pointer_motion(state, grip);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        crate::input::pointer_motion(state, Point::from((grip.x + 10.0, grip.y + 10.0)));
+        assert!(state.grab_active());
+        assert_eq!(
+            state.windows[&id].snap.state(),
+            SnapState::Floating,
+            "a titlebar drag restores the maximized window first"
+        );
+        let restored = state.window_outer_bounds(id).expect("restored outline");
+        assert_eq!(
+            (restored.width, restored.height),
+            (float_outer.width, float_outer.height),
+            "the drag-away restores the preserved floating size"
+        );
+        let pointer = state.pointer_location();
+        assert!(
+            pointer.x >= f64::from(restored.x)
+                && pointer.x < f64::from(restored.right())
+                && pointer.y >= f64::from(restored.y)
+                && pointer.y < f64::from(restored.y + SSD_TITLEBAR_HEIGHT),
+            "the pointer stays on the restored titlebar: pointer={pointer:?} outer={restored:?}"
+        );
+
+        // Moving away from the top edge cancels before release.
+        crate::input::pointer_motion(state, Point::from((700.0, 600.0)));
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+        assert!(!state.grab_active());
+    }
+
+    /// A client-decorated (CSD) headerbar drag goes through
+    /// `xdg_toplevel.move`; it must preview, maximize on release, preserve the
+    /// dragged float, and restore under the pointer on the next drag.
+    #[test]
+    fn csd_headerbar_drag_to_top_previews_and_maximizes() {
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state.move_window(id, Point::from((300, 300)));
+        state.sync_space_to_camera();
+        let work = state.work_area();
+        let float_outer = state.window_outer_bounds(id).expect("floating outline");
+        let header = Point::from((320.0, 310.0));
+
+        // The press reaches the client, which issues `xdg_toplevel.move`.
+        crate::input::pointer_motion(state, header);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        session.request_move(0);
+        session.pump(120);
+        let state = &mut session.state;
+        assert!(
+            state.grab_active(),
+            "the client's xdg_toplevel.move starts a MoveGrab"
+        );
+        crate::input::pointer_motion(state, Point::from((400.0, f64::from(work.y) + 2.0)));
+        assert_eq!(state.drag_maximize_preview_rect(), Some(work));
+        let dragged_outer = state.outer_rect(id).expect("dragged outline");
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert!(!state.grab_active());
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
+        assert_eq!(state.window_outer_bounds(id), Some(work));
+
+        // Restore keeps the geometry the drag ended at.
+        state.snap_window(id, SnapState::Floating);
+        assert_eq!(state.outer_rect(id), Some(dragged_outer));
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+
+        // Maximize again, then drag the headerbar away: restore under pointer.
+        state.snap_window(id, SnapState::Maximized);
+        let grip = Point::from((100.0, 10.0));
+        crate::input::pointer_motion(state, grip);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        session.request_move(0);
+        session.pump(120);
+        let state = &mut session.state;
+        assert!(state.grab_active());
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+        let restored = state.window_outer_bounds(id).expect("restored outline");
+        assert_eq!(
+            (restored.width, restored.height),
+            (float_outer.width, float_outer.height),
+            "the client-decorated window restores its preserved floating size"
+        );
+        assert!(
+            grip.x >= f64::from(restored.x)
+                && grip.x < f64::from(restored.right())
+                && grip.y >= f64::from(restored.y)
+                && grip.y < f64::from(restored.y + 44),
+            "the pointer stays on the restored header: grip={grip:?} outer={restored:?}"
+        );
+        crate::input::pointer_motion(state, Point::from((700.0, 600.0)));
+        assert_eq!(state.drag_maximize_preview_rect(), None);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Floating);
+        assert!(!state.grab_active());
+    }
+
+    /// At a fractional output scale the preview and the maximize target follow
+    /// the logical work area, and the preview element lands on the physical
+    /// output rectangle.
+    #[test]
+    fn drag_to_top_maximize_uses_the_scaled_work_area() {
+        use smithay::output::{Mode, Scale};
+
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.opening.clear();
+        state.closing.clear();
+        state.output().change_current_state(
+            Some(Mode {
+                size: (2880, 1620).into(),
+                refresh: 60_000,
+            }),
+            None,
+            Some(Scale::Fractional(1.5)),
+            None,
+        );
+        state.reconcile_output_work_area(1920, 1080);
+        state.refresh_fractional_scales();
+        assert_eq!(state.output_logical_size(), (1920, 1080));
+        state.windows.get_mut(&id).expect("window").server_decorated = true;
+        state.move_window(id, Point::from((300, 400)));
+        state.sync_space_to_camera();
+        let work = state.work_area();
+        let float_outer = state.window_outer_bounds(id).expect("floating outline");
+        let bar = Point::from((
+            f64::from(float_outer.x + 40),
+            f64::from(float_outer.y + SSD_TITLEBAR_HEIGHT / 2),
+        ));
+
+        crate::input::pointer_motion(state, bar);
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
+        crate::input::pointer_motion(state, Point::from((bar.x + 40.0, 2.0)));
+        assert_eq!(state.drag_maximize_preview_rect(), Some(work));
+
+        // The preview is a compositor element sized in physical pixels.
+        use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+        if let Ok(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) } {
+            let context = EGLContext::new(&display).expect("egl context");
+            let mut renderer =
+                unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }
+                    .expect("gles");
+            let mut scene = crate::scene::Scene::new_for_tests();
+            let size = Size::<i32, smithay::utils::Physical>::from((2880, 1620));
+            let elements =
+                scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
+            let index = elements
+                .iter()
+                .position(|element| match element {
+                    crate::scene::UiElement::Solid(solid) => {
+                        let geometry = smithay::backend::renderer::element::Element::geometry(
+                            solid,
+                            smithay::utils::Scale::from(1.0),
+                        );
+                        (geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h)
+                            == (0, 0, 2880, 1620)
+                    }
+                    _ => false,
+                })
+                .expect("the preview covers the full physical work area at 1.5x");
+
+            // Actually draw it: a geometry-only check cannot catch an element
+            // that is positioned right but painted transparent.
+            use smithay::backend::allocator::Fourcc;
+            use smithay::backend::renderer::utils::draw_render_elements;
+            use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, Offscreen, Renderer};
+            let full = Rectangle::<i32, smithay::utils::Physical>::from_size(size);
+            let mut target: smithay::backend::renderer::gles::GlesTexture = renderer
+                .create_buffer(
+                    Fourcc::Argb8888,
+                    Size::<i32, smithay::utils::Buffer>::from((2880, 1620)),
+                )
+                .expect("preview target");
+            let raw = {
+                let mut framebuffer = renderer.bind(&mut target).expect("bind target");
+                {
+                    let mut frame = Renderer::render(
+                        &mut renderer,
+                        &mut framebuffer,
+                        size,
+                        crate::scene::SCENE_TEXTURE_TRANSFORM,
+                    )
+                    .expect("render target");
+                    frame
+                        .clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[full])
+                        .expect("clear target");
+                    draw_render_elements(&mut frame, 1.0, &elements[index..=index], &[full])
+                        .expect("draw preview");
+                    let _ = frame.finish();
+                }
+                let region = Rectangle::<i32, smithay::utils::Buffer>::from_size(
+                    Size::from((2880, 1620)),
+                );
+                let mapping = renderer
+                    .copy_framebuffer(&framebuffer, region, Fourcc::Abgr8888)
+                    .expect("copy target");
+                renderer.map_texture(&mapping).expect("map target").to_vec()
+            };
+            let center = (810 * 2880 + 1440) * 4;
+            let pixel = &raw[center..center + 4];
+            let accent = state.appearance().tokens().accent;
+            for (channel, expected) in pixel[..3].iter().zip(accent[..3].iter()) {
+                let expected = (f32::from(*expected) * 0.32).round() as i32;
+                assert!(
+                    (i32::from(*channel) - expected).abs() <= 6,
+                    "preview pixel {pixel:?} does not blend the theme accent {accent:?}"
+                );
+            }
+            assert_eq!(pixel[3], 255, "the preview is a translucent overlay");
+        } else {
+            eprintln!("no EGL; skipping physical preview element check");
+        }
+
+        crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
+        assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
+        assert_eq!(state.window_outer_bounds(id), Some(work));
     }
 
     /// Touch follows pointer press routing: it focuses and raises an unfocused
@@ -22531,10 +23236,11 @@ mod tests {
         );
     }
 
-    /// X11 borderless output-sized windows promote immediately; small startup
-    /// splashes, decorated windows and dialogs stay floating.
+    /// X11 borderless output-sized windows promote immediately; small normal
+    /// windows stay floating and, with no Motif hint, receive the WM-default
+    /// SSD titlebar.
     #[test]
-    fn x11_initial_fullscreen_detection_promotes_borderless_output_and_keeps_splash_floating() {
+    fn x11_initial_fullscreen_detection_promotes_borderless_output_and_decorates_absent_hints() {
         let output = Rect::new(0, 0, 1920, 1080);
         assert!(x11_borderless_fullscreen(
             false,
@@ -22638,14 +23344,20 @@ mod tests {
         let splash_id = state.register_x11_window(splash);
         assert!(
             !state.window_is_fullscreen(splash_id),
-            "a small Genshin-style startup splash stays floating"
+            "a small X11 window stays floating"
         );
-        assert!(!state.is_server_decorated(splash_id));
-        let expected = centered_x11_initial_rect(state.work_area, (out_w / 5, out_h / 5), false);
+        assert!(
+            state.is_server_decorated(splash_id),
+            "an absent Motif hint takes the WM default (SSD)"
+        );
+        let expected = ssd_outer_rect(
+            true,
+            centered_x11_initial_rect(state.work_area, (out_w / 5, out_h / 5), true),
+        );
         assert_eq!(
             state.window_outer_bounds(splash_id),
             Some(expected),
-            "a small X11 window keeps its intrinsic size centered in the work area"
+            "a small X11 window keeps its content size and gains the SSD titlebar"
         );
         assert_eq!(
             state.windows[&splash_id].snap.floating_geometry(),

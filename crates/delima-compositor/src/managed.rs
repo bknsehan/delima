@@ -26,13 +26,13 @@ pub enum ManagedSurface {
 
 /// X11 decoration policy.
 ///
-/// DELIMA follows the requested polarity: `X11Surface::is_decorated() == true`
-/// means the window asks for server-side decorations (DELIMA draws the SSD
-/// titlebar); `false` (Motif borderless / CSD / splash / fullscreen game) keeps
-/// `server_decorated = false`.
+/// Smithay's `X11Surface::is_decorated()` is true for **client-side**
+/// decorations: the window set `_MOTIF_WM_HINTS` with `decorations = 0`.
+/// DELIMA draws the SSD titlebar when the window is not client-decorated.
+/// An absent hint means the WM default, which is server-side decorations.
 #[must_use]
-pub fn x11_requests_server_decorations(is_decorated: bool) -> bool {
-    is_decorated
+pub fn x11_requests_server_decorations(client_side_decorated: bool) -> bool {
+    !client_side_decorated
 }
 
 /// Whether an X11 window type may receive DELIMA SSD chrome.
@@ -62,9 +62,12 @@ pub fn x11_window_type_requests_server_decorations(window_type: Option<WmWindowT
 /// Splashes, popup menus and utility surfaces are always borderless even when
 /// their Motif hints still ask for decorations.
 #[must_use]
-pub fn x11_server_decorated(window_type: Option<WmWindowType>, is_decorated: bool) -> bool {
+pub fn x11_server_decorated(
+    window_type: Option<WmWindowType>,
+    client_side_decorated: bool,
+) -> bool {
     x11_window_type_requests_server_decorations(window_type)
-        && x11_requests_server_decorations(is_decorated)
+        && x11_requests_server_decorations(client_side_decorated)
 }
 
 /// Whether an X11 identity is a Steam/CEF window that draws its own titlebar.
@@ -106,12 +109,12 @@ pub fn x11_identity_is_steam_client(class: &str, instance: &str, title: &str) ->
 #[must_use]
 pub fn x11_server_decorated_with_identity(
     window_type: Option<WmWindowType>,
-    is_decorated: bool,
+    client_side_decorated: bool,
     class: &str,
     instance: &str,
     title: &str,
 ) -> bool {
-    x11_server_decorated(window_type, is_decorated)
+    x11_server_decorated(window_type, client_side_decorated)
         && !x11_identity_is_steam_client(class, instance, title)
 }
 
@@ -422,61 +425,62 @@ mod tests {
 
     #[test]
     fn x11_decoration_polarity_matches_chrome_policy() {
-        // `is_decorated() == true` asks DELIMA for SSD; false is borderless/CSD.
-        assert!(x11_requests_server_decorations(true));
-        assert!(!x11_requests_server_decorations(false));
+        // Smithay reports client-side decorations: decorations=0 is CSD, while
+        // an absent hint or decorations=1 asks the WM for a titlebar.
+        assert!(!x11_requests_server_decorations(true));
+        assert!(x11_requests_server_decorations(false));
         assert!(!x11_server_decorated(Some(WmWindowType::Splash), true));
         assert!(!x11_server_decorated(Some(WmWindowType::Splash), false));
         assert!(!x11_server_decorated(Some(WmWindowType::Utility), true));
         assert!(!x11_server_decorated(Some(WmWindowType::PopupMenu), true));
         assert!(!x11_server_decorated(Some(WmWindowType::Menu), true));
-        assert!(x11_server_decorated(Some(WmWindowType::Normal), true));
-        assert!(!x11_server_decorated(Some(WmWindowType::Normal), false));
+        assert!(x11_server_decorated(Some(WmWindowType::Normal), false));
+        assert!(!x11_server_decorated(Some(WmWindowType::Normal), true));
     }
 
     #[test]
     fn steam_and_cef_windows_keep_client_decorations_without_duplicate_ssd() {
-        // Main Steam and steamwebhelper advertise Motif decorations but draw
-        // their own VGUI/CEF titlebar controls.
+        // Main Steam and steamwebhelper advertise Motif decorations (an SSD
+        // request or no hint at all) but draw their own VGUI/CEF controls.
         assert!(!x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "steam",
             "steam",
             "Steam"
         ));
         assert!(!x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "steamwebhelper",
             "steamwebhelper",
             "Steam"
         ));
         assert!(!x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "steamwebhelper",
             "steamwebhelper",
             "Special Offers"
         ));
         assert!(!x11_server_decorated_with_identity(
             None,
-            true,
+            false,
             "",
             "",
             "Special Offers"
         ));
-        // Ordinary X11 SSD applications are unchanged.
+        // Ordinary X11 applications that ask for SSD (or omit the hint).
         assert!(x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "firefox",
             "Navigator",
             "Mozilla Firefox"
         ));
         assert!(x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "Nautilus",
             "nautilus",
             "Home"
@@ -484,15 +488,15 @@ mod tests {
         // Proton/Steam games must keep the normal Motif/fullscreen policy.
         assert!(x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            true,
+            false,
             "steam_app_123456",
             "steam_app_123456",
             "Some Game"
         ));
-        // A base CSD/Motif-borderless request still wins for any app.
+        // A client-side decoration request still wins for any app.
         assert!(!x11_server_decorated_with_identity(
             Some(WmWindowType::Normal),
-            false,
+            true,
             "firefox",
             "Navigator",
             "Mozilla Firefox"

@@ -29,6 +29,9 @@ thread_local! {
     /// `false` lets the launcher fall back to the GDK display clipboard.
     static COPY_HOOK: RefCell<Option<Rc<dyn Fn(&str) -> bool>>> =
         const { RefCell::new(None) };
+    /// Shell-wide transient toast route installed by `ShellView`.
+    static TOAST_HOOK: RefCell<Option<Rc<dyn Fn(&str, &str)>>> =
+        const { RefCell::new(None) };
 }
 
 /// Installs the shell launch route used by launcher tile clicks.
@@ -42,6 +45,22 @@ pub(crate) fn set_launch_hook(hook: Rc<dyn Fn(&DesktopApp) -> bool>) {
 pub(crate) fn set_copy_hook(hook: Rc<dyn Fn(&str) -> bool>) {
     COPY_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(hook);
+    });
+}
+
+/// Installs the shell transient-toast route used for pin/unpin feedback.
+pub(crate) fn set_toast_hook(hook: Rc<dyn Fn(&str, &str)>) {
+    TOAST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+}
+
+/// Shows a brief shell toast when the shell installed one.
+fn notify_toast(title: &str, body: &str) {
+    TOAST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(title, body);
+        }
     });
 }
 
@@ -249,6 +268,8 @@ struct StartCanvas {
     all_grid: FlowBox,
     /// Fixed column count shared by every Start grid.
     columns: Rc<Cell<u32>>,
+    /// Start Sheet scale in percent; drives tile and icon metrics.
+    scale: Rc<Cell<u8>>,
     /// Per-group Pinned grids, re-packed when `set_columns` changes.
     pinned_grids: Rc<RefCell<Vec<Grid>>>,
     all_tiles: Rc<RefCell<Vec<(FlowBoxChild, DesktopApp)>>>,
@@ -285,6 +306,19 @@ struct StartCanvas {
 impl StartCanvas {
     fn selected_tab(&self) -> StartTab {
         self.tab.get()
+    }
+
+    /// `(tile width, tile height, tile icon, wide icon)` for the active scale.
+    fn tile_metrics(&self) -> (i32, i32, i32, i32) {
+        let factor =
+            f64::from(tupai::Appearance::clamp_launcher_scale(self.scale.get())) / 100.0;
+        let scaled = |value: i32| (f64::from(value) * factor).round() as i32;
+        (
+            scaled(TILE_W),
+            scaled(TILE_H),
+            scaled(TILE_ICON),
+            scaled(WIDE_ICON),
+        )
     }
 
     /// Marks `tab` as highlighted without touching the remembered selection.
@@ -751,6 +785,7 @@ impl Launcher {
             pinned_rows,
             all_grid,
             columns: Rc::new(Cell::new(4)),
+            scale: Rc::new(Cell::new(tupai::Appearance::DEFAULT_LAUNCHER_SCALE)),
             pinned_grids: Rc::new(RefCell::new(Vec::new())),
             all_tiles,
             search: search.clone(),
@@ -820,6 +855,18 @@ impl Launcher {
             scroller.set_min_content_height(height);
             scroller.set_max_content_height(height);
         }
+    }
+
+    /// Applies the Launcher Scale and rebuilds both tile pages in place.
+    ///
+    /// Search text, selected tab, pins and groups survive: only the metrics
+    /// change.
+    pub fn set_scale(&self, percent: u8) {
+        let percent = tupai::Appearance::clamp_launcher_scale(percent);
+        if self.canvas.scale.replace(percent) == percent {
+            return;
+        }
+        self.canvas.render_all_pages();
     }
 
     /// Widens the icon grid to use the available overview width (5-7 columns).
@@ -1017,14 +1064,15 @@ fn flash_launch_feedback(button: &Button) {
 
 /// Compact Start tile: icon + name (one fixed grid cell).
 fn compact_tile(app: &DesktopApp, canvas: &StartCanvas) -> FlowBoxChild {
+    let (tile_w, tile_h, tile_icon, _) = canvas.tile_metrics();
     let child = FlowBoxChild::new();
-    child.set_size_request(TILE_W, TILE_H);
+    child.set_size_request(tile_w, tile_h);
     child.set_hexpand(true);
     child.set_halign(Align::Fill);
 
     let button = Button::new();
     button.add_css_class("tupai-app-tile");
-    button.set_size_request(TILE_W, TILE_H);
+    button.set_size_request(tile_w, tile_h);
     button.set_hexpand(true);
     button.set_halign(Align::Fill);
     button.update_property(&[gtk::accessible::Property::Label(&app.name)]);
@@ -1032,7 +1080,7 @@ fn compact_tile(app: &DesktopApp, canvas: &StartCanvas) -> FlowBoxChild {
     let content = GtkBox::new(Orientation::Vertical, 4);
     content.set_halign(Align::Fill);
     content.set_valign(Align::Center);
-    let icon = crate::panel::app_icon(&app.icon, TILE_ICON);
+    let icon = crate::panel::app_icon(&app.icon, tile_icon);
     icon.set_halign(Align::Center);
     let name = Label::new(Some(&app.name));
     name.set_halign(Align::Fill);
@@ -1063,17 +1111,18 @@ fn compact_tile(app: &DesktopApp, canvas: &StartCanvas) -> FlowBoxChild {
 
 /// Wide featured Start tile: calm glass card with icon, title, exec subtitle.
 fn wide_tile(app: &DesktopApp, canvas: &StartCanvas) -> FlowBoxChild {
-    let wide_width = (TILE_W * 2) + 6;
+    let (tile_w, tile_h, _, wide_icon) = canvas.tile_metrics();
+    let wide_width = (tile_w * 2) + 6;
     let child = FlowBoxChild::new();
     child.add_css_class("tupai-start-wide-child");
-    child.set_size_request(wide_width, TILE_H);
+    child.set_size_request(wide_width, tile_h);
     child.set_halign(Align::Fill);
     child.set_hexpand(true);
 
     let button = Button::new();
     button.add_css_class("tupai-start-wide");
     button.update_property(&[gtk::accessible::Property::Label(&app.name)]);
-    button.set_size_request(wide_width, TILE_H);
+    button.set_size_request(wide_width, tile_h);
     button.set_halign(Align::Fill);
     button.set_hexpand(true);
 
@@ -1081,7 +1130,7 @@ fn wide_tile(app: &DesktopApp, canvas: &StartCanvas) -> FlowBoxChild {
     content.set_halign(Align::Fill);
     content.set_valign(Align::Center);
     content.set_hexpand(true);
-    let icon = crate::panel::app_icon(&app.icon, WIDE_ICON);
+    let icon = crate::panel::app_icon(&app.icon, wide_icon);
     icon.set_valign(Align::Center);
     let text = GtkBox::new(Orientation::Vertical, 2);
     text.set_valign(Align::Center);
@@ -1196,8 +1245,7 @@ fn show_start_context_menu(
         panel_button.connect_clicked(move |_| {
             let was = pins.is_pinned(&app.id);
             let now = pins.toggle_pin(&app);
-            status.set_label(&pin_message(&app, was, now));
-            status.set_visible(true);
+            report_panel_pin(&status, &app, was, now);
             popover.popdown();
         });
     }
@@ -1347,8 +1395,7 @@ fn show_all_context_menu(
         panel_button.connect_clicked(move |_| {
             let was = pins.is_pinned(&app.id);
             let now = pins.toggle_pin(&app);
-            status.set_label(&pin_message(&app, was, now));
-            status.set_visible(true);
+            report_panel_pin(&status, &app, was, now);
             popover.popdown();
         });
     }
@@ -1396,6 +1443,42 @@ fn pin_message(app: &DesktopApp, was_pinned: bool, now_pinned: bool) -> String {
             "The panel is full ({}) — unpin an app first.",
             PinState::MAX_PINNED
         ),
+    }
+}
+
+/// Reports a panel pin: success is a brief toast, a refusal stays inline.
+fn report_panel_pin(status: &Label, app: &DesktopApp, was_pinned: bool, now_pinned: bool) {
+    match (was_pinned, now_pinned) {
+        (false, true) => {
+            notify_toast("Pinned to panel", &format!("{} is now pinned.", app.name));
+            status.set_label("");
+        }
+        (true, false) => {
+            notify_toast(
+                "Unpinned from panel",
+                &format!("{} was unpinned.", app.name),
+            );
+            status.set_label("");
+        }
+        _ => {
+            status.set_label(&pin_message(app, was_pinned, now_pinned));
+            status.set_visible(true);
+        }
+    }
+}
+
+/// Reports a Start-group pin: success is a brief toast, "already there" stays
+/// inline so the user can see why nothing changed.
+fn report_group_pin(status: &Label, app: &DesktopApp, group: &str, pinned: bool) {
+    if pinned {
+        notify_toast(
+            "Pinned to Start",
+            &format!("{} is now in {group}.", app.name),
+        );
+        status.set_label("");
+    } else {
+        status.set_label(&group_pin_message(app, group, pinned));
+        status.set_visible(true);
     }
 }
 
@@ -1461,21 +1544,9 @@ fn prompt_group_name(anchor: &gtk::Widget, current: &str, commit: impl Fn(String
     entry.grab_focus();
 }
 
-/// Popover listing groups (plus `+ New Group`), pinning `app` to the pick.
-///
-/// `anchor` is the launcher tile, never a row of the menu that opened this
-/// picker: the caller pops that menu down first, which would unmap a child
-/// anchor before the picker could map.
-fn pick_group_then_pin(
-    anchor: &gtk::Widget,
-    store: LauncherStore,
-    app: DesktopApp,
-    status: Label,
-    x: f64,
-    y: f64,
-) {
+/// Builds the Pin to Start group picker: one row per group plus `New Group`.
+fn build_group_picker(store: LauncherStore, app: DesktopApp, status: Label) -> (Popover, GtkBox) {
     let popover = surface_popover("tupai-context-menu");
-    popover.set_parent(anchor);
 
     let content = GtkBox::new(Orientation::Vertical, 2);
     install_menu_keyboard(&popover, &content);
@@ -1493,14 +1564,13 @@ fn pick_group_then_pin(
         let popover = popover.clone();
         button.connect_clicked(move |_| {
             let pinned = store.pin_to_group(&group_id, &app.id);
-            status.set_label(&group_pin_message(&app, &group_name, pinned));
-            status.set_visible(true);
+            report_group_pin(&status, &app, &group_name, pinned);
             popover.popdown();
         });
         content.append(&button);
     }
 
-    let new_group = menu_button("+ New Group", "list-add-symbolic");
+    let new_group = menu_button("New Group", "list-add-symbolic");
     {
         let store = store.clone();
         let app = app.clone();
@@ -1511,14 +1581,31 @@ fn pick_group_then_pin(
                 let name = format!("Group {}", store.config().groups.len());
                 store.rename_group(&id, &name);
                 let pinned = store.pin_to_group(&id, &app.id);
-                status.set_label(&group_pin_message(&app, &name, pinned));
-                status.set_visible(true);
+                report_group_pin(&status, &app, &name, pinned);
             }
             popover.popdown();
         });
     }
     content.append(&new_group);
 
+    (popover, content)
+}
+
+/// Popover listing groups (plus `New Group`), pinning `app` to the pick.
+///
+/// `anchor` is the launcher tile, never a row of the menu that opened this
+/// picker: the caller pops that menu down first, which would unmap a child
+/// anchor before the picker could map.
+fn pick_group_then_pin(
+    anchor: &gtk::Widget,
+    store: LauncherStore,
+    app: DesktopApp,
+    status: Label,
+    x: f64,
+    y: f64,
+) {
+    let (popover, content) = build_group_picker(store, app, status);
+    popover.set_parent(anchor);
     finish_popover(&popover, content, x, y);
 }
 
@@ -2239,6 +2326,97 @@ mod tests {
         (launcher, store, apps)
     }
 
+    fn descendant_text(widget: &gtk::Widget) -> Option<String> {
+        if let Ok(label) = widget.clone().downcast::<Label>() {
+            return Some(label.label().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(text) = descendant_text(&current) {
+                return Some(text);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    fn descendant_buttons(widget: &gtk::Widget) -> Vec<Button> {
+        let mut out = Vec::new();
+        fn walk(widget: &gtk::Widget, out: &mut Vec<Button>) {
+            if let Ok(button) = widget.clone().downcast::<Button>() {
+                out.push(button);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, out);
+                child = current.next_sibling();
+            }
+        }
+        walk(widget, &mut out);
+        out
+    }
+
+    fn descendant_icons(widget: &gtk::Widget) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(widget: &gtk::Widget, out: &mut Vec<String>) {
+            if let Ok(image) = widget.clone().downcast::<gtk::Image>()
+                && let Some(name) = image.icon_name()
+            {
+                out.push(name.to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, out);
+                child = current.next_sibling();
+            }
+        }
+        walk(widget, &mut out);
+        out
+    }
+
+    #[gtk::test]
+    fn group_picker_new_group_creates_and_pins_app() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let store = LauncherStore::load(scratch("picker-new-group").join("launcher.conf"), &[]);
+        let seen = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let sink = seen.clone();
+        set_toast_hook(Rc::new(move |title, body| {
+            sink.borrow_mut()
+                .push((title.to_string(), body.to_string()));
+        }));
+        let status = Label::new(None);
+        let (popover, content) = build_group_picker(store.clone(), app("alpha"), status.clone());
+        let content: gtk::Widget = content.upcast();
+        let new_group = descendant_buttons(&content)
+            .into_iter()
+            .find(|button| descendant_text(button.upcast_ref()).as_deref() == Some("New Group"))
+            .expect("New Group row");
+        assert!(
+            descendant_icons(new_group.upcast_ref())
+                .iter()
+                .any(|icon| icon == "list-add-symbolic"),
+            "the plus icon stays on the renamed row"
+        );
+
+        new_group.emit_clicked();
+        let config = store.config();
+        assert_eq!(config.groups.len(), 2);
+        assert_eq!(config.groups[1].name, "Group 2");
+        assert_eq!(
+            config.groups[1].items,
+            vec![("alpha".to_string(), TileSize::Compact)]
+        );
+        assert_eq!(status.label().as_str(), "");
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[(
+                "Pinned to Start".to_string(),
+                "ALPHA is now in Group 2.".to_string()
+            )]
+        );
+        drop(popover);
+    }
+
     #[test]
     fn group_pin_status_message_reports_the_pick() {
         let app = app("firefox");
@@ -2273,6 +2451,45 @@ mod tests {
                 PinState::MAX_PINNED
             )
         );
+    }
+
+    #[gtk::test]
+    fn successful_pin_uses_the_toast_route_and_errors_stay_inline() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let seen = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let sink = seen.clone();
+        set_toast_hook(Rc::new(move |title, body| {
+            sink.borrow_mut()
+                .push((title.to_string(), body.to_string()));
+        }));
+
+        let status = Label::new(Some("stale"));
+        let app = app("firefox");
+        report_panel_pin(&status, &app, false, true);
+        assert_eq!(
+            status.label().as_str(),
+            "",
+            "the persistent success line is gone"
+        );
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[(
+                "Pinned to panel".to_string(),
+                "FIREFOX is now pinned.".to_string()
+            )]
+        );
+
+        report_panel_pin(&status, &app, false, false);
+        assert!(
+            status.label().contains("panel is full"),
+            "the refusal stays visible"
+        );
+        assert_eq!(seen.borrow().len(), 1, "a refusal is not a success toast");
+
+        report_panel_pin(&status, &app, true, false);
+        assert_eq!(status.label().as_str(), "");
+        assert_eq!(seen.borrow().len(), 2);
+        assert_eq!(seen.borrow()[1].0, "Unpinned from panel");
     }
 
     fn children(widget: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
@@ -2343,6 +2560,59 @@ mod tests {
         assert_eq!(pinned_grid.query_child(&child), (0, 0, 1, 1));
         assert_eq!(child.width_request(), TILE_W);
         assert_eq!(child.height_request(), TILE_H);
+        let _ = apps;
+    }
+
+    #[gtk::test]
+    fn launcher_scale_resizes_tiles_and_icons_in_place() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (launcher, _store, apps) = build("scale", || {});
+        assert_eq!(launcher.canvas.scale.get(), 100);
+
+        launcher.set_scale(125);
+        let first = launcher
+            .canvas
+            .all_grid
+            .first_child()
+            .expect("all apps tile")
+            .downcast::<FlowBoxChild>()
+            .expect("flow box child");
+        assert_eq!(first.width_request(), 120);
+        assert_eq!(first.height_request(), 98);
+        let first_icon = first
+            .child()
+            .and_then(|button| button.first_child())
+            .expect("tile content");
+        fn icon_pixels(widget: &gtk::Widget) -> Option<i32> {
+            if let Some(image) = widget.downcast_ref::<gtk::Image>() {
+                return Some(image.pixel_size());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(size) = icon_pixels(&current) {
+                    return Some(size);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        assert_eq!(icon_pixels(&first_icon), Some(55));
+
+        // Returning to 100% restores the shipped metrics exactly.
+        launcher.set_scale(100);
+        let first = launcher
+            .canvas
+            .all_grid
+            .first_child()
+            .expect("all apps tile")
+            .downcast::<FlowBoxChild>()
+            .expect("flow box child");
+        assert_eq!(first.width_request(), TILE_W);
+        assert_eq!(first.height_request(), TILE_H);
+
+        // Out-of-range values are clamped to the settings slider's range.
+        launcher.set_scale(10);
+        assert_eq!(launcher.canvas.scale.get(), 80);
         let _ = apps;
     }
 

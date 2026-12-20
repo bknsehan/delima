@@ -290,6 +290,26 @@ impl Snap {
     }
 }
 
+/// Distance from the usable area's top edge within which a titlebar drag
+/// arms the maximize preview, in logical pixels.
+pub const MAXIMIZE_DRAG_EDGE: f64 = 8.0;
+
+/// Whether a titlebar drag at `(pointer_x, pointer_y)` should preview
+/// maximizing into `work_area`.
+///
+/// The pointer must be inside the usable area horizontally and no further than
+/// [`MAXIMIZE_DRAG_EDGE`] below its top edge. Everything above the usable area
+/// still counts: the work area is what a maximize *fills*, while the trigger is
+/// the top of the output. A bottom panel therefore never creates a fake edge,
+/// and a top-docked exclusive layer keeps the whole strip above it armed.
+#[must_use]
+pub fn reaches_maximize_edge(work_area: Rect, pointer_x: f64, pointer_y: f64) -> bool {
+    !work_area.is_empty()
+        && pointer_x >= f64::from(work_area.x)
+        && pointer_x < f64::from(work_area.right())
+        && pointer_y <= f64::from(work_area.y) + MAXIMIZE_DRAG_EDGE
+}
+
 /// Computes the target geometry for a snap state within `work_area`.
 ///
 /// Odd widths give the extra pixel to the left/right half respectively, so the
@@ -574,5 +594,35 @@ mod tests {
         assert!(restored.right() <= work.right());
         assert!(restored.bottom() <= work.bottom());
         assert_eq!((restored.width, restored.height), (400, 300));
+    }
+
+    #[test]
+    fn maximize_edge_arms_only_inside_the_usable_top_band() {
+        // A bottom panel shrinks the work area; its top edge is still y = 0.
+        let work = Rect::new(0, 0, 1920, 1040);
+        assert!(reaches_maximize_edge(work, 0.0, 0.0));
+        assert!(reaches_maximize_edge(work, 1919.0, 8.0));
+        assert!(!reaches_maximize_edge(work, 960.0, 8.5));
+        // Outside the output horizontally.
+        assert!(!reaches_maximize_edge(work, -0.5, 0.0));
+        assert!(!reaches_maximize_edge(work, 1920.0, 0.0));
+    }
+
+    #[test]
+    fn maximize_edge_follows_a_top_docked_reservation() {
+        // A top exclusive layer moves the usable top down. Everything above it
+        // (the layer's own strip and the raw output top) is still the top of
+        // the output, so only the band below the usable edge is limited.
+        let work = Rect::new(0, 48, 1920, 1032);
+        assert!(reaches_maximize_edge(work, 960.0, 0.0));
+        assert!(reaches_maximize_edge(work, 960.0, 40.0));
+        assert!(reaches_maximize_edge(work, 960.0, 56.0));
+        assert!(!reaches_maximize_edge(work, 960.0, 56.5));
+    }
+
+    #[test]
+    fn maximize_edge_ignores_an_empty_work_area() {
+        assert!(!reaches_maximize_edge(Rect::new(0, 0, 0, 0), 0.0, 0.0));
+        assert!(!reaches_maximize_edge(Rect::new(0, 0, 1920, 0), 960.0, 0.0));
     }
 }

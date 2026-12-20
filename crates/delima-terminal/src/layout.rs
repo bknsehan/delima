@@ -6,6 +6,8 @@
 //! split promotes its sibling, focus always lands on a live pane) can be tested
 //! without a window.
 
+use std::collections::HashMap;
+
 /// Split direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Orientation {
@@ -252,7 +254,9 @@ pub enum Direction {
 pub struct Tab {
     root: Node,
     focus: PaneId,
-    title: String,
+    /// `OSC 0`/`OSC 2` titles, kept per split pane so focusing another pane
+    /// shows that pane's title instead of whichever pane spoke last.
+    titles: HashMap<PaneId, String>,
     /// `OSC 7` directory of the focused pane at the time it was last reported.
     cwd: Option<std::path::PathBuf>,
     /// A command is running in the focused pane, per `OSC 133`.
@@ -268,7 +272,7 @@ impl Tab {
         Self {
             root: Node::Pane(pane),
             focus: pane,
-            title: String::new(),
+            titles: HashMap::new(),
             cwd: None,
             running: false,
             failed: false,
@@ -287,15 +291,32 @@ impl Tab {
         self.focus
     }
 
-    /// Tab title, empty until `OSC 0`/`OSC 2` names it.
+    /// Title of the focused pane, empty until it emits `OSC 0`/`OSC 2`.
     #[must_use]
     pub fn title(&self) -> &str {
-        &self.title
+        self.titles
+            .get(&self.focus)
+            .map(String::as_str)
+            .unwrap_or("")
     }
 
-    /// Updates the title.
+    /// Title currently remembered for one pane.
+    #[must_use]
+    pub fn pane_title(&self, pane: PaneId) -> &str {
+        self.titles.get(&pane).map(String::as_str).unwrap_or("")
+    }
+
+    /// Updates the focused pane's title.
     pub fn set_title(&mut self, title: impl Into<String>) {
-        self.title = title.into();
+        let focus = self.focus;
+        self.set_pane_title(focus, title);
+    }
+
+    /// Updates one pane's title without disturbing its siblings.
+    pub fn set_pane_title(&mut self, pane: PaneId, title: impl Into<String>) {
+        if self.root.panes().contains(&pane) {
+            self.titles.insert(pane, title.into());
+        }
     }
 
     /// Whether a command is running in the focused pane.
@@ -364,6 +385,7 @@ impl Tab {
         if !self.root.close(pane) {
             return false;
         }
+        self.titles.remove(&pane);
         if self.focus == pane {
             self.focus = self.root.panes().first().copied().unwrap_or(pane);
         }
@@ -480,10 +502,31 @@ mod tests {
     }
 
     #[test]
+    fn titles_are_stored_and_follow_the_focused_pane() {
+        let mut tab = Tab::new(1);
+        assert_eq!(tab.title(), "");
+        tab.set_title("shell one");
+        tab.split(Orientation::Horizontal, 2);
+        assert_eq!(tab.focus(), 2);
+        assert_eq!(tab.title(), "", "a fresh split has no title yet");
+        tab.set_pane_title(2, "codex");
+        assert_eq!(tab.title(), "codex");
+        tab.focus_pane(1);
+        assert_eq!(tab.title(), "shell one");
+        tab.set_pane_title(2, "updated");
+        assert_eq!(tab.title(), "shell one", "background titles stay hidden");
+        tab.focus_pane(2);
+        assert_eq!(tab.title(), "updated");
+        assert!(tab.close(2));
+        assert_eq!(tab.title(), "shell one");
+    }
+
+    #[test]
     fn tab_keeps_title_and_directory() {
         let mut tab = Tab::new(1);
         tab.set_title("nvim src/main.rs");
         assert_eq!(tab.title(), "nvim src/main.rs");
+        assert_eq!(tab.pane_title(1), "nvim src/main.rs");
         assert!(tab.cwd().is_none());
         tab.set_cwd("/home/user/project".into());
         assert_eq!(tab.cwd(), Some(std::path::Path::new("/home/user/project")));

@@ -76,6 +76,154 @@ impl WindowFeed {
     }
 }
 
+/// How long an explicit tray-hide action may take to unmap its window.
+///
+/// The application handles the menu event asynchronously; the marker is held
+/// only until its window actually reports minimized. A later ordinary
+/// minimize must never inherit the marker, so an action that leaves the
+/// window visible stops counting after this bound.
+const TRAY_ONLY_PENDING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Application identities explicitly hidden through their tray menu.
+///
+/// This is deliberately separate from `RunningWindow::minimized`: an ordinary
+/// taskbar/SSD minimize is never tray-only, even when the app also owns a tray
+/// icon. Only activating the application's own `Minimize`/`Hide` row marks it,
+/// and the marker is dropped as soon as a matching window is focused or shown.
+#[derive(Clone, Debug, Default)]
+pub struct TrayOnlyWindows {
+    pending: Vec<PendingTrayOnly>,
+    active: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTrayOnly {
+    identity: String,
+    deadline: std::time::Instant,
+}
+
+impl TrayOnlyWindows {
+    /// Marks `identity` as explicitly hidden to tray, waiting for its window
+    /// to report minimized.
+    pub fn mark(&mut self, identity: &str) {
+        self.mark_at(identity, std::time::Instant::now());
+    }
+
+    fn mark_at(&mut self, identity: &str, now: std::time::Instant) {
+        let identity = identity.trim();
+        if identity.is_empty() {
+            return;
+        }
+        if self.active.iter().any(|known| known == identity) {
+            return;
+        }
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|pending| pending.identity == identity)
+        {
+            pending.deadline = now + TRAY_ONLY_PENDING;
+            return;
+        }
+        self.pending.push(PendingTrayOnly {
+            identity: identity.to_string(),
+            deadline: now + TRAY_ONLY_PENDING,
+        });
+    }
+
+    /// Re-evaluates pending/active markers against a fresh window snapshot.
+    pub fn observe(&mut self, windows: &[RunningWindow]) {
+        self.observe_at(windows, std::time::Instant::now());
+    }
+
+    fn observe_at(&mut self, windows: &[RunningWindow], now: std::time::Instant) {
+        let pending = std::mem::take(&mut self.pending);
+        for mark in pending {
+            let mut any = false;
+            let mut hidden = true;
+            for window in windows {
+                if !identity_matches(&mark.identity, window) {
+                    continue;
+                }
+                any = true;
+                if window.focused || window.visible || !window.minimized {
+                    hidden = false;
+                }
+            }
+            if !any {
+                continue;
+            }
+            if hidden {
+                if !self.active.iter().any(|known| known == &mark.identity) {
+                    self.active.push(mark.identity.clone());
+                }
+            } else if now < mark.deadline {
+                self.pending.push(mark);
+            }
+        }
+        // A restored/focused window is no longer tray-only; neither is an app
+        // that lost every toplevel while its tray item stayed registered.
+        self.active.retain(|identity| {
+            let mut any = false;
+            for window in windows {
+                if identity_matches(identity, window) {
+                    any = true;
+                    if window.focused || window.visible {
+                        return false;
+                    }
+                }
+            }
+            any
+        });
+    }
+
+    /// Whether this window should be absent from the taskbar running set.
+    #[must_use]
+    pub fn hides(&self, window: &RunningWindow) -> bool {
+        window.minimized
+            && !window.focused
+            && !window.visible
+            && self
+                .active
+                .iter()
+                .any(|identity| identity_matches(identity, window))
+    }
+
+    /// Windows the taskbar may render. A pinned launcher is added separately
+    /// by `Taskbar`, so filtering here keeps the pin and drops only its running
+    /// marker.
+    #[must_use]
+    pub fn taskbar_windows(&self, windows: &[RunningWindow]) -> Vec<RunningWindow> {
+        windows
+            .iter()
+            .filter(|window| !self.hides(window))
+            .cloned()
+            .collect()
+    }
+
+    /// Drops markers for tray items that are no longer registered.
+    ///
+    /// The taskbar entry reappears on the next snapshot, which is the recovery
+    /// path when an application removes its tray icon while its window is
+    /// hidden.
+    pub fn retain_trays(&mut self, live: &[String]) {
+        self.pending
+            .retain(|mark| live.iter().any(|identity| identity == &mark.identity));
+        self.active
+            .retain(|identity| live.iter().any(|known| known == identity));
+    }
+
+    /// Whether any application is currently hidden as tray-only.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.active.is_empty()
+    }
+}
+
+fn identity_matches(identity: &str, window: &RunningWindow) -> bool {
+    delima_ipc::app_ids_match(&window.app_id, identity)
+}
+
 /// Maximum characters kept in one preview row title before clamping.
 ///
 /// The GTK label also ellipsizes at the popup width, so this clamp only stops
@@ -572,6 +720,77 @@ fn entry_matches(key: &str, app_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_only_requires_an_explicit_mark_and_a_minimized_window() {
+        let mut ordinary = window(1, "cz.viceverse.serein", 1);
+        ordinary.focused = false;
+        ordinary.minimized = true;
+        ordinary.visible = false;
+        let mut tray_only = TrayOnlyWindows::default();
+        // An ordinary minimize never hides the running marker.
+        assert!(!tray_only.hides(&ordinary));
+        assert_eq!(tray_only.taskbar_windows(&[ordinary.clone()]), vec![ordinary.clone()]);
+
+        tray_only.mark("serein");
+        tray_only.observe(&[ordinary.clone()]);
+        assert!(
+            tray_only.hides(&ordinary),
+            "the app's own hide row marks the minimized window tray-only"
+        );
+        assert!(tray_only.taskbar_windows(&[ordinary]).is_empty());
+    }
+
+    #[test]
+    fn tray_only_clears_when_the_window_is_restored_or_the_tray_disappears() {
+        let mut hidden = window(1, "cz.viceverse.serein", 1);
+        hidden.minimized = true;
+        hidden.visible = false;
+        let now = std::time::Instant::now();
+        let mut tray_only = TrayOnlyWindows::default();
+        tray_only.mark_at("serein", now);
+        tray_only.observe_at(&[hidden.clone()], now + std::time::Duration::from_millis(100));
+        assert!(tray_only.hides(&hidden));
+
+        // Restoring the window drops the marker; a later ordinary minimize is
+        // not hidden.
+        let mut restored = hidden.clone();
+        restored.minimized = false;
+        restored.visible = true;
+        tray_only.observe_at(&[restored.clone()], now + std::time::Duration::from_millis(200));
+        assert!(!tray_only.hides(&restored));
+        tray_only.observe_at(&[hidden.clone()], now + std::time::Duration::from_millis(300));
+        assert!(!tray_only.hides(&hidden));
+
+        // A vanished tray item is the recovery path: clear the marker so the
+        // taskbar entry returns.
+        tray_only.mark_at("serein", now);
+        tray_only.observe_at(&[hidden.clone()], now + std::time::Duration::from_millis(400));
+        assert!(tray_only.hides(&hidden));
+        tray_only.retain_trays(&[]);
+        assert!(!tray_only.hides(&hidden));
+    }
+
+    #[test]
+    fn pinned_slot_survives_a_tray_only_window_without_a_running_marker() {
+        let mut hidden = window(1, "cz.viceverse.serein", 1);
+        hidden.minimized = true;
+        hidden.visible = false;
+        let mut tray_only = TrayOnlyWindows::default();
+        tray_only.mark("serein");
+        tray_only.observe(&[hidden.clone()]);
+
+        let mut taskbar = Taskbar::new(vec![app("serein", "Serein")]);
+        taskbar.set_windows(tray_only.taskbar_windows(&[hidden]));
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1, "the pinned shortcut stays");
+        assert_eq!(entries[0].app_id, "serein");
+        assert!(!entries[0].running(), "the running marker is gone");
+        assert_eq!(
+            taskbar.activate("serein"),
+            Some(TaskbarAction::Launch("serein".into()))
+        );
+    }
 
     #[test]
     fn app_titles_drop_the_internal_prefix() {

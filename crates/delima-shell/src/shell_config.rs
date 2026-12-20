@@ -15,6 +15,8 @@ pub use tupai::PanelSize;
 
 struct ConfigInner {
     panel: Cell<PanelSize>,
+    panel_height: Cell<i32>,
+    panel_icon_size: Cell<i32>,
     surface_mode: Cell<SurfaceMode>,
     notifying: Cell<bool>,
     pending_notify: Cell<bool>,
@@ -38,6 +40,8 @@ impl ShellConfig {
         Self {
             inner: Rc::new(ConfigInner {
                 panel: Cell::new(PanelSize::default()),
+                panel_height: Cell::new(PanelSize::default().height()),
+                panel_icon_size: Cell::new(PanelSize::default().icon_size()),
                 surface_mode: Cell::new(SurfaceMode::Transparent),
                 notifying: Cell::new(false),
                 pending_notify: Cell::new(false),
@@ -50,6 +54,16 @@ impl ShellConfig {
         self.inner.panel.get()
     }
 
+    /// Effective panel height in logical pixels.
+    pub fn panel_height(&self) -> i32 {
+        self.inner.panel_height.get()
+    }
+
+    /// Effective taskbar icon size in logical pixels.
+    pub fn panel_icon_size(&self) -> i32 {
+        self.inner.panel_icon_size.get()
+    }
+
     /// Active chrome treatment.
     pub fn surface_mode(&self) -> SurfaceMode {
         self.inner.surface_mode.get()
@@ -57,6 +71,24 @@ impl ShellConfig {
 
     pub fn set_panel_size(&self, size: PanelSize) {
         if self.inner.panel.replace(size) == size {
+            return;
+        }
+        self.notify();
+    }
+
+    /// Sets the panel height independently from the preset.
+    pub fn set_panel_height(&self, height: i32) {
+        let height = height.max(1);
+        if self.inner.panel_height.replace(height) == height {
+            return;
+        }
+        self.notify();
+    }
+
+    /// Sets the taskbar icon size independently from the preset.
+    pub fn set_panel_icon_size(&self, size: i32) {
+        let size = size.max(1);
+        if self.inner.panel_icon_size.replace(size) == size {
             return;
         }
         self.notify();
@@ -144,15 +176,24 @@ mod tests {
         assert_eq!(hits.get(), 1);
         assert_eq!(config.panel_size(), PanelSize::Large);
 
-        config.set_surface_mode(SurfaceMode::Transparent); // already transparent
+        config.set_panel_height(config.panel_height()); // unchanged
         assert_eq!(hits.get(), 1);
+        config.set_panel_height(52);
+        assert_eq!(hits.get(), 2);
+        assert_eq!(config.panel_height(), 52);
+        config.set_panel_icon_size(30);
+        assert_eq!(hits.get(), 3);
+        assert_eq!(config.panel_icon_size(), 30);
+
+        config.set_surface_mode(SurfaceMode::Transparent); // already transparent
+        assert_eq!(hits.get(), 3);
 
         config.set_surface_mode(SurfaceMode::Solid);
-        assert_eq!(hits.get(), 2);
+        assert_eq!(hits.get(), 4);
         assert_eq!(config.surface_mode(), SurfaceMode::Solid);
 
         config.set_surface_mode(SurfaceMode::Transparent);
-        assert_eq!(hits.get(), 3);
+        assert_eq!(hits.get(), 5);
         assert_eq!(config.surface_mode(), SurfaceMode::Transparent);
     }
 

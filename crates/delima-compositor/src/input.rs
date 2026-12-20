@@ -1406,6 +1406,9 @@ pub fn start_move_grab(state: &mut State, location: Point<f64, Logical>, button:
         MoveGrab::new(MoveStart {
             window,
             origin,
+            // `Alt`+drag and the self-test grab from arbitrary content, not a
+            // titlebar, so they never arm the top-edge maximize preview.
+            from_titlebar: false,
             start: grab_start,
         }),
         SERIAL_COUNTER.next_serial(),
@@ -1553,6 +1556,7 @@ pub fn start_alt_grab(state: &mut State, location: Point<f64, Logical>, button: 
             MoveGrab::new(MoveStart {
                 window,
                 origin,
+                from_titlebar: false,
                 start: grab_start,
             }),
             SERIAL_COUNTER.next_serial(),

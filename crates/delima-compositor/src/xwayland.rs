@@ -424,6 +424,7 @@ impl XwmHandler for State {
             crate::grabs::MoveGrab::new(crate::grabs::MoveStart {
                 window,
                 origin,
+                from_titlebar: true,
                 start: GrabStartData {
                     focus: None,
                     button: x11_button_to_evdev(button),
@@ -619,9 +620,9 @@ mod tests {
         let display_number = state.xwayland_display.expect("display number");
 
         // Connect an X11 client to the live XWayland server and create one
-        // normal window (with motif decorations requesting SSD) plus one
-        // override-redirect window (a menu/tooltip that must stay out of the
-        // taskbar records).
+        // normal window requesting SSD, one requesting CSD, one with no motif
+        // hint (the WM default: SSD), plus one override-redirect window (a
+        // menu/tooltip that must stay out of the taskbar records).
         use smithay::reexports::x11rb::connection::Connection;
         use smithay::reexports::x11rb::protocol::xproto::{
             AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
@@ -700,10 +701,91 @@ mod tests {
             normal_id,
             motif_atom,
             AtomEnum::ATOM,
+            &[2u32, 0, 1, 0, 0],
+        )
+        .expect("motif decorations SSD");
+        conn.map_window(normal_id).expect("map normal window");
+
+        let csd_id = conn.generate_id().expect("CSD window id");
+        let csd_aux = CreateWindowAux::new()
+            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE)
+            .background_pixel(screen.white_pixel);
+        conn.create_window(
+            screen.root_depth,
+            csd_id,
+            screen.root,
+            120,
+            40,
+            320,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &csd_aux,
+        )
+        .expect("create CSD X11 window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            csd_id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Delima CSD Test",
+        )
+        .expect("set CSD X11 title");
+        conn.change_property8(
+            PropMode::REPLACE,
+            csd_id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"delima-x11-csd\0DelimaX11Csd\0",
+        )
+        .expect("set CSD X11 class");
+        conn.change_property32(
+            PropMode::REPLACE,
+            csd_id,
+            motif_atom,
+            AtomEnum::ATOM,
             &[2u32, 0, 0, 0, 0],
         )
-        .expect("motif decorations");
-        conn.map_window(normal_id).expect("map normal window");
+        .expect("motif decorations CSD");
+        conn.map_window(csd_id).expect("map CSD window");
+
+        let absent_id = conn.generate_id().expect("absent-hint window id");
+        let absent_aux = CreateWindowAux::new()
+            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE)
+            .background_pixel(screen.white_pixel);
+        conn.create_window(
+            screen.root_depth,
+            absent_id,
+            screen.root,
+            200,
+            40,
+            320,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &absent_aux,
+        )
+        .expect("create absent-hint X11 window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            absent_id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Delima Absent Hint Test",
+        )
+        .expect("set absent-hint X11 title");
+        conn.change_property8(
+            PropMode::REPLACE,
+            absent_id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"delima-x11-absent\0DelimaX11Absent\0",
+        )
+        .expect("set absent-hint X11 class");
+        conn.map_window(absent_id)
+            .expect("map absent-hint window");
 
         let or_id = conn.generate_id().expect("OR window id");
         let or_aux = CreateWindowAux::new()
@@ -733,6 +815,8 @@ mod tests {
             let _ = display.dispatch_clients(&mut state);
             let _ = display.flush_clients();
             if state.window_id_for_x11(normal_id).is_some()
+                && state.window_id_for_x11(csd_id).is_some()
+                && state.window_id_for_x11(absent_id).is_some()
                 && state.override_redirect_windows.contains_key(&or_id)
                 && state
                     .window_id_for_x11(normal_id)
@@ -761,7 +845,21 @@ mod tests {
         );
         assert!(
             state.is_server_decorated(id),
-            "X11 decoration hints map to DELIMA SSD policy"
+            "decorations=1 asks DELIMA for SSD"
+        );
+        let csd_win = state
+            .window_id_for_x11(csd_id)
+            .expect("CSD window reached the compositor");
+        assert!(
+            !state.is_server_decorated(csd_win),
+            "decorations=0 is client-side decoration and gets no SSD"
+        );
+        let absent_win = state
+            .window_id_for_x11(absent_id)
+            .expect("absent-hint window reached the compositor");
+        assert!(
+            state.is_server_decorated(absent_win),
+            "an absent Motif hint takes the WM default (SSD)"
         );
         assert!(
             state.override_redirect_windows.contains_key(&or_id),

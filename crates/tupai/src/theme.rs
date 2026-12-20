@@ -885,6 +885,15 @@ pub struct Appearance {
     pub wallpaper_playlist: Vec<PathBuf>,
     /// Bottom panel height preset.
     pub panel_size: PanelSize,
+    /// Explicit panel height in logical pixels; `None` follows [`Self::panel_size`].
+    ///
+    /// Individual overrides are optional so an appearance file written before
+    /// the sizing controls existed keeps its preset's exact geometry.
+    pub panel_height: Option<u8>,
+    /// Explicit taskbar icon size in logical pixels; `None` follows the preset.
+    pub panel_icon_size: Option<u8>,
+    /// Start Sheet tile and icon scale in percent (`80..=150`, `100` default).
+    pub launcher_scale: u8,
     /// Translucency of the glass chrome, in percent (`20..=95`).
     pub glass_opacity: u8,
     /// Window open/close animation style.
@@ -926,6 +935,9 @@ impl Default for Appearance {
             wallpaper_interval_secs: 0,
             wallpaper_playlist: Vec::new(),
             panel_size: PanelSize::Standard,
+            panel_height: None,
+            panel_icon_size: None,
+            launcher_scale: Self::DEFAULT_LAUNCHER_SCALE,
             glass_opacity: Self::DEFAULT_GLASS_OPACITY,
             window_animation: WindowAnimation::Smooth,
             window_shape: WindowShape::Unified,
@@ -966,6 +978,25 @@ impl Appearance {
     pub const UI_FONT_SIZE_MIN: u8 = 8;
     /// Highest accepted [`Self::ui_font_size`].
     pub const UI_FONT_SIZE_MAX: u8 = 18;
+    /// Lowest accepted [`Self::panel_height`] override.
+    ///
+    /// Never below the Compact bar: the shipped chrome metrics are proven to
+    /// fit that height.
+    pub const PANEL_HEIGHT_MIN: u8 = 34;
+    /// Highest accepted [`Self::panel_height`] override.
+    pub const PANEL_HEIGHT_MAX: u8 = 72;
+    /// Lowest accepted [`Self::panel_icon_size`] override.
+    pub const PANEL_ICON_SIZE_MIN: u8 = 14;
+    /// Highest accepted [`Self::panel_icon_size`] override.
+    pub const PANEL_ICON_SIZE_MAX: u8 = 32;
+    /// Chrome kept above and below a taskbar icon, in logical pixels.
+    pub const PANEL_ICON_HEADROOM: u8 = 8;
+    /// Shipped [`Self::launcher_scale`].
+    pub const DEFAULT_LAUNCHER_SCALE: u8 = 100;
+    /// Lowest accepted [`Self::launcher_scale`].
+    pub const LAUNCHER_SCALE_MIN: u8 = 80;
+    /// Highest accepted [`Self::launcher_scale`].
+    pub const LAUNCHER_SCALE_MAX: u8 = 150;
 
     /// Clamped glass opacity for `percent`.
     #[must_use]
@@ -977,6 +1008,46 @@ impl Appearance {
     #[must_use]
     pub fn clamp_ui_font_size(size: u8) -> u8 {
         size.clamp(Self::UI_FONT_SIZE_MIN, Self::UI_FONT_SIZE_MAX)
+    }
+
+    /// Clamped panel height override.
+    #[must_use]
+    pub fn clamp_panel_height(height: u8) -> u8 {
+        height.clamp(Self::PANEL_HEIGHT_MIN, Self::PANEL_HEIGHT_MAX)
+    }
+
+    /// Clamped panel icon size override.
+    #[must_use]
+    pub fn clamp_panel_icon_size(size: u8) -> u8 {
+        size.clamp(Self::PANEL_ICON_SIZE_MIN, Self::PANEL_ICON_SIZE_MAX)
+    }
+
+    /// Largest icon that still leaves chrome above and below at `height`.
+    #[must_use]
+    pub fn max_panel_icon_for_height(height: u8) -> u8 {
+        height
+            .saturating_sub(Self::PANEL_ICON_HEADROOM)
+            .clamp(Self::PANEL_ICON_SIZE_MIN, Self::PANEL_ICON_SIZE_MAX)
+    }
+
+    /// Clamped Start Sheet scale.
+    #[must_use]
+    pub fn clamp_launcher_scale(percent: u8) -> u8 {
+        percent.clamp(Self::LAUNCHER_SCALE_MIN, Self::LAUNCHER_SCALE_MAX)
+    }
+
+    /// Panel height after applying the override to the preset.
+    #[must_use]
+    pub fn effective_panel_height(&self) -> i32 {
+        self.panel_height
+            .map_or_else(|| self.panel_size.height(), |height| i32::from(height))
+    }
+
+    /// Taskbar icon size after applying the override to the preset.
+    #[must_use]
+    pub fn effective_panel_icon_size(&self) -> i32 {
+        self.panel_icon_size
+            .map_or_else(|| self.panel_size.icon_size(), |size| i32::from(size))
     }
 
     /// Normalized font family, falling back to [`DEFAULT_UI_FONT_FAMILY`].
@@ -1078,6 +1149,21 @@ impl Appearance {
                         appearance.panel_size = size;
                     }
                 }
+                "panel_height" | "panel-height" => {
+                    if let Ok(height) = value.trim().parse::<u8>() {
+                        appearance.panel_height = Some(Self::clamp_panel_height(height));
+                    }
+                }
+                "panel_icon_size" | "panel-icon-size" => {
+                    if let Ok(size) = value.trim().parse::<u8>() {
+                        appearance.panel_icon_size = Some(Self::clamp_panel_icon_size(size));
+                    }
+                }
+                "launcher_scale" | "launcher-scale" => {
+                    if let Ok(percent) = value.trim().parse::<u8>() {
+                        appearance.launcher_scale = Self::clamp_launcher_scale(percent);
+                    }
+                }
                 "glass_opacity" | "glass-opacity" => {
                     if let Ok(percent) = value.trim().parse::<u8>() {
                         appearance.glass_opacity = Self::clamp_glass_opacity(percent);
@@ -1141,10 +1227,24 @@ impl Appearance {
 
     /// Serializes the appearance file.
     pub fn to_config(&self) -> String {
+        let panel_overrides = [
+            self.panel_height
+                .map(|height| format!("panel_height={}\n", Self::clamp_panel_height(height))),
+            self.panel_icon_size.map(|size| {
+                format!("panel_icon_size={}\n", Self::clamp_panel_icon_size(size))
+            }),
+            Some(format!(
+                "launcher_scale={}\n",
+                Self::clamp_launcher_scale(self.launcher_scale)
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<String>();
         format!(
             "accent={}\nsurface_mode={}\ncolor_scheme={}\ntinted_surfaces={}\nwallpaper={}\n\
              {}wallpaper_interval_secs={}\nwallpaper_transition={}\ndesktop_icons_enabled={}\nwallpaper_tint={}\n\
-             panel_size={}\nglass_opacity={}\nwindow_animation={}\n\
+             panel_size={}\n{}glass_opacity={}\nwindow_animation={}\n\
              window_shape={}\nwindow_border={}\n\
              sound_enabled={}\nsound_theme={}\ngtk_unity={}\nclock_24h={}\n\
              ui_font_family={}\nui_font_size={}\nicon_theme={}\n",
@@ -1165,6 +1265,7 @@ impl Appearance {
             self.desktop_icons_enabled,
             self.wallpaper_tint,
             self.panel_size.as_str(),
+            panel_overrides,
             self.glass_opacity,
             self.window_animation.as_str(),
             self.window_shape.as_str(),
@@ -1294,6 +1395,9 @@ struct State {
     /// Cancellable for the in-flight async wallpaper read.
     tone_cancellable: RefCell<Option<gio::Cancellable>>,
     panel_size: Cell<PanelSize>,
+    panel_height: Cell<Option<u8>>,
+    panel_icon_size: Cell<Option<u8>>,
+    launcher_scale: Cell<u8>,
     window_animation: Cell<WindowAnimation>,
     window_shape: Cell<WindowShape>,
     window_border: Cell<bool>,
@@ -1381,6 +1485,19 @@ impl ThemeManager {
             tone_cancellable: RefCell::new(None),
 
             panel_size: Cell::new(loaded.panel_size),
+            panel_height: Cell::new(
+                loaded
+                    .panel_height
+                    .map(Appearance::clamp_panel_height),
+            ),
+            panel_icon_size: Cell::new(
+                loaded
+                    .panel_icon_size
+                    .map(Appearance::clamp_panel_icon_size),
+            ),
+            launcher_scale: Cell::new(Appearance::clamp_launcher_scale(
+                loaded.launcher_scale,
+            )),
             window_animation: Cell::new(loaded.window_animation),
             window_shape: Cell::new(loaded.window_shape),
             window_border: Cell::new(loaded.window_border),
@@ -1538,6 +1655,27 @@ impl ThemeManager {
         self.state.panel_size.get()
     }
 
+    /// Panel height in logical pixels, after the preset and any override.
+    pub fn panel_height(&self) -> i32 {
+        self.state.panel_height.get().map_or_else(
+            || self.state.panel_size.get().height(),
+            i32::from,
+        )
+    }
+
+    /// Taskbar icon size in logical pixels, after the preset and any override.
+    pub fn panel_icon_size(&self) -> i32 {
+        self.state.panel_icon_size.get().map_or_else(
+            || self.state.panel_size.get().icon_size(),
+            i32::from,
+        )
+    }
+
+    /// Start Sheet tile and icon scale, in percent.
+    pub fn launcher_scale(&self) -> u8 {
+        self.state.launcher_scale.get()
+    }
+
     /// Active glass translucency, in percent.
     pub fn glass_opacity(&self) -> u8 {
         self.state.glass_opacity.get()
@@ -1607,6 +1745,9 @@ impl ThemeManager {
             wallpaper_playlist: self.wallpaper_playlist(),
             wallpaper_tint: self.wallpaper_tint(),
             panel_size: self.state.panel_size.get(),
+            panel_height: self.state.panel_height.get(),
+            panel_icon_size: self.state.panel_icon_size.get(),
+            launcher_scale: self.state.launcher_scale.get(),
             glass_opacity: self.state.glass_opacity.get(),
             window_animation: self.state.window_animation.get(),
             window_shape: self.state.window_shape.get(),
@@ -1639,8 +1780,46 @@ impl ThemeManager {
     }
 
     /// Sets the bottom panel height preset and persists it for every process.
+    ///
+    /// A preset is authoritative: choosing one drops the individual height and
+    /// icon overrides so its published geometry is what every process applies.
     pub fn set_panel_size(&self, size: PanelSize) {
-        if self.state.panel_size.replace(size) == size {
+        let previous = self.state.panel_size.replace(size);
+        // Evaluate both resets: `||` would short-circuit past the second one.
+        let had_height = self.state.panel_height.replace(None).is_some();
+        let had_icon = self.state.panel_icon_size.replace(None).is_some();
+        let had_overrides = had_height || had_icon;
+        if previous == size && !had_overrides {
+            return;
+        }
+        self.save();
+        self.notify_appearance();
+    }
+
+    /// Sets an explicit panel height in logical pixels; `None` follows the preset.
+    pub fn set_panel_height(&self, height: Option<u8>) {
+        let clamped = height.map(Appearance::clamp_panel_height);
+        if self.state.panel_height.replace(clamped) == clamped {
+            return;
+        }
+        self.save();
+        self.notify_appearance();
+    }
+
+    /// Sets an explicit taskbar icon size; `None` follows the preset.
+    pub fn set_panel_icon_size(&self, size: Option<u8>) {
+        let clamped = size.map(Appearance::clamp_panel_icon_size);
+        if self.state.panel_icon_size.replace(clamped) == clamped {
+            return;
+        }
+        self.save();
+        self.notify_appearance();
+    }
+
+    /// Sets the Start Sheet scale and persists it for every process.
+    pub fn set_launcher_scale(&self, percent: u8) {
+        let clamped = Appearance::clamp_launcher_scale(percent);
+        if self.state.launcher_scale.replace(clamped) == clamped {
             return;
         }
         self.save();
@@ -1934,6 +2113,23 @@ impl ThemeManager {
         }
         if loaded.panel_size != self.state.panel_size.get() {
             self.state.panel_size.set(loaded.panel_size);
+            extras_changed = true;
+        }
+        let panel_height = loaded.panel_height.map(Appearance::clamp_panel_height);
+        if panel_height != self.state.panel_height.get() {
+            self.state.panel_height.set(panel_height);
+            extras_changed = true;
+        }
+        let panel_icon_size = loaded
+            .panel_icon_size
+            .map(Appearance::clamp_panel_icon_size);
+        if panel_icon_size != self.state.panel_icon_size.get() {
+            self.state.panel_icon_size.set(panel_icon_size);
+            extras_changed = true;
+        }
+        let launcher_scale = Appearance::clamp_launcher_scale(loaded.launcher_scale);
+        if launcher_scale != self.state.launcher_scale.get() {
+            self.state.launcher_scale.set(launcher_scale);
             extras_changed = true;
         }
         if loaded.glass_opacity != self.state.glass_opacity.get() {
@@ -2393,6 +2589,9 @@ mod tests {
             desktop_icons_enabled: false,
             wallpaper_tint: false,
             panel_size: PanelSize::Large,
+            panel_height: Some(50),
+            panel_icon_size: Some(28),
+            launcher_scale: 115,
             glass_opacity: Appearance::DEFAULT_GLASS_OPACITY,
             window_animation: WindowAnimation::Bouncy,
             window_shape: WindowShape::Native,
@@ -2711,6 +2910,93 @@ mod tests {
         // Unknown spellings keep the defaults instead of guessing.
         let unknown = Appearance::parse("panel_size=enormous\n");
         assert_eq!(unknown.panel_size, PanelSize::Standard);
+    }
+
+    #[test]
+    fn panel_and_launcher_sizing_round_trip_with_preset_defaults() {
+        // A file written before the sizing controls existed keeps the preset's
+        // exact geometry: no override keys, no visual change.
+        let legacy = Appearance::parse("panel_size=large\n");
+        assert_eq!(legacy.panel_height, None);
+        assert_eq!(legacy.panel_icon_size, None);
+        assert_eq!(legacy.effective_panel_height(), 46);
+        assert_eq!(legacy.effective_panel_icon_size(), 26);
+        assert_eq!(legacy.launcher_scale, 100);
+
+        let written = Appearance {
+            panel_size: PanelSize::Compact,
+            panel_height: Some(52),
+            panel_icon_size: Some(30),
+            launcher_scale: 125,
+            ..Appearance::default()
+        };
+        let parsed = Appearance::parse(&written.to_config());
+        assert_eq!(parsed, written);
+        assert_eq!(parsed.effective_panel_height(), 52);
+        assert_eq!(parsed.effective_panel_icon_size(), 30);
+
+        // Hand-edited values are clamped to the controls' ranges.
+        let clamped = Appearance::parse(
+            "panel_height=3\npanel_icon_size=99\nlauncher_scale=12\n",
+        );
+        assert_eq!(
+            clamped.panel_height,
+            Some(Appearance::PANEL_HEIGHT_MIN)
+        );
+        assert_eq!(
+            clamped.panel_icon_size,
+            Some(Appearance::PANEL_ICON_SIZE_MAX)
+        );
+        assert_eq!(
+            clamped.launcher_scale,
+            Appearance::LAUNCHER_SCALE_MIN
+        );
+
+        // Only an override is serialized; resetting it drops the key so the
+        // preset owns the metric again.
+        let preset_only = Appearance {
+            panel_size: PanelSize::Large,
+            ..Appearance::default()
+        };
+        let config = preset_only.to_config();
+        assert!(!config.contains("panel_height="), "{config}");
+        assert!(!config.contains("panel_icon_size="), "{config}");
+        assert!(config.contains("launcher_scale=100"), "{config}");
+    }
+
+    #[gtk::test]
+    fn panel_sizing_overrides_persist_and_a_preset_clears_them() {
+        if !gtk_display_ready() {
+            eprintln!("no display; skipping the GTK persistence test");
+            return;
+        }
+        let path = temporary_path("panel-sizing");
+        let manager = ThemeManager::install_with_path(path.clone());
+        manager.set_panel_height(Some(52));
+        manager.set_panel_icon_size(Some(30));
+        manager.set_launcher_scale(125);
+
+        let disk = load_appearance(&path);
+        assert_eq!(disk.panel_height, Some(52));
+        assert_eq!(disk.panel_icon_size, Some(30));
+        assert_eq!(disk.launcher_scale, 125);
+
+        // Another process sees the same metrics and writes them back.
+        let other = ThemeManager::install_with_path(path.clone());
+        assert_eq!(other.panel_height(), 52);
+        assert_eq!(other.panel_icon_size(), 30);
+        assert_eq!(other.launcher_scale(), 125);
+
+        // Choosing a preset is authoritative: it drops both overrides and
+        // restores its published height and icon size.
+        manager.set_panel_size(PanelSize::Compact);
+        let disk = load_appearance(&path);
+        assert_eq!(disk.panel_height, None);
+        assert_eq!(disk.panel_icon_size, None);
+        assert_eq!(disk.panel_size, PanelSize::Compact);
+        assert_eq!(manager.panel_height(), 34);
+        assert_eq!(manager.panel_icon_size(), 20);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

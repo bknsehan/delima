@@ -47,6 +47,9 @@ pub struct WorkspaceActions {
     pub focus: Rc<dyn Fn(u32)>,
     /// Move window `id` to the `1`-based `workspace`.
     pub move_window: Rc<dyn Fn(u32, usize)>,
+    /// Center on the dominant window (`SnapDominant`), shared with the
+    /// workspace indicator's middle-click.
+    pub snap: Rc<dyn Fn()>,
 }
 
 impl WorkspaceActions {
@@ -57,6 +60,7 @@ impl WorkspaceActions {
         remove: impl Fn(usize) + 'static,
         focus: impl Fn(u32) + 'static,
         move_window: impl Fn(u32, usize) + 'static,
+        snap: impl Fn() + 'static,
     ) -> Self {
         Self {
             select: Rc::new(select),
@@ -64,6 +68,7 @@ impl WorkspaceActions {
             remove: Rc::new(remove),
             focus: Rc::new(focus),
             move_window: Rc::new(move_window),
+            snap: Rc::new(snap),
         }
     }
 }
@@ -154,6 +159,8 @@ struct OverviewInner {
     strip_card: GtkBox,
     scroller: ScrolledWindow,
     strip_overlay: Overlay,
+    /// Keyboard-reachable `SnapDominant` action below the strip.
+    center: Button,
     cells: Vec<GtkBox>,
     /// Per-cell wallpaper backdrop, repainted by `refresh_wallpaper`.
     backdrops: Vec<DrawingArea>,
@@ -590,12 +597,27 @@ impl WorkspaceOverviewHandle {
         strip_card.append(&controls);
         root.append(&strip_card);
 
+        // Keyboard-reachable counterpart to the workspace indicator's
+        // middle-click: both dispatch the same `SnapDominant` action.
+        let center = Button::with_label("Center Workspace");
+        center.add_css_class("tupai-workspace-center");
+        center.set_halign(Align::Center);
+        center.set_margin_top(8);
+        center.set_tooltip_text(Some("Center the workspace on its dominant window"));
+        center.update_property(&[gtk::accessible::Property::Label("Center Workspace")]);
+        {
+            let snap = actions.snap.clone();
+            center.connect_clicked(move |_| snap());
+        }
+        root.append(&center);
+
         let handle = Self {
             inner: Rc::new(RefCell::new(OverviewInner {
                 root,
                 strip_card,
                 scroller,
                 strip_overlay,
+                center: center.clone(),
                 cells,
                 backdrops,
                 canvas,
@@ -635,6 +657,12 @@ impl WorkspaceOverviewHandle {
         self.inner.borrow().root.clone()
     }
 
+    /// The `SnapDominant` action shared by the Center Workspace button and
+    /// the workspace indicator's middle-click.
+    pub fn snap_action(&self) -> Rc<dyn Fn()> {
+        self.inner.borrow().actions.snap.clone()
+    }
+
     /// Limits the scrollable strip viewport width to fit the current output.
     pub fn set_max_strip_width(&self, max_width: i32) {
         self.inner
@@ -643,10 +671,14 @@ impl WorkspaceOverviewHandle {
             .set_max_content_width(max_width.max(CELL_W));
     }
 
-    /// The single continuous strip glass card.
+    /// The continuous strip card and its Center Workspace button.
     #[cfg_attr(not(feature = "layer-shell"), allow(dead_code))]
     pub fn card_widgets(&self) -> Vec<gtk::Widget> {
-        vec![self.inner.borrow().strip_card.clone().upcast()]
+        let inner = self.inner.borrow();
+        vec![
+            inner.strip_card.clone().upcast(),
+            inner.center.clone().upcast(),
+        ]
     }
 
     /// Defers rendering while the overview is hidden, and repaints on open.
@@ -1071,7 +1103,7 @@ mod tests {
         let feed = WindowFeed::default();
         feed.set(windows);
         let apps = Rc::new(Vec::new());
-        let actions = WorkspaceActions::new(|_| {}, || {}, |_| {}, |_| {}, |_, _| {});
+        let actions = WorkspaceActions::new(|_| {}, || {}, |_| {}, |_| {}, |_, _| {}, || {});
         let handle = WorkspaceOverviewHandle::new(pins, feed.clone(), apps, actions);
         (handle, feed)
     }
@@ -1087,6 +1119,77 @@ mod tests {
             }
         }
         out
+    }
+
+    #[gtk::test]
+    fn center_workspace_button_sits_below_strip_and_dispatches_snap() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let pins = PinState::new(Vec::new());
+        let feed = WindowFeed::default();
+        let apps = Rc::new(Vec::new());
+        let hits = Rc::new(Cell::new(0_u32));
+        let snap_hits = hits.clone();
+        let actions = WorkspaceActions::new(
+            |_| {},
+            || {},
+            |_| {},
+            |_| {},
+            |_, _| {},
+            move || snap_hits.set(snap_hits.get() + 1),
+        );
+        let handle = WorkspaceOverviewHandle::new(pins, feed, apps, actions);
+
+        let root = handle.widget();
+        let strip = handle.inner.borrow().strip_card.clone();
+        assert_eq!(
+            root.first_child().as_ref(),
+            Some(strip.upcast_ref()),
+            "the strip stays the first child"
+        );
+        let center_widget = strip
+            .next_sibling()
+            .expect("Center Workspace sits below the strip");
+        let center = center_widget
+            .clone()
+            .downcast::<Button>()
+            .expect("Center Workspace is a button");
+        assert!(
+            center_widget.next_sibling().is_none(),
+            "the button is the last child, directly below the workspace list"
+        );
+        assert_eq!(center.label().as_deref(), Some("Center Workspace"));
+        assert!(
+            center.is_focusable() && center.can_focus(),
+            "keyboard focus must reach the button"
+        );
+        assert!(center.has_css_class("tupai-workspace-center"));
+        assert!(
+            handle.card_widgets().contains(&center_widget),
+            "click routing must accept the button, not dismiss the overview"
+        );
+        assert_eq!(
+            center.tooltip_text().as_deref(),
+            Some("Center the workspace on its dominant window")
+        );
+
+        // Panning the overview strip must not change what the button does.
+        let adjustment = gtk::Adjustment::new(0.0, 0.0, 1200.0, 50.0, 200.0, 300.0);
+        handle
+            .inner
+            .borrow()
+            .scroller
+            .set_hadjustment(Some(&adjustment));
+        pan_strip_adjustment(&adjustment, crate::panel::PAN_NOTCH_PIXELS as f64);
+        assert_eq!(adjustment.value(), crate::panel::PAN_NOTCH_PIXELS as f64);
+
+        center.emit_clicked();
+        assert_eq!(hits.get(), 1, "the button dispatches SnapDominant");
+        handle.snap_action()();
+        assert_eq!(
+            hits.get(),
+            2,
+            "middle-click and the button share one snap action"
+        );
     }
 
     #[gtk::test]

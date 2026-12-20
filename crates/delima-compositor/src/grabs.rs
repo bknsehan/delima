@@ -163,6 +163,13 @@ pub struct MoveStart {
     pub window: Window,
     /// Window origin at grab start.
     pub origin: Point<i32, Logical>,
+    /// Whether the drag started from a titlebar.
+    ///
+    /// Only titlebar drags (the compositor's SSD bar and a client's
+    /// `xdg_toplevel.move` from its headerbar) arm the top-edge maximize
+    /// preview. `Alt`+drag and the scripted self-test grab from arbitrary
+    /// content and must not.
+    pub from_titlebar: bool,
     /// Standard grab metadata (its `location` is the initial pointer position).
     pub start: GrabStartData<State>,
 }
@@ -178,6 +185,9 @@ pub struct MoveGrab {
     window: Window,
     initial_window_location: Point<i32, Logical>,
     initial_pointer_location: Point<f64, Logical>,
+    /// Titlebar drag, so moving into the work area's top band previews a
+    /// maximize and releasing there applies it.
+    from_titlebar: bool,
 }
 
 impl MoveGrab {
@@ -190,6 +200,7 @@ impl MoveGrab {
             window: start_data.window,
             initial_window_location: start_data.origin,
             initial_pointer_location,
+            from_titlebar: start_data.from_titlebar,
         }
     }
 
@@ -213,8 +224,13 @@ impl PointerGrab<State> for MoveGrab {
         event: &MotionEvent,
     ) {
         let location = self.window_location(event.location);
-        if let Some(id) = window_id(data, &self.window) {
+        if let Some(id) = data.window_id_of(&self.window) {
             data.move_window_during_grab(id, location);
+            if self.from_titlebar {
+                // Re-evaluated on every motion, so dragging back off the edge
+                // cancels the preview before any release can apply it.
+                data.update_drag_maximize_preview(id, event.location);
+            }
         }
         // Keep the grab silent for clients: no surface motion while moving.
         handle.motion(data, None, event);
@@ -242,7 +258,18 @@ impl PointerGrab<State> for MoveGrab {
         // second click, and leaking the release into the client makes the
         // window resize instead of simply ending the drag.
         if event.state == ButtonState::Released && event.button == self.start.button {
+            // Snapshot the preview before `unset` clears it: a release at the
+            // edge is the only moment the maximize may be applied.
+            let maximize = self.from_titlebar
+                && data
+                    .window_id_of(&self.window)
+                    .is_some_and(|id| data.drag_maximize_preview_window() == Some(id));
             handle.unset_grab(self, data, event.serial, event.time, true);
+            if maximize {
+                // `unset` already settled the drop workspace and cleared the
+                // float restore, so this saves exactly the dragged geometry.
+                data.maximize_after_drag(&self.window);
+            }
         }
     }
 
@@ -337,6 +364,9 @@ impl PointerGrab<State> for MoveGrab {
 
     fn unset(&mut self, data: &mut State) {
         data.clear_grab_cursor();
+        // A cancelled grab (focus loss, unmap, lock) must never leave the
+        // preview on screen; only a release that ran `button` maximizes.
+        data.clear_drag_maximize_preview();
         data.finish_window_move(&self.window);
     }
 }
@@ -607,17 +637,6 @@ impl PointerGrab<State> for ResizeGrab {
     fn unset(&mut self, data: &mut State) {
         data.clear_grab_cursor();
         data.finish_window_resize(self.window_id);
-    }
-}
-
-/// Finds the window id for a `Space` element.
-fn window_id(data: &State, window: &Window) -> Option<usize> {
-    if let Some(toplevel) = window.toplevel() {
-        data.window_id_for_surface(toplevel.wl_surface())
-    } else if let Some(x11) = window.x11_surface() {
-        data.window_id_for_x11(x11.window_id())
-    } else {
-        None
     }
 }
 
