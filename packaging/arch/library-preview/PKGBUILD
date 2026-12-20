@@ -1,11 +1,11 @@
 # Local build from the DELIMA worktree. Run makepkg in this directory.
 pkgname=delima-library-preview
-pkgver=1.2.0alpha1
+pkgver=1.2.0alpha2
 pkgrel=1
-pkgdesc="Library preview for DELIMA 1.1 (read-only packages and per-user Flathub setup)"
+pkgdesc="Library preview for DELIMA 1.1 (Flatpak transactions and read-only native packages)"
 arch=('x86_64')
 license=('MIT OR Apache-2.0')
-depends=('gtk4>=4.20' 'wayland' 'glibc' 'gcc-libs' 'coreutils')
+depends=('gtk4>=4.20' 'wayland' 'glibc' 'gcc-libs' 'coreutils' 'python-gobject' 'pacman-contrib' 'fakeroot')
 optdepends=('flatpak: Flatpak applications and sources' 'pacman: Arch package metadata')
 makedepends=('cargo' 'pkgconf')
 options=('!debug' '!strip')
