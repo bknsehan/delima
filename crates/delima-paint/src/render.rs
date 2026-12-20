@@ -226,16 +226,8 @@ mod tests {
                 d,
                 id,
                 StrokeMode::Paint,
-                &Brush {
-                    color,
-                    radius: 20.0,
-                    spacing: 1.0,
-                },
-                &[StrokeSample {
-                    x: 20.5,
-                    y: 20.5,
-                    pressure: 1.0,
-                }],
+                &Brush::new(color, 20.0, 1.0),
+                &[StrokeSample::new(20.5, 20.5, 1.0)],
             )
         })
         .unwrap();

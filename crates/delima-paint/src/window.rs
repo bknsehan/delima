@@ -20,7 +20,8 @@ use delima_paint::model::{
 use delima_paint::png::ExportOptions;
 use delima_paint::renderer::{DirtyTileTracker, TileCache};
 use delima_paint::selection::SelectionShape;
-use delima_paint::tile::{TileCoord, TILE_BYTES, TILE_SIZE};
+use delima_paint::stroke::StabilizationMode;
+use delima_paint::tile::{TILE_BYTES, TILE_SIZE, TileCoord};
 use delima_paint::view::{ViewTransform, ZOOM_STEP};
 use gtk::cairo;
 use gtk::gdk;
@@ -31,13 +32,13 @@ use gtk::prelude::*;
 use gtk::{
     Align, Box as GtkBox, Button, CheckButton, CssProvider, DrawingArea, DropDown, DropTarget,
     Entry, EventControllerKey, EventControllerMotion, EventControllerScroll,
-    EventControllerScrollFlags, GestureDrag, GestureStylus, Image, Label, Orientation,
-    PolicyType, Popover, Scale, ScrolledWindow, Separator, Stack, Window,
+    EventControllerScrollFlags, GestureDrag, GestureStylus, Image, Label, Orientation, PolicyType,
+    Popover, Scale, ScrolledWindow, Separator, Stack, Window,
 };
 use tupai::{
     DrawingColor, ThemeManager, TupaiColorButton, TupaiColorPicker, TupaiDialog, TupaiFileFilter,
-    TupaiFilePicker, TupaiFilePickerMode, TupaiInspector, TupaiPalette, TupaiToolRail,
-    TupaiWindow, context_menu, style,
+    TupaiFilePicker, TupaiFilePickerMode, TupaiInspector, TupaiPalette, TupaiToolRail, TupaiWindow,
+    context_menu, style,
 };
 
 const APP_CSS: &str = include_str!("style.css");
@@ -158,7 +159,11 @@ fn show_error_dialog(parent: &impl IsA<Window>, title: &str, message: &str) {
     show_message_dialog(parent, title, message, true);
 }
 
-fn confirm_overwrite(parent: &impl IsA<Window>, filename: &str, callback: impl FnOnce(bool) + 'static) {
+fn confirm_overwrite(
+    parent: &impl IsA<Window>,
+    filename: &str,
+    callback: impl FnOnce(bool) + 'static,
+) {
     let parent: Window = parent.as_ref().clone().upcast();
     let filename = filename.to_owned();
     glib::timeout_add_local_once(Duration::from_millis(60), move || {
@@ -218,7 +223,11 @@ fn confirm_overwrite_now(parent: &Window, filename: &str, callback: impl FnOnce(
     present_dialog_deferred(handle);
 }
 
-fn ask_dirty_choice(parent: &impl IsA<Window>, filename: &str, callback: impl FnOnce(DirtyChoice) + 'static) {
+fn ask_dirty_choice(
+    parent: &impl IsA<Window>,
+    filename: &str,
+    callback: impl FnOnce(DirtyChoice) + 'static,
+) {
     let parent: Window = parent.as_ref().clone().upcast();
     let filename = filename.to_owned();
     glib::timeout_add_local_once(Duration::from_millis(60), move || {
@@ -226,7 +235,11 @@ fn ask_dirty_choice(parent: &impl IsA<Window>, filename: &str, callback: impl Fn
     });
 }
 
-fn ask_dirty_choice_now(parent: &Window, filename: &str, callback: impl FnOnce(DirtyChoice) + 'static) {
+fn ask_dirty_choice_now(
+    parent: &Window,
+    filename: &str,
+    callback: impl FnOnce(DirtyChoice) + 'static,
+) {
     let dialog = TupaiDialog::new(Some(parent), "Unsaved Changes", 480, 210);
     dialog.window().set_modal(true);
     dialog.set_min_size(420, 170);
@@ -307,7 +320,8 @@ fn ask_export_options(
         let height_entry = Entry::new();
         height_entry.set_text(&height.to_string());
         height_entry.set_placeholder_text(Some("Height"));
-        height_entry.update_property(&[gtk::accessible::Property::Label("Export height in pixels")]);
+        height_entry
+            .update_property(&[gtk::accessible::Property::Label("Export height in pixels")]);
         let transparent = CheckButton::with_label("Preserve transparency");
         transparent.set_active(true);
         let size_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -453,7 +467,9 @@ fn ask_crop_options(
             let h_entry = h_entry.clone();
             let error_label = error_label.clone();
             apply.connect_clicked(move |_| {
-                let Some(x) = parse_positive_u32(&x_entry.text()).or_else(|| x_entry.text().trim().parse::<u32>().ok()) else {
+                let Some(x) = parse_positive_u32(&x_entry.text())
+                    .or_else(|| x_entry.text().trim().parse::<u32>().ok())
+                else {
                     error_label.set_label("X must be a non-negative whole number.");
                     return;
                 };
@@ -609,7 +625,9 @@ impl DialogRef {
         glib::timeout_add_local_once(Duration::from_millis(90), move || {
             let slot = handle.slot.borrow();
             if let Some(dialog) = slot.as_ref() {
-                dialog.window().set_size_request(handle.width, handle.height);
+                dialog
+                    .window()
+                    .set_size_request(handle.width, handle.height);
                 dialog.window().queue_resize();
             }
         });
@@ -658,12 +676,7 @@ impl CanvasRenderer {
         self.dirty.clear();
     }
 
-    fn prepare_tile(
-        &mut self,
-        document: &Document,
-        coord: TileCoord,
-        effects: ImageEffects,
-    ) {
+    fn prepare_tile(&mut self, document: &Document, coord: TileCoord, effects: ImageEffects) {
         if self.surfaces.contains_key(&coord) && !self.dirty.is_dirty(coord) {
             return;
         }
@@ -679,7 +692,9 @@ impl CanvasRenderer {
     }
 
     fn surface(&self, coord: &TileCoord) -> Option<&cairo::ImageSurface> {
-        self.surfaces.get(coord).and_then(|surface| surface.as_ref())
+        self.surfaces
+            .get(coord)
+            .and_then(|surface| surface.as_ref())
     }
 }
 
@@ -707,7 +722,11 @@ fn make_surface(rgba: &[u8]) -> Option<cairo::ImageSurface> {
     cairo::ImageSurface::create_for_data(premul, cairo::Format::ARgb32, side, side, side * 4).ok()
 }
 
-fn paint_checkerboard(cr: &cairo::Context, clip: (f64, f64, f64, f64), canvas: (f64, f64, f64, f64)) {
+fn paint_checkerboard(
+    cr: &cairo::Context,
+    clip: (f64, f64, f64, f64),
+    canvas: (f64, f64, f64, f64),
+) {
     let cell = 12.0_f64;
     let x0 = clip.0.max(canvas.0);
     let y0 = clip.1.max(canvas.1);
@@ -839,6 +858,16 @@ pub struct PaintWindow {
     opacity_value: Label,
     stabilizer_scale: Scale,
     stabilizer_value: Label,
+    stabilization_dropdown: DropDown,
+    hardness_scale: Scale,
+    hardness_value: Label,
+    flow_scale: Scale,
+    flow_value: Label,
+    pressure_curve_scale: Scale,
+    pressure_curve_value: Label,
+    tilt_check: CheckButton,
+    tilt_strength_scale: Scale,
+    tilt_strength_value: Label,
     fill_tolerance_scale: Scale,
     fill_tolerance_value: Label,
     fill_ref_active: CheckButton,
@@ -878,7 +907,15 @@ pub struct PaintWindow {
     pending_input_at: Cell<Option<Instant>>,
 }
 
-fn scale_group(title: &str, tooltip: &str, min: f64, max: f64, step: f64, value: f64, width: i32) -> (GtkBox, Scale, Label) {
+fn scale_group(
+    title: &str,
+    tooltip: &str,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+    width: i32,
+) -> (GtkBox, Scale, Label) {
     let label = Label::new(Some(title));
     label.add_css_class("paint-option-label");
     let scale = Scale::with_range(Orientation::Horizontal, min, max, step);
@@ -1041,6 +1078,22 @@ fn stylus_pressure(gesture: &GestureStylus) -> f32 {
         .unwrap_or(STYLUS_FALLBACK_PRESSURE)
 }
 
+fn stylus_tilt(gesture: &GestureStylus, axis: gdk::AxisUse) -> f32 {
+    gesture
+        .axis(axis)
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(-1.0, 1.0) as f32)
+        .unwrap_or(0.0)
+}
+
+fn stylus_input(gesture: &GestureStylus) -> (f32, f32, f32) {
+    (
+        stylus_pressure(gesture),
+        stylus_tilt(gesture, gdk::AxisUse::Xtilt),
+        stylus_tilt(gesture, gdk::AxisUse::Ytilt),
+    )
+}
+
 fn is_stylus_event(gesture: &impl IsA<gtk::Gesture>) -> bool {
     let controller: &gtk::EventController = gesture.as_ref().upcast_ref();
     controller
@@ -1069,7 +1122,12 @@ impl PaintWindow {
 
         let state = PaintState::new().unwrap_or_else(|_| {
             // Default dimensions are valid; this only guards allocation failure.
-            PaintState::blank(DEFAULT_DOC_WIDTH as u32, DEFAULT_DOC_HEIGHT as u32, DraftStore::new(std::env::temp_dir().join("delima-paint-drafts"))).expect("blank document")
+            PaintState::blank(
+                DEFAULT_DOC_WIDTH as u32,
+                DEFAULT_DOC_HEIGHT as u32,
+                DraftStore::new(std::env::temp_dir().join("delima-paint-drafts")),
+            )
+            .expect("blank document")
         });
         let initial_color = drawing_color(state.color());
 
@@ -1140,7 +1198,11 @@ impl PaintWindow {
             (TOOL_FILL, Tool::Fill, "Fill (F)"),
             (TOOL_EYEDROPPER, Tool::Eyedropper, "Eyedropper (I)"),
             (TOOL_SELECT_RECT, Tool::SelectRect, "Rect Select (M)"),
-            (TOOL_SELECT_FREEHAND, Tool::SelectFreehand, "Freehand Select (L)"),
+            (
+                TOOL_SELECT_FREEHAND,
+                Tool::SelectFreehand,
+                "Freehand Select (L)",
+            ),
             (TOOL_GRADIENT, Tool::Gradient, "Gradient (G)"),
             (TOOL_TRANSFORM, Tool::Transform, "Transform (T)"),
             (TOOL_PAN, Tool::Pan, "Pan (H)"),
@@ -1151,11 +1213,25 @@ impl PaintWindow {
         // Contextual options bar.
         let tool_label = Label::new(Some("Brush"));
         tool_label.add_css_class("paint-options-title");
-        let (size_group, size_scale, size_value) =
-            scale_group("Size", "Brush diameter in pixels", 1.0, 96.0, 1.0, f64::from(state.brush_size()), 80);
+        let (size_group, size_scale, size_value) = scale_group(
+            "Size",
+            "Brush diameter in pixels",
+            1.0,
+            96.0,
+            1.0,
+            f64::from(state.brush_size()),
+            80,
+        );
         size_value.set_label(&format!("{:.0} px", state.brush_size()));
-        let (opacity_group, opacity_scale, opacity_value) =
-            scale_group("Opacity", "Brush or eraser opacity percentage", 0.0, 100.0, 1.0, f64::from(state.opacity()) * 100.0, 68);
+        let (opacity_group, opacity_scale, opacity_value) = scale_group(
+            "Opacity",
+            "Brush or eraser opacity percentage",
+            0.0,
+            100.0,
+            1.0,
+            f64::from(state.opacity()) * 100.0,
+            68,
+        );
         opacity_value.set_label(&format!("{:.0}%", state.opacity() * 100.0));
         let (stabilizer_group, stabilizer_scale, stabilizer_value) = scale_group(
             "Stabilizer",
@@ -1164,14 +1240,30 @@ impl PaintWindow {
             10.0,
             0.5,
             f64::from(state.stabilizer()),
-            64,
+            56,
         );
         stabilizer_value.set_label(&format!("{:.1}", state.stabilizer()));
+        let stabilization_dropdown =
+            DropDown::from_strings(&StabilizationMode::ALL.map(StabilizationMode::label));
+        stabilization_dropdown.set_tooltip_text(Some("Stroke stabilization mode"));
+        stabilization_dropdown.update_property(&[gtk::accessible::Property::Label(
+            "Stroke stabilization mode",
+        )]);
+        stabilization_dropdown.set_selected(
+            StabilizationMode::ALL
+                .iter()
+                .position(|mode| *mode == state.stabilization())
+                .unwrap_or(0) as u32,
+        );
+        let stabilization_label = Label::new(Some("Smooth"));
+        stabilization_label.add_css_class("paint-option-label");
         let ink_page = GtkBox::new(Orientation::Horizontal, 10);
         ink_page.set_valign(Align::Center);
         ink_page.append(&size_group);
         ink_page.append(&opacity_group);
         ink_page.append(&stabilizer_group);
+        ink_page.append(&stabilization_label);
+        ink_page.append(&stabilization_dropdown);
 
         let tol_percent = f64::from(state.fill_tolerance()) / 255.0 * 100.0;
         let (tolerance_group, fill_tolerance_scale, fill_tolerance_value) = scale_group(
@@ -1370,10 +1462,99 @@ impl PaintWindow {
         let alpha_lock_check = CheckButton::with_label("Alpha lock");
         alpha_lock_check.set_tooltip_text(Some("Paint and fill preserve existing transparency"));
         let clipping_check = CheckButton::with_label("Clipping mask");
-        clipping_check.set_tooltip_text(Some("Show this layer only where the layer below has alpha"));
+        clipping_check
+            .set_tooltip_text(Some("Show this layer only where the layer below has alpha"));
         layer_props.append(&alpha_lock_check);
         layer_props.append(&clipping_check);
         layers_section.content().append(&layer_props);
+
+        let brush_section = inspector.add_section("Brush Presets");
+        let preset_row = GtkBox::new(Orientation::Horizontal, 4);
+        preset_row.set_homogeneous(true);
+        let mut preset_buttons = Vec::new();
+        for (index, preset) in BRUSH_PRESETS.iter().enumerate() {
+            let button = Button::with_label(preset.name);
+            button.add_css_class(style::SECONDARY);
+            button.set_tooltip_text(Some(&format!(
+                "{}: {:.0}px, {:.0}% opacity, {:.0}% flow, hardness {:.2}, {} {:.1}",
+                preset.name,
+                preset.size,
+                preset.opacity * 100.0,
+                preset.flow * 100.0,
+                preset.hardness,
+                preset.stabilization.label(),
+                preset.stabilizer
+            )));
+            button.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{} brush preset",
+                preset.name
+            ))]);
+            preset_row.append(&button);
+            preset_buttons.push((index, button));
+        }
+        brush_section.content().append(&preset_row);
+
+        // Brush engine settings: dab shape and pen response.
+        let engine_hint = Label::new(Some("Dab and pen response"));
+        engine_hint.set_halign(Align::Start);
+        engine_hint.set_xalign(0.0);
+        engine_hint.set_margin_top(8);
+        engine_hint.add_css_class("paint-option-label");
+        brush_section.content().append(&engine_hint);
+        let engine_body = GtkBox::new(Orientation::Vertical, 6);
+        let (hardness_group, hardness_scale, hardness_value) = scale_group(
+            "Hardness",
+            "Brush edge hardness (1 is crisp, lower is softer)",
+            0.0,
+            1.0,
+            0.05,
+            f64::from(state.hardness()),
+            96,
+        );
+        hardness_value.set_label(&format!("{:.2}", state.hardness()));
+        let (flow_group, flow_scale, flow_value) = scale_group(
+            "Flow",
+            "Base brush flow multiplied by pressure response",
+            0.0,
+            1.0,
+            0.05,
+            f64::from(state.flow()),
+            96,
+        );
+        flow_value.set_label(&format!("{:.2}", state.flow()));
+        let (pressure_curve_group, pressure_curve_scale, pressure_curve_value) = scale_group(
+            "Pressure curve",
+            "Pressure gamma for size and flow (0.1..8)",
+            0.1,
+            8.0,
+            0.1,
+            f64::from(state.pressure_curve()),
+            96,
+        );
+        pressure_curve_value.set_label(&format!("{:.1}", state.pressure_curve()));
+        let tilt_check = CheckButton::with_label("Pen tilt orients the dab");
+        tilt_check.set_active(state.tilt_enabled());
+        tilt_check.set_tooltip_text(Some("Use pen tilt to orient the dab ellipse"));
+        let (tilt_strength_group, tilt_strength_scale, tilt_strength_value) = scale_group(
+            "Tilt strength",
+            "Pen tilt ellipse strength (0..1)",
+            0.0,
+            1.0,
+            0.05,
+            f64::from(state.tilt_strength()),
+            96,
+        );
+        tilt_strength_value.set_label(&format!("{:.2}", state.tilt_strength()));
+        for group in [
+            &hardness_group,
+            &flow_group,
+            &pressure_curve_group,
+            &tilt_strength_group,
+        ] {
+            engine_body.append(group);
+        }
+        engine_body.append(&tilt_check);
+        brush_section.content().append(&engine_body);
 
         let color_section = inspector.add_section("Color");
         let color_picker = TupaiColorPicker::new(initial_color);
@@ -1390,29 +1571,6 @@ impl PaintWindow {
         let color_palette = TupaiPalette::new(&palette_values, Some(initial_color));
         color_section.content().append(color_palette.widget());
 
-        let brush_section = inspector.add_section("Brush Presets");
-        let preset_row = GtkBox::new(Orientation::Horizontal, 4);
-        preset_row.set_homogeneous(true);
-        let mut preset_buttons = Vec::new();
-        for (index, preset) in BRUSH_PRESETS.iter().enumerate() {
-            let button = Button::with_label(preset.name);
-            button.add_css_class(style::SECONDARY);
-            button.set_tooltip_text(Some(&format!(
-                "{}: {:.0}px, {:.0}% opacity, stabilizer {:.1}",
-                preset.name,
-                preset.size,
-                preset.opacity * 100.0,
-                preset.stabilizer
-            )));
-            button.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} brush preset",
-                preset.name
-            ))]);
-            preset_row.append(&button);
-            preset_buttons.push((index, button));
-        }
-        brush_section.content().append(&preset_row);
-
         let selection_section = inspector.add_section("Selection");
         let selection_label = Label::new(Some("No selection"));
         selection_label.set_halign(Align::Start);
@@ -1422,10 +1580,12 @@ impl PaintWindow {
         let inspector_clear_selection = Button::with_label("Clear Selection");
         inspector_clear_selection.add_css_class(style::SECONDARY);
         inspector_clear_selection.set_tooltip_text(Some("Remove the active selection"));
-        selection_section.content().append(&inspector_clear_selection);
+        selection_section
+            .content()
+            .append(&inspector_clear_selection);
         let selection_clear_buttons = vec![select_clear_button.clone(), inspector_clear_selection];
 
-        let effects_section = inspector.add_section("Effects & Adjustments");
+        let effects_section = inspector.add_section_with_state("Effects & Adjustments", false);
         let effects_body = GtkBox::new(Orientation::Vertical, 6);
         let (brightness_group, brightness, brightness_value) = scale_group(
             "Brightness",
@@ -1437,15 +1597,8 @@ impl PaintWindow {
             96,
         );
         brightness_value.set_label("0");
-        let (contrast_group, contrast, contrast_value) = scale_group(
-            "Contrast",
-            "Image contrast",
-            -100.0,
-            100.0,
-            1.0,
-            0.0,
-            96,
-        );
+        let (contrast_group, contrast, contrast_value) =
+            scale_group("Contrast", "Image contrast", -100.0, 100.0, 1.0, 0.0, 96);
         contrast_value.set_label("0");
         let (saturation_group, saturation, saturation_value) = scale_group(
             "Saturation",
@@ -1544,6 +1697,16 @@ impl PaintWindow {
             opacity_value,
             stabilizer_scale,
             stabilizer_value,
+            stabilization_dropdown,
+            hardness_scale,
+            hardness_value,
+            flow_scale,
+            flow_value,
+            pressure_curve_scale,
+            pressure_curve_value,
+            tilt_check,
+            tilt_strength_scale,
+            tilt_strength_value,
             fill_tolerance_scale,
             fill_tolerance_value,
             fill_ref_active,
@@ -1705,7 +1868,10 @@ impl PaintWindow {
                     return;
                 }
                 let value = scale.value();
-                window.state.borrow_mut().set_opacity((value / 100.0) as f32);
+                window
+                    .state
+                    .borrow_mut()
+                    .set_opacity((value / 100.0) as f32);
                 window.opacity_value.set_label(&format!("{value:.0}%"));
             });
         }
@@ -1758,7 +1924,24 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            self.fill_tolerance_scale.connect_value_changed(move |scale| {
+            self.stabilization_dropdown
+                .connect_selected_notify(move |dropdown| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let Some(mode) = StabilizationMode::from_u8(dropdown.selected() as u8) else {
+                        return;
+                    };
+                    window.state.borrow_mut().set_stabilization(mode);
+                    window.set_status(format!("Stabilization: {}.", mode.label()));
+                });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.hardness_scale.connect_value_changed(move |scale| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
@@ -1766,10 +1949,88 @@ impl PaintWindow {
                     return;
                 }
                 let value = scale.value();
-                let tolerance = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
-                window.state.borrow_mut().set_fill_tolerance(tolerance);
-                window.fill_tolerance_value.set_label(&format!("{value:.0}%"));
+                window.state.borrow_mut().set_hardness(value as f32);
+                window.hardness_value.set_label(&format!("{value:.2}"));
             });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.flow_scale.connect_value_changed(move |scale| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                let value = scale.value();
+                window.state.borrow_mut().set_flow(value as f32);
+                window.flow_value.set_label(&format!("{value:.2}"));
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.pressure_curve_scale
+                .connect_value_changed(move |scale| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let value = scale.value();
+                    window.state.borrow_mut().set_pressure_curve(value as f32);
+                    window
+                        .pressure_curve_value
+                        .set_label(&format!("{value:.1}"));
+                });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.tilt_check.connect_toggled(move |check| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                window
+                    .state
+                    .borrow_mut()
+                    .set_tilt_enabled(check.is_active());
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.tilt_strength_scale
+                .connect_value_changed(move |scale| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let value = scale.value();
+                    window.state.borrow_mut().set_tilt_strength(value as f32);
+                    window.tilt_strength_value.set_label(&format!("{value:.2}"));
+                });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.fill_tolerance_scale
+                .connect_value_changed(move |scale| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let value = scale.value();
+                    let tolerance = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                    window.state.borrow_mut().set_fill_tolerance(tolerance);
+                    window
+                        .fill_tolerance_value
+                        .set_label(&format!("{value:.0}%"));
+                });
         }
         {
             let weak = Rc::downgrade(self);
@@ -1782,7 +2043,10 @@ impl PaintWindow {
                     return;
                 }
                 if active.is_active() {
-                    window.state.borrow_mut().set_fill_reference(FillReference::ActiveLayer);
+                    window
+                        .state
+                        .borrow_mut()
+                        .set_fill_reference(FillReference::ActiveLayer);
                     window.syncing_controls.set(true);
                     visible.set_active(false);
                     window.syncing_controls.set(false);
@@ -1804,7 +2068,10 @@ impl PaintWindow {
                     return;
                 }
                 if visible.is_active() {
-                    window.state.borrow_mut().set_fill_reference(FillReference::VisibleLayers);
+                    window
+                        .state
+                        .borrow_mut()
+                        .set_fill_reference(FillReference::VisibleLayers);
                     window.syncing_controls.set(true);
                     active.set_active(false);
                     window.syncing_controls.set(false);
@@ -1826,7 +2093,10 @@ impl PaintWindow {
                     return;
                 }
                 if linear.is_active() {
-                    window.state.borrow_mut().set_gradient_mode(GradientMode::Linear);
+                    window
+                        .state
+                        .borrow_mut()
+                        .set_gradient_mode(GradientMode::Linear);
                     window.syncing_controls.set(true);
                     radial.set_active(false);
                     window.syncing_controls.set(false);
@@ -1848,7 +2118,10 @@ impl PaintWindow {
                     return;
                 }
                 if radial.is_active() {
-                    window.state.borrow_mut().set_gradient_mode(GradientMode::Radial);
+                    window
+                        .state
+                        .borrow_mut()
+                        .set_gradient_mode(GradientMode::Radial);
                     window.syncing_controls.set(true);
                     linear.set_active(false);
                     window.syncing_controls.set(false);
@@ -1871,9 +2144,12 @@ impl PaintWindow {
                     window.sync_controls_from_state();
                     let name = BRUSH_PRESETS[index].name;
                     window.set_status(format!(
-                        "Brush preset {name} — {:.0}px, {:.0}% opacity, stabilizer {:.1}.",
+                        "Brush preset {name} — {:.0}px, {:.0}% opacity, {:.0}% flow, hardness {:.2}, {} {:.1}.",
                         BRUSH_PRESETS[index].size,
                         BRUSH_PRESETS[index].opacity * 100.0,
+                        BRUSH_PRESETS[index].flow * 100.0,
+                        BRUSH_PRESETS[index].hardness,
+                        BRUSH_PRESETS[index].stabilization.label(),
                         BRUSH_PRESETS[index].stabilizer
                     ));
                 }
@@ -1906,55 +2182,59 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            self.layer_opacity_scale.connect_value_changed(move |scale| {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if window.syncing_controls.get() {
-                    return;
-                }
-                let value = scale.value();
-                window.layer_opacity_value.set_label(&format!("{value:.0}%"));
-                let opacity = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
-                let Some(layer) = window.state.borrow().active_layer() else {
-                    return;
-                };
-                let result = window.state.borrow_mut().set_layer_opacity(layer, opacity);
-                if matches!(result, Ok(true)) {
-                    window.renderer.borrow_mut().invalidate_all();
-                    window.canvas.queue_draw();
-                    window.update_history_buttons();
-                    window.update_document_chrome();
-                    window.schedule_draft();
-                }
-            });
+            self.layer_opacity_scale
+                .connect_value_changed(move |scale| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let value = scale.value();
+                    window
+                        .layer_opacity_value
+                        .set_label(&format!("{value:.0}%"));
+                    let opacity = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let Some(layer) = window.state.borrow().active_layer() else {
+                        return;
+                    };
+                    let result = window.state.borrow_mut().set_layer_opacity(layer, opacity);
+                    if matches!(result, Ok(true)) {
+                        window.renderer.borrow_mut().invalidate_all();
+                        window.canvas.queue_draw();
+                        window.update_history_buttons();
+                        window.update_document_chrome();
+                        window.schedule_draft();
+                    }
+                });
         }
         {
             let weak = Rc::downgrade(self);
-            self.blend_dropdown.connect_selected_notify(move |dropdown| {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if window.syncing_controls.get() {
-                    return;
-                }
-                let index = dropdown.selected() as usize;
-                let Some(mode) = BlendMode::ALL.get(index).copied() else {
-                    return;
-                };
-                let Some(layer) = window.state.borrow().active_layer() else {
-                    return;
-                };
-                let result = window.state.borrow_mut().set_layer_blend_mode(layer, mode);
-                if matches!(result, Ok(true)) {
-                    window.renderer.borrow_mut().invalidate_all();
-                    window.canvas.queue_draw();
-                    window.update_history_buttons();
-                    window.update_document_chrome();
-                    window.schedule_draft();
-                    window.set_status(format!("Blend mode set to {}.", mode.label()));
-                }
-            });
+            self.blend_dropdown
+                .connect_selected_notify(move |dropdown| {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    if window.syncing_controls.get() {
+                        return;
+                    }
+                    let index = dropdown.selected() as usize;
+                    let Some(mode) = BlendMode::ALL.get(index).copied() else {
+                        return;
+                    };
+                    let Some(layer) = window.state.borrow().active_layer() else {
+                        return;
+                    };
+                    let result = window.state.borrow_mut().set_layer_blend_mode(layer, mode);
+                    if matches!(result, Ok(true)) {
+                        window.renderer.borrow_mut().invalidate_all();
+                        window.canvas.queue_draw();
+                        window.update_history_buttons();
+                        window.update_document_chrome();
+                        window.schedule_draft();
+                        window.set_status(format!("Blend mode set to {}.", mode.label()));
+                    }
+                });
         }
         {
             let weak = Rc::downgrade(self);
@@ -2024,9 +2304,14 @@ impl PaintWindow {
                     return;
                 }
                 let value = scale.value();
-                window.transform_scale_value.set_label(&format!("{value:.0}%"));
+                window
+                    .transform_scale_value
+                    .set_label(&format!("{value:.0}%"));
                 if window.state.borrow().is_transforming() {
-                    let _ = window.state.borrow_mut().set_transform_scale((value / 100.0) as f32);
+                    let _ = window
+                        .state
+                        .borrow_mut()
+                        .set_transform_scale((value / 100.0) as f32);
                     window.renderer.borrow_mut().invalidate_all();
                     window.canvas.queue_draw();
                 }
@@ -2042,7 +2327,9 @@ impl PaintWindow {
                     return;
                 }
                 let value = scale.value();
-                window.transform_angle_value.set_label(&format!("{value:.0}°"));
+                window
+                    .transform_angle_value
+                    .set_label(&format!("{value:.0}°"));
                 if window.state.borrow().is_transforming() {
                     let _ = window.state.borrow_mut().set_transform_angle(value as f32);
                     window.renderer.borrow_mut().invalidate_all();
@@ -2110,26 +2397,21 @@ impl PaintWindow {
     }
 
     fn update_effect_labels(&self) {
-        self.effects_controls.brightness_value.set_label(&format!(
-            "{:.0}",
-            self.effects_controls.brightness.value()
-        ));
-        self.effects_controls.contrast_value.set_label(&format!(
-            "{:.0}",
-            self.effects_controls.contrast.value()
-        ));
-        self.effects_controls.saturation_value.set_label(&format!(
-            "{:.0}",
-            self.effects_controls.saturation.value()
-        ));
-        self.effects_controls.hue_value.set_label(&format!(
-            "{:.0}°",
-            self.effects_controls.hue.value()
-        ));
-        self.effects_controls.blur_value.set_label(&format!(
-            "{:.0} px",
-            self.effects_controls.blur.value()
-        ));
+        self.effects_controls
+            .brightness_value
+            .set_label(&format!("{:.0}", self.effects_controls.brightness.value()));
+        self.effects_controls
+            .contrast_value
+            .set_label(&format!("{:.0}", self.effects_controls.contrast.value()));
+        self.effects_controls
+            .saturation_value
+            .set_label(&format!("{:.0}", self.effects_controls.saturation.value()));
+        self.effects_controls
+            .hue_value
+            .set_label(&format!("{:.0}°", self.effects_controls.hue.value()));
+        self.effects_controls
+            .blur_value
+            .set_label(&format!("{:.0} px", self.effects_controls.blur.value()));
     }
 
     fn effects_preview_changed(&self) {
@@ -2172,7 +2454,9 @@ impl PaintWindow {
                     self.update_history_buttons();
                     self.update_document_chrome();
                     self.schedule_draft();
-                    self.set_status("Applied editable effects (parameters saved with the project).");
+                    self.set_status(
+                        "Applied editable effects (parameters saved with the project).",
+                    );
                 } else {
                     self.set_status("Effects unchanged.");
                 }
@@ -2257,10 +2541,10 @@ impl PaintWindow {
         let previous = self.syncing_controls.replace(true);
         let percent = f64::from(opacity) / 255.0 * 100.0;
         self.layer_opacity_scale.set_value(percent);
-        self.layer_opacity_value.set_label(&format!("{percent:.0}%"));
+        self.layer_opacity_value
+            .set_label(&format!("{percent:.0}%"));
         self.layer_opacity_scale.set_sensitive(paintable);
-        self.blend_dropdown
-            .set_selected(blend.to_u8() as u32);
+        self.blend_dropdown.set_selected(blend.to_u8() as u32);
         self.blend_dropdown.set_sensitive(paintable);
         self.alpha_lock_check.set_active(alpha_lock);
         self.alpha_lock_check.set_sensitive(paintable);
@@ -2368,6 +2652,7 @@ impl PaintWindow {
                 if is_stylus_event(gesture) {
                     return;
                 }
+                window.canvas.grab_focus();
                 let tool = window.state.borrow().tool();
                 if tool == Tool::Pan {
                     if window.state.borrow().is_stroking() {
@@ -2459,7 +2744,7 @@ impl PaintWindow {
             });
             self.canvas.add_controller(drag);
         }
-        // Stylus input with pressure axis.
+        // Stylus input with pressure and tilt axes.
         {
             let stylus = GestureStylus::new();
             stylus.set_stylus_only(true);
@@ -2468,13 +2753,21 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                window.canvas.grab_focus();
                 let tool = window.state.borrow().tool();
                 if tool == Tool::Pan {
                     return;
                 }
-                let pressure = stylus_pressure(gesture);
+                let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
                 if matches!(tool, Tool::Brush | Tool::Eraser) {
-                    let started = window.begin_stroke(x, y, pressure, Instant::now());
+                    let started = window.begin_stroke_with_tilt(
+                        x,
+                        y,
+                        pressure,
+                        tilt_x,
+                        tilt_y,
+                        Instant::now(),
+                    );
                     window.stylus_stroke.set(started);
                 } else {
                     window.handle_touch_begin(x, y, pressure, Instant::now());
@@ -2485,9 +2778,16 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
-                let pressure = stylus_pressure(gesture);
+                let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
                 if window.stylus_stroke.get() {
-                    window.continue_stroke(x, y, pressure, Instant::now());
+                    window.continue_stroke_with_tilt(
+                        x,
+                        y,
+                        pressure,
+                        tilt_x,
+                        tilt_y,
+                        Instant::now(),
+                    );
                 } else {
                     window.handle_touch_move(x, y, pressure, Instant::now());
                 }
@@ -2497,11 +2797,21 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
-                let pressure = stylus_pressure(gesture);
+                let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
                 if window.stylus_stroke.replace(false) {
-                    window.finish_stroke(x, y, pressure, Instant::now());
+                    window.finish_stroke_with_tilt(x, y, pressure, tilt_x, tilt_y, Instant::now());
                 } else {
                     window.handle_touch_end(x, y, pressure, Instant::now());
+                }
+            });
+            let weak = Rc::downgrade(self);
+            stylus.connect_cancel(move |gesture, _sequence| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                let _ = gesture;
+                if window.stylus_stroke.replace(false) {
+                    window.cancel_active_stroke();
                 }
             });
             self.canvas.add_controller(stylus);
@@ -2541,8 +2851,16 @@ impl PaintWindow {
                 let view = window.current_view();
                 let width = f64::from(window.canvas.width().max(1));
                 let height = f64::from(window.canvas.height().max(1));
-                let anchor_x = if px > 0.0 && px < width { px } else { width / 2.0 };
-                let anchor_y = if py > 0.0 && py < height { py } else { height / 2.0 };
+                let anchor_x = if px > 0.0 && px < width {
+                    px
+                } else {
+                    width / 2.0
+                };
+                let anchor_y = if py > 0.0 && py < height {
+                    py
+                } else {
+                    height / 2.0
+                };
                 let zoomed = view.zoom_at(anchor_x, anchor_y, factor);
                 window.fit_mode.set(false);
                 window.view.set(zoomed);
@@ -2623,9 +2941,18 @@ impl PaintWindow {
             ("tool-brush", Box::new(|w| w.set_tool(Tool::Brush))),
             ("tool-eraser", Box::new(|w| w.set_tool(Tool::Eraser))),
             ("tool-fill", Box::new(|w| w.set_tool(Tool::Fill))),
-            ("tool-eyedropper", Box::new(|w| w.set_tool(Tool::Eyedropper))),
-            ("tool-select-rect", Box::new(|w| w.set_tool(Tool::SelectRect))),
-            ("tool-select-freehand", Box::new(|w| w.set_tool(Tool::SelectFreehand))),
+            (
+                "tool-eyedropper",
+                Box::new(|w| w.set_tool(Tool::Eyedropper)),
+            ),
+            (
+                "tool-select-rect",
+                Box::new(|w| w.set_tool(Tool::SelectRect)),
+            ),
+            (
+                "tool-select-freehand",
+                Box::new(|w| w.set_tool(Tool::SelectFreehand)),
+            ),
             ("tool-gradient", Box::new(|w| w.set_tool(Tool::Gradient))),
             ("tool-transform", Box::new(|w| w.set_tool(Tool::Transform))),
             ("tool-pan", Box::new(|w| w.set_tool(Tool::Pan))),
@@ -2637,7 +2964,10 @@ impl PaintWindow {
             ("effects-cancel", Box::new(|w| w.cancel_effects_preview())),
             ("selection-clear", Box::new(|w| w.clear_selection_pressed())),
             ("transform-apply", Box::new(|w| w.apply_transform_pressed())),
-            ("transform-cancel", Box::new(|w| w.cancel_transform_pressed())),
+            (
+                "transform-cancel",
+                Box::new(|w| w.cancel_transform_pressed()),
+            ),
         ];
         for (name, handler) in entries {
             let action = gio::SimpleAction::new(name, None);
@@ -2804,12 +3134,22 @@ impl PaintWindow {
         self.sync_tool_options(tool);
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
         let hint = match tool {
-            Tool::Brush => "Brush — drag on the canvas to paint; choose a preset, size, opacity and stabilizer.",
+            Tool::Brush => {
+                "Brush — drag to paint; pressure shapes size and flow, tilt orients the dab, Smooth stabilizes."
+            }
             Tool::Eraser => "Eraser — drag on the canvas to erase.",
-            Tool::Fill => "Fill — click a region; set tolerance and Active/All visible layers above.",
-            Tool::Eyedropper => "Eyedropper — click or drag over the canvas to pick a visible color.",
-            Tool::SelectRect => "Rect Select — drag a rectangle; painting and fills stay inside it.",
-            Tool::SelectFreehand => "Freehand Select — draw a closed lasso; painting and fills stay inside it.",
+            Tool::Fill => {
+                "Fill — click a region; set tolerance and Active/All visible layers above."
+            }
+            Tool::Eyedropper => {
+                "Eyedropper — click or drag over the canvas to pick a visible color."
+            }
+            Tool::SelectRect => {
+                "Rect Select — drag a rectangle; painting and fills stay inside it."
+            }
+            Tool::SelectFreehand => {
+                "Freehand Select — draw a closed lasso; painting and fills stay inside it."
+            }
             Tool::Gradient => "Gradient — drag start to end; choose Linear or Radial.",
             Tool::Transform => "Transform — drag to move; set Scale/Rotate; then Apply or Cancel.",
             Tool::Pan => "Pan — drag to move the canvas; scroll to zoom.",
@@ -2832,11 +3172,7 @@ impl PaintWindow {
         let name = state.display_name();
         let dirty_mark = if state.is_dirty() { " •" } else { "" };
         let doc = state.document();
-        let subtitle = format!(
-            "{name}{dirty_mark} · {}×{}",
-            doc.width(),
-            doc.height()
-        );
+        let subtitle = format!("{name}{dirty_mark} · {}×{}", doc.width(), doc.height());
         self.window.header().set_subtitle(Some(&subtitle));
         self.window
             .window()
@@ -2849,6 +3185,12 @@ impl PaintWindow {
             size,
             opacity,
             stabilizer,
+            stabilization,
+            hardness,
+            flow,
+            pressure_curve,
+            tilt_enabled,
+            tilt_strength,
             tolerance,
             reference,
             gradient_mode,
@@ -2861,6 +3203,12 @@ impl PaintWindow {
                 f64::from(state.brush_size()),
                 f64::from(state.opacity()) * 100.0,
                 f64::from(state.stabilizer()),
+                state.stabilization(),
+                f64::from(state.hardness()),
+                f64::from(state.flow()),
+                f64::from(state.pressure_curve()),
+                state.tilt_enabled(),
+                f64::from(state.tilt_strength()),
                 f64::from(state.fill_tolerance()) / 255.0 * 100.0,
                 state.fill_reference(),
                 state.gradient_mode(),
@@ -2878,8 +3226,26 @@ impl PaintWindow {
         self.opacity_value.set_label(&format!("{opacity:.0}%"));
         self.stabilizer_scale.set_value(stabilizer);
         self.stabilizer_value.set_label(&format!("{stabilizer:.1}"));
+        self.stabilization_dropdown.set_selected(
+            StabilizationMode::ALL
+                .iter()
+                .position(|mode| *mode == stabilization)
+                .unwrap_or(0) as u32,
+        );
+        self.hardness_scale.set_value(hardness);
+        self.hardness_value.set_label(&format!("{hardness:.2}"));
+        self.flow_scale.set_value(flow);
+        self.flow_value.set_label(&format!("{flow:.2}"));
+        self.pressure_curve_scale.set_value(pressure_curve);
+        self.pressure_curve_value
+            .set_label(&format!("{pressure_curve:.1}"));
+        self.tilt_check.set_active(tilt_enabled);
+        self.tilt_strength_scale.set_value(tilt_strength);
+        self.tilt_strength_value
+            .set_label(&format!("{tilt_strength:.2}"));
         self.fill_tolerance_scale.set_value(tolerance);
-        self.fill_tolerance_value.set_label(&format!("{tolerance:.0}%"));
+        self.fill_tolerance_value
+            .set_label(&format!("{tolerance:.0}%"));
         self.fill_ref_active
             .set_active(matches!(reference, FillReference::ActiveLayer));
         self.fill_ref_visible
@@ -2891,13 +3257,19 @@ impl PaintWindow {
         self.tool_label.set_label(tool.label());
         self.sync_tool_options(tool);
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
-        self.effects_controls.brightness.set_value(f64::from(effects.brightness));
-        self.effects_controls.contrast.set_value(f64::from(effects.contrast));
+        self.effects_controls
+            .brightness
+            .set_value(f64::from(effects.brightness));
+        self.effects_controls
+            .contrast
+            .set_value(f64::from(effects.contrast));
         self.effects_controls
             .saturation
             .set_value(f64::from(effects.saturation));
         self.effects_controls.hue.set_value(f64::from(effects.hue));
-        self.effects_controls.blur.set_value(f64::from(effects.blur));
+        self.effects_controls
+            .blur
+            .set_value(f64::from(effects.blur));
         self.update_effect_labels();
         self.syncing_controls.set(previous);
         if self.tool_rail.selected().as_deref() != Some(tool.id()) {
@@ -3131,6 +3503,18 @@ impl PaintWindow {
         pressure: f32,
         input_at: Instant,
     ) -> bool {
+        self.begin_stroke_with_tilt(widget_x, widget_y, pressure, 0.0, 0.0, input_at)
+    }
+
+    fn begin_stroke_with_tilt(
+        self: &Rc<Self>,
+        widget_x: f64,
+        widget_y: f64,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        input_at: Instant,
+    ) -> bool {
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
         {
@@ -3144,12 +3528,24 @@ impl PaintWindow {
                 return false;
             }
         }
-        let result = self
-            .state
-            .borrow_mut()
-            .pointer_down(doc_x as f32, doc_y as f32, pressure);
+        let step_start = Instant::now();
+        let result = self.state.borrow_mut().pointer_down_with_tilt(
+            doc_x as f32,
+            doc_y as f32,
+            pressure,
+            tilt_x,
+            tilt_y,
+        );
         match result {
             Ok(update) => {
+                if trace_enabled() {
+                    trace_line(&format!(
+                        "stroke_step=down process_us={} dabs={} dirty_tiles={}",
+                        step_start.elapsed().as_micros(),
+                        update.dabs,
+                        update.dirty_tiles.len()
+                    ));
+                }
                 self.apply_stroke_update(&update, input_at);
                 self.update_history_buttons();
                 true
@@ -3168,17 +3564,43 @@ impl PaintWindow {
         pressure: f32,
         input_at: Instant,
     ) {
+        self.continue_stroke_with_tilt(widget_x, widget_y, pressure, 0.0, 0.0, input_at);
+    }
+
+    fn continue_stroke_with_tilt(
+        self: &Rc<Self>,
+        widget_x: f64,
+        widget_y: f64,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        input_at: Instant,
+    ) {
         if !self.state.borrow().is_stroking() {
             return;
         }
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
-        let result = self
-            .state
-            .borrow_mut()
-            .pointer_move(doc_x as f32, doc_y as f32, pressure);
+        let step_start = Instant::now();
+        let result = self.state.borrow_mut().pointer_move_with_tilt(
+            doc_x as f32,
+            doc_y as f32,
+            pressure,
+            tilt_x,
+            tilt_y,
+        );
         match result {
-            Ok(update) => self.apply_stroke_update(&update, input_at),
+            Ok(update) => {
+                if trace_enabled() {
+                    trace_line(&format!(
+                        "stroke_step=move process_us={} dabs={} dirty_tiles={}",
+                        step_start.elapsed().as_micros(),
+                        update.dabs,
+                        update.dirty_tiles.len()
+                    ));
+                }
+                self.apply_stroke_update(&update, input_at)
+            }
             Err(error) => {
                 self.set_status(format!("Stroke failed: {error}"));
                 self.update_history_buttons();
@@ -3193,17 +3615,41 @@ impl PaintWindow {
         pressure: f32,
         input_at: Instant,
     ) {
+        self.finish_stroke_with_tilt(widget_x, widget_y, pressure, 0.0, 0.0, input_at);
+    }
+
+    fn finish_stroke_with_tilt(
+        self: &Rc<Self>,
+        widget_x: f64,
+        widget_y: f64,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        input_at: Instant,
+    ) {
         if !self.state.borrow().is_stroking() {
             return;
         }
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
-        let result = self
-            .state
-            .borrow_mut()
-            .pointer_up(doc_x as f32, doc_y as f32, pressure);
+        let step_start = Instant::now();
+        let result = self.state.borrow_mut().pointer_up_with_tilt(
+            doc_x as f32,
+            doc_y as f32,
+            pressure,
+            tilt_x,
+            tilt_y,
+        );
         match result {
             Ok(update) => {
+                if trace_enabled() {
+                    trace_line(&format!(
+                        "stroke_step=up process_us={} dabs={} dirty_tiles={}",
+                        step_start.elapsed().as_micros(),
+                        update.dabs,
+                        update.dirty_tiles.len()
+                    ));
+                }
                 self.apply_stroke_update(&update, input_at);
                 self.update_history_buttons();
                 self.update_document_chrome();
@@ -3250,13 +3696,7 @@ impl PaintWindow {
         (doc_x as f32, doc_y as f32)
     }
 
-    fn handle_touch_begin(
-        self: &Rc<Self>,
-        x: f64,
-        y: f64,
-        pressure: f32,
-        input_at: Instant,
-    ) {
+    fn handle_touch_begin(self: &Rc<Self>, x: f64, y: f64, pressure: f32, input_at: Instant) {
         let tool = self.state.borrow().tool();
         match tool {
             Tool::Brush | Tool::Eraser => {
@@ -3281,8 +3721,10 @@ impl PaintWindow {
             }
             Tool::Gradient => {
                 let (dx, dy) = self.widget_to_doc(x, y);
-                self.gradient_drag
-                    .set(Some(GradientDrag { start: (dx, dy), end: (dx, dy) }));
+                self.gradient_drag.set(Some(GradientDrag {
+                    start: (dx, dy),
+                    end: (dx, dy),
+                }));
                 self.canvas.queue_draw();
             }
             Tool::Transform => {
@@ -3304,19 +3746,15 @@ impl PaintWindow {
                 }));
                 self.transform_apply_button.set_sensitive(true);
                 self.transform_cancel_button.set_sensitive(true);
-                self.set_status("Transform preview — drag to move, set Scale/Rotate, then Apply or Cancel.");
+                self.set_status(
+                    "Transform preview — drag to move, set Scale/Rotate, then Apply or Cancel.",
+                );
             }
             Tool::Pan => {}
         }
     }
 
-    fn handle_touch_move(
-        self: &Rc<Self>,
-        x: f64,
-        y: f64,
-        pressure: f32,
-        input_at: Instant,
-    ) {
+    fn handle_touch_move(self: &Rc<Self>, x: f64, y: f64, pressure: f32, input_at: Instant) {
         if self.mouse_stroke.get() {
             self.continue_stroke(x, y, pressure, input_at);
             return;
@@ -3354,13 +3792,7 @@ impl PaintWindow {
         }
     }
 
-    fn handle_touch_end(
-        self: &Rc<Self>,
-        x: f64,
-        y: f64,
-        pressure: f32,
-        input_at: Instant,
-    ) {
+    fn handle_touch_end(self: &Rc<Self>, x: f64, y: f64, pressure: f32, input_at: Instant) {
         if self.mouse_stroke.replace(false) {
             self.finish_stroke(x, y, pressure, input_at);
             return;
@@ -3405,12 +3837,7 @@ impl PaintWindow {
         }
     }
 
-    fn finish_pixel_edit(
-        self: &Rc<Self>,
-        update: &StrokeUpdate,
-        input_at: Instant,
-        message: &str,
-    ) {
+    fn finish_pixel_edit(self: &Rc<Self>, update: &StrokeUpdate, input_at: Instant, message: &str) {
         self.apply_stroke_update(update, input_at);
         self.update_history_buttons();
         self.update_document_chrome();
@@ -3465,12 +3892,7 @@ impl PaintWindow {
         self.syncing_controls.set(previous);
     }
 
-    fn gradient_at_widget(
-        self: &Rc<Self>,
-        start: (f32, f32),
-        end: (f32, f32),
-        input_at: Instant,
-    ) {
+    fn gradient_at_widget(self: &Rc<Self>, start: (f32, f32), end: (f32, f32), input_at: Instant) {
         let result = self
             .state
             .borrow_mut()
@@ -3496,7 +3918,11 @@ impl PaintWindow {
         let Some((_tx, _ty, scale, angle)) = self.state.borrow().transform_params() else {
             return;
         };
-        if let Err(error) = self.state.borrow_mut().update_transform(dx, dy, scale, angle) {
+        if let Err(error) = self
+            .state
+            .borrow_mut()
+            .update_transform(dx, dy, scale, angle)
+        {
             self.set_status(format!("Transform failed: {error}"));
             return;
         }
@@ -3634,8 +4060,12 @@ impl PaintWindow {
             .borrow()
             .unwrap_or_else(|| state.image_effects());
         let view = self.current_view();
-        let (canvas_x, canvas_y, canvas_w, canvas_h) =
-            view.doc_rect_to_screen(0.0, 0.0, f64::from(document.width()), f64::from(document.height()));
+        let (canvas_x, canvas_y, canvas_w, canvas_h) = view.doc_rect_to_screen(
+            0.0,
+            0.0,
+            f64::from(document.width()),
+            f64::from(document.height()),
+        );
 
         // Soft drop shadow behind the canvas.
         cr.save().ok();
@@ -3678,10 +4108,7 @@ impl PaintWindow {
                             pattern.set_extend(cairo::Extend::Pad);
                             pattern.set_filter(cairo::Filter::Bilinear);
                             cr.save().ok();
-                            cr.translate(
-                                f64::from(tx * TILE_SIZE),
-                                f64::from(ty * TILE_SIZE),
-                            );
+                            cr.translate(f64::from(tx * TILE_SIZE), f64::from(ty * TILE_SIZE));
                             let _ = cr.set_source(&pattern);
                             // Overlap the pattern quad slightly so fractional
                             // scaling never exposes a transparent tile seam.
@@ -4075,7 +4502,11 @@ impl PaintWindow {
             );
             return;
         }
-        let initial_name = format!("{}.{}", document_stem(&self.state.borrow()), PROJECT_EXTENSION);
+        let initial_name = format!(
+            "{}.{}",
+            document_stem(&self.state.borrow()),
+            PROJECT_EXTENSION
+        );
         let folder = self
             .state
             .borrow()
@@ -4084,7 +4515,8 @@ impl PaintWindow {
             .and_then(|path| path.parent())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.last_dir.borrow().clone());
-        let picker = TupaiFilePicker::new(Some(self.window.window()), TupaiFilePickerMode::SaveFile);
+        let picker =
+            TupaiFilePicker::new(Some(self.window.window()), TupaiFilePickerMode::SaveFile);
         picker.set_title("Save Project As");
         picker.set_initial_folder(&folder);
         picker.set_initial_name(&initial_name);
@@ -4116,11 +4548,7 @@ impl PaintWindow {
         present_picker_deferred(picker);
     }
 
-    fn accept_save_as_path(
-        self: &Rc<Self>,
-        raw_path: PathBuf,
-        after: Option<Box<dyn FnOnce()>>,
-    ) {
+    fn accept_save_as_path(self: &Rc<Self>, raw_path: PathBuf, after: Option<Box<dyn FnOnce()>>) {
         let target = match resolve_project_path(&raw_path) {
             Ok(path) => path,
             Err(error) => {
@@ -4213,16 +4641,11 @@ impl PaintWindow {
             (state.document().width(), state.document().height())
         };
         let weak = Rc::downgrade(self);
-        ask_export_options(
-            self.window.window(),
-            width,
-            height,
-            move |options| {
-                if let Some(window) = weak.upgrade() {
-                    window.export_png_picker(options);
-                }
-            },
-        );
+        ask_export_options(self.window.window(), width, height, move |options| {
+            if let Some(window) = weak.upgrade() {
+                window.export_png_picker(options);
+            }
+        });
     }
 
     fn export_png_picker(self: &Rc<Self>, options: ExportOptions) {
@@ -4239,7 +4662,8 @@ impl PaintWindow {
             .and_then(|path| path.parent())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.last_dir.borrow().clone());
-        let picker = TupaiFilePicker::new(Some(self.window.window()), TupaiFilePickerMode::SaveFile);
+        let picker =
+            TupaiFilePicker::new(Some(self.window.window()), TupaiFilePickerMode::SaveFile);
         picker.set_title(&format!(
             "Export PNG {}×{} {}",
             options.width,
@@ -4291,7 +4715,11 @@ impl PaintWindow {
         let target = match resolve_png_path(&raw_path) {
             Ok(path) => path,
             Err(error) => {
-                show_error_dialog(self.window.window(), "Invalid PNG Filename", &error.to_string());
+                show_error_dialog(
+                    self.window.window(),
+                    "Invalid PNG Filename",
+                    &error.to_string(),
+                );
                 return;
             }
         };
@@ -4462,16 +4890,11 @@ impl PaintWindow {
             (state.document().width(), state.document().height())
         };
         let weak = Rc::downgrade(self);
-        ask_resize_options(
-            self.window.window(),
-            width,
-            height,
-            move |w, h| {
-                if let Some(window) = weak.upgrade() {
-                    window.apply_resize_result(w, h);
-                }
-            },
-        );
+        ask_resize_options(self.window.window(), width, height, move |w, h| {
+            if let Some(window) = weak.upgrade() {
+                window.apply_resize_result(w, h);
+            }
+        });
     }
 
     fn apply_resize_result(self: &Rc<Self>, width: u32, height: u32) {
@@ -4512,10 +4935,7 @@ impl PaintWindow {
             };
             (store, infos)
         };
-        let Some(info) = infos
-            .into_iter()
-            .max_by_key(|info| info.saved_at_ms)
-        else {
+        let Some(info) = infos.into_iter().max_by_key(|info| info.saved_at_ms) else {
             return;
         };
         let key = info.key.clone();

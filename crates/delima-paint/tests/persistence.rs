@@ -53,15 +53,11 @@ struct SampleIds {
 }
 
 fn sample(x: f32, y: f32, pressure: f32) -> StrokeSample {
-    StrokeSample { x, y, pressure }
+    StrokeSample::new(x, y, pressure)
 }
 
 fn brush(color: Rgba8, radius: f32, spacing: f32) -> Brush {
-    Brush {
-        color,
-        radius,
-        spacing,
-    }
+    Brush::new(color, radius, spacing)
 }
 
 fn build_sample() -> (Document, SampleIds) {

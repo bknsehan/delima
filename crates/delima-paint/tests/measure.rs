@@ -6,22 +6,10 @@ use delima_paint::Rgba8;
 fn stroke_on(width: u32, height: u32) -> (Document, delima_paint::StrokeResult) {
     let mut doc = Document::new(width, height).unwrap();
     let layer = doc.edit(|d| d.create_paint_layer("Ink", None)).unwrap();
-    let brush = Brush {
-        color: Rgba8::new(255, 0, 0, 255),
-        radius: 3.0,
-        spacing: 1.0,
-    };
+    let brush = Brush::new(Rgba8::new(255, 0, 0, 255), 3.0, 1.0);
     let samples = [
-        StrokeSample {
-            x: 50.5,
-            y: 50.5,
-            pressure: 1.0,
-        },
-        StrokeSample {
-            x: 80.5,
-            y: 60.5,
-            pressure: 1.0,
-        },
+        StrokeSample::new(50.5, 50.5, 1.0),
+        StrokeSample::new(80.5, 60.5, 1.0),
     ];
     let result = doc
         .edit(|d| apply_stroke(d, layer, StrokeMode::Paint, &brush, &samples))
@@ -71,22 +59,10 @@ fn sparse_4k_matches_small_canvas_dirty_work_and_allocates_only_touched_tiles() 
 fn cross_canvas_4k_stroke_only_dirties_path_tiles() {
     let mut doc = Document::new(3840, 2160).unwrap();
     let layer = doc.edit(|d| d.create_paint_layer("Ink", None)).unwrap();
-    let brush = Brush {
-        color: Rgba8::new(0, 0, 0, 255),
-        radius: 1.0,
-        spacing: 4.0,
-    };
+    let brush = Brush::new(Rgba8::new(0, 0, 0, 255), 1.0, 4.0);
     let samples = [
-        StrokeSample {
-            x: 64.5,
-            y: 64.5,
-            pressure: 1.0,
-        },
-        StrokeSample {
-            x: 3776.5,
-            y: 2112.5,
-            pressure: 1.0,
-        },
+        StrokeSample::new(64.5, 64.5, 1.0),
+        StrokeSample::new(3776.5, 2112.5, 1.0),
     ];
     let result = doc
         .edit(|d| apply_stroke(d, layer, StrokeMode::Paint, &brush, &samples))

@@ -6,6 +6,7 @@
 //! into continuous document-space samples and renders the dirty tiles returned
 //! by the core stroke engine.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -18,8 +19,8 @@ use crate::png::{self, ExportOptions};
 use crate::render::composite_region;
 use crate::selection::{SelectionMask, SelectionShape};
 use crate::storage::{self, StorageError};
-use crate::stroke::{apply_stroke_with_mask, Brush, StrokeMode, StrokeSample};
-use crate::tile::{Tile, TileCoord, TileGrid, TILE_BYTES, TILE_SIZE};
+use crate::stroke::{Brush, StabilizationMode, StrokeMode, StrokeSample, StrokeSession};
+use crate::tile::{TILE_BYTES, TILE_SIZE, Tile, TileCoord, TileGrid};
 
 /// Application id shared by the binary, windows and desktop integration.
 pub const APP_ID: &str = "io.delima.DelimaPaint";
@@ -43,8 +44,9 @@ pub const DEFAULT_COLOR: Rgba8 = Rgba8::new(31, 37, 51, 255);
 pub const DEFAULT_BRUSH_RADIUS: f32 = 8.0;
 /// Built-in brush opacity (`0.0..=1.0`).
 pub const DEFAULT_OPACITY: f32 = 1.0;
-/// Pressure reported for mouse input (no pressure axis).
-pub const MOUSE_PRESSURE: f32 = 0.5;
+/// Pressure reported for mouse input (no pressure axis). Mouse strokes use
+/// full pressure so a mouse remains a usable drawing tool.
+pub const MOUSE_PRESSURE: f32 = 1.0;
 /// Fallback pressure when a stylus reports no pressure axis.
 pub const STYLUS_FALLBACK_PRESSURE: f32 = 1.0;
 /// Draft key used before a project destination exists.
@@ -53,6 +55,17 @@ pub const UNTITLED_DRAFT_KEY: &str = "untitled";
 pub const BRUSH_SPACING: f32 = 1.0;
 /// Default stabilizer strength (`0` follows the pointer directly).
 pub const DEFAULT_STABILIZER: f32 = 0.0;
+/// Default brush hardness (`0..=1`).
+pub const DEFAULT_HARDNESS: f32 = 0.85;
+/// Default base flow (`0..=1`).
+pub const DEFAULT_FLOW: f32 = 1.0;
+/// Default pressure gamma applied to size and flow.
+pub const DEFAULT_PRESSURE_CURVE: f32 = 1.0;
+/// Default tilt ellipse strength (`0..=1`).
+pub const DEFAULT_TILT_STRENGTH: f32 = 0.65;
+/// Default stabilization mode: follow pointer samples directly. Presets that
+/// want smoothing select a spline mode.
+pub const DEFAULT_STABILIZATION: StabilizationMode = StabilizationMode::None;
 /// Default fill tolerance (`0..=255`, max channel/alpha difference).
 pub const DEFAULT_FILL_TOLERANCE: u8 = 32;
 /// Built-in brush preset (no preset scanning or disk I/O).
@@ -63,13 +76,67 @@ pub struct BrushPreset {
     pub opacity: f32,
     pub spacing: f32,
     pub stabilizer: f32,
+    pub hardness: f32,
+    pub flow: f32,
+    pub pressure_curve: f32,
+    pub tilt_enabled: bool,
+    pub tilt_strength: f32,
+    pub stabilization: StabilizationMode,
 }
 /// Static in-memory inking presets.
 pub const BRUSH_PRESETS: [BrushPreset; 4] = [
-    BrushPreset { name: "Ink", size: 16.0, opacity: 1.0, spacing: 1.0, stabilizer: 3.0 },
-    BrushPreset { name: "Pencil", size: 5.0, opacity: 0.8, spacing: 0.8, stabilizer: 5.0 },
-    BrushPreset { name: "Marker", size: 28.0, opacity: 0.55, spacing: 1.5, stabilizer: 2.0 },
-    BrushPreset { name: "Wash", size: 40.0, opacity: 0.3, spacing: 1.2, stabilizer: 4.0 },
+    BrushPreset {
+        name: "Ink",
+        size: 16.0,
+        opacity: 1.0,
+        spacing: 1.0,
+        stabilizer: 3.0,
+        hardness: 0.95,
+        flow: 1.0,
+        pressure_curve: 1.0,
+        tilt_enabled: true,
+        tilt_strength: 0.65,
+        stabilization: StabilizationMode::Weighted,
+    },
+    BrushPreset {
+        name: "Pencil",
+        size: 5.0,
+        opacity: 0.8,
+        spacing: 0.8,
+        stabilizer: 5.0,
+        hardness: 0.8,
+        flow: 0.9,
+        pressure_curve: 1.2,
+        tilt_enabled: true,
+        tilt_strength: 0.65,
+        stabilization: StabilizationMode::Weighted,
+    },
+    BrushPreset {
+        name: "Marker",
+        size: 28.0,
+        opacity: 0.55,
+        spacing: 1.5,
+        stabilizer: 2.0,
+        hardness: 0.75,
+        flow: 0.85,
+        pressure_curve: 0.8,
+        tilt_enabled: true,
+        tilt_strength: 0.65,
+        stabilization: StabilizationMode::Weighted,
+    },
+    BrushPreset {
+        name: "Wash",
+        size: 40.0,
+        opacity: 0.3,
+        spacing: 1.2,
+        stabilizer: 4.0,
+        hardness: 0.2,
+        flow: 0.6,
+        pressure_curve: 1.5,
+        tilt_enabled: true,
+        tilt_strength: 0.65,
+        stabilization: StabilizationMode::Weighted,
+    },
 ];
 /// Fill reference source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,8 +322,16 @@ impl From<FormatError> for PaintError {
 }
 
 /// Default recovery-draft directory (`$XDG_DATA_HOME/delima-paint/drafts`).
+///
+/// `DELIMA_PAINT_DATA_HOME` overrides the parent directory so a parallel test
+/// build can keep its drafts away from the installed app.
 #[must_use]
 pub fn default_draft_root() -> PathBuf {
+    if let Some(data_home) =
+        std::env::var_os("DELIMA_PAINT_DATA_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(data_home).join("drafts");
+    }
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(data_home).join("delima-paint").join("drafts");
     }
@@ -345,10 +420,11 @@ fn next_layer_name(document: &Document, width: u32, height: u32) -> String {
     let mut n = 1usize;
     loop {
         let candidate = format!("Layer {n}");
-        let taken = document
-            .layers_top_down()
-            .into_iter()
-            .any(|id| document.layer(id).is_some_and(|layer| layer.name() == candidate));
+        let taken = document.layers_top_down().into_iter().any(|id| {
+            document
+                .layer(id)
+                .is_some_and(|layer| layer.name() == candidate)
+        });
         if !taken {
             return candidate;
         }
@@ -451,17 +527,11 @@ fn write_rgba_pixels(
     Ok(dirty)
 }
 
-#[derive(Clone)]
 struct ActiveGesture {
     layer: LayerId,
-    mode: StrokeMode,
-    brush: Brush,
-    samples: Vec<StrokeSample>,
-    dirty_tiles: Vec<TileCoord>,
+    session: StrokeSession,
+    dirty_tiles: BTreeSet<TileCoord>,
     dabs: usize,
-    stabilizer: f32,
-    smoothed: (f32, f32, f32),
-    raw_last: (f32, f32, f32),
 }
 
 struct TransformGesture {
@@ -483,6 +553,12 @@ pub struct PaintState {
     radius: f32,
     spacing: f32,
     stabilizer: f32,
+    hardness: f32,
+    flow: f32,
+    pressure_curve: f32,
+    tilt_enabled: bool,
+    tilt_strength: f32,
+    stabilization: StabilizationMode,
     fill_tolerance: u8,
     fill_reference: FillReference,
     gradient_mode: GradientMode,
@@ -521,6 +597,12 @@ impl PaintState {
             radius: DEFAULT_BRUSH_RADIUS,
             spacing: BRUSH_SPACING,
             stabilizer: DEFAULT_STABILIZER,
+            hardness: DEFAULT_HARDNESS,
+            flow: DEFAULT_FLOW,
+            pressure_curve: DEFAULT_PRESSURE_CURVE,
+            tilt_enabled: true,
+            tilt_strength: DEFAULT_TILT_STRENGTH,
+            stabilization: DEFAULT_STABILIZATION,
             fill_tolerance: DEFAULT_FILL_TOLERANCE,
             fill_reference: FillReference::ActiveLayer,
             gradient_mode: GradientMode::Linear,
@@ -550,6 +632,12 @@ impl PaintState {
             radius: DEFAULT_BRUSH_RADIUS,
             spacing: BRUSH_SPACING,
             stabilizer: DEFAULT_STABILIZER,
+            hardness: DEFAULT_HARDNESS,
+            flow: DEFAULT_FLOW,
+            pressure_curve: DEFAULT_PRESSURE_CURVE,
+            tilt_enabled: true,
+            tilt_strength: DEFAULT_TILT_STRENGTH,
+            stabilization: DEFAULT_STABILIZATION,
             fill_tolerance: DEFAULT_FILL_TOLERANCE,
             fill_reference: FillReference::ActiveLayer,
             gradient_mode: GradientMode::Linear,
@@ -608,6 +696,12 @@ impl PaintState {
             radius: DEFAULT_BRUSH_RADIUS,
             spacing: BRUSH_SPACING,
             stabilizer: DEFAULT_STABILIZER,
+            hardness: DEFAULT_HARDNESS,
+            flow: DEFAULT_FLOW,
+            pressure_curve: DEFAULT_PRESSURE_CURVE,
+            tilt_enabled: true,
+            tilt_strength: DEFAULT_TILT_STRENGTH,
+            stabilization: DEFAULT_STABILIZATION,
             fill_tolerance: DEFAULT_FILL_TOLERANCE,
             fill_reference: FillReference::ActiveLayer,
             gradient_mode: GradientMode::Linear,
@@ -655,15 +749,10 @@ impl PaintState {
     ///
     /// The draft file itself is not removed here; the UI removes it only after
     /// a successful project save or an explicit discard.
-    pub fn from_draft_record(
-        record: DraftRecord,
-        store: DraftStore,
-    ) -> Result<Self, PaintError> {
+    pub fn from_draft_record(record: DraftRecord, store: DraftStore) -> Result<Self, PaintError> {
         let DraftRecord { info, mut document } = record;
         let layer = ensure_paint_layer(&mut document)?;
-        let project_path = info
-            .source_path
-            .filter(|path| is_project_path(path));
+        let project_path = info.source_path.filter(|path| is_project_path(path));
         Ok(Self {
             document,
             active_layer: Some(layer),
@@ -673,6 +762,12 @@ impl PaintState {
             radius: DEFAULT_BRUSH_RADIUS,
             spacing: BRUSH_SPACING,
             stabilizer: DEFAULT_STABILIZER,
+            hardness: DEFAULT_HARDNESS,
+            flow: DEFAULT_FLOW,
+            pressure_curve: DEFAULT_PRESSURE_CURVE,
+            tilt_enabled: true,
+            tilt_strength: DEFAULT_TILT_STRENGTH,
+            stabilization: DEFAULT_STABILIZATION,
             fill_tolerance: DEFAULT_FILL_TOLERANCE,
             fill_reference: FillReference::ActiveLayer,
             gradient_mode: GradientMode::Linear,
@@ -752,15 +847,21 @@ impl PaintState {
     /// Name shown in the title/status area.
     #[must_use]
     pub fn display_name(&self) -> String {
-        if let Some(path) = &self.project_path {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                return name.to_owned();
-            }
+        if let Some(name) = self
+            .project_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+        {
+            return name.to_owned();
         }
-        if let Some(path) = &self.source_image_path {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                return name.to_owned();
-            }
+        if let Some(name) = self
+            .source_image_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+        {
+            return name.to_owned();
         }
         "Untitled".to_owned()
     }
@@ -785,6 +886,36 @@ impl PaintState {
     #[must_use]
     pub fn stabilizer(&self) -> f32 {
         self.stabilizer
+    }
+
+    #[must_use]
+    pub fn hardness(&self) -> f32 {
+        self.hardness
+    }
+
+    #[must_use]
+    pub fn flow(&self) -> f32 {
+        self.flow
+    }
+
+    #[must_use]
+    pub fn pressure_curve(&self) -> f32 {
+        self.pressure_curve
+    }
+
+    #[must_use]
+    pub fn tilt_enabled(&self) -> bool {
+        self.tilt_enabled
+    }
+
+    #[must_use]
+    pub fn tilt_strength(&self) -> f32 {
+        self.tilt_strength
+    }
+
+    #[must_use]
+    pub fn stabilization(&self) -> StabilizationMode {
+        self.stabilization
     }
 
     #[must_use]
@@ -862,6 +993,38 @@ impl PaintState {
         }
     }
 
+    pub fn set_hardness(&mut self, hardness: f32) {
+        if hardness.is_finite() {
+            self.hardness = hardness.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_flow(&mut self, flow: f32) {
+        if flow.is_finite() {
+            self.flow = flow.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_pressure_curve(&mut self, curve: f32) {
+        if curve.is_finite() {
+            self.pressure_curve = curve.clamp(0.1, 8.0);
+        }
+    }
+
+    pub fn set_tilt_enabled(&mut self, enabled: bool) {
+        self.tilt_enabled = enabled;
+    }
+
+    pub fn set_tilt_strength(&mut self, strength: f32) {
+        if strength.is_finite() {
+            self.tilt_strength = strength.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_stabilization(&mut self, mode: StabilizationMode) {
+        self.stabilization = mode;
+    }
+
     /// Applies one of the built-in [`BRUSH_PRESETS`] to the current brush.
     pub fn apply_brush_preset(&mut self, index: usize) -> bool {
         let Some(preset) = BRUSH_PRESETS.get(index).copied() else {
@@ -871,6 +1034,12 @@ impl PaintState {
         self.opacity = preset.opacity;
         self.spacing = preset.spacing;
         self.stabilizer = preset.stabilizer;
+        self.hardness = preset.hardness;
+        self.flow = preset.flow;
+        self.pressure_curve = preset.pressure_curve;
+        self.tilt_enabled = preset.tilt_enabled;
+        self.tilt_strength = preset.tilt_strength;
+        self.stabilization = preset.stabilization;
         true
     }
 
@@ -904,9 +1073,9 @@ impl PaintState {
                 let value = f32::from(self.color.a) * self.opacity.clamp(0.0, 1.0);
                 value.round().clamp(0.0, 255.0) as u8
             }
-            StrokeMode::Erase => {
-                (self.opacity.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8
-            }
+            StrokeMode::Erase => (self.opacity.clamp(0.0, 1.0) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8,
         };
         let color = match mode {
             StrokeMode::Paint => Rgba8::new(self.color.r, self.color.g, self.color.b, alpha),
@@ -916,6 +1085,13 @@ impl PaintState {
             color,
             radius: self.radius,
             spacing: self.spacing,
+            hardness: self.hardness,
+            flow: self.flow,
+            pressure_curve: self.pressure_curve,
+            tilt_enabled: self.tilt_enabled,
+            tilt_strength: self.tilt_strength,
+            stabilization: self.stabilization,
+            stabilizer: self.stabilizer,
         }
     }
 
@@ -928,10 +1104,13 @@ impl PaintState {
     }
 
     fn ensure_active_layer(&mut self) -> Result<LayerId, PaintError> {
-        if let Some(id) = self.active_layer {
-            if self.document.layer(id).is_some_and(|layer| layer.is_paint()) {
-                return Ok(id);
-            }
+        if let Some(id) = self.active_layer
+            && self
+                .document
+                .layer(id)
+                .is_some_and(|layer| layer.is_paint())
+        {
+            return Ok(id);
         }
         let id = ensure_paint_layer(&mut self.document)?;
         self.active_layer = Some(id);
@@ -941,7 +1120,24 @@ impl PaintState {
     /// Starts one stroke gesture in document pixel space.
     ///
     /// One pointer-down..pointer-up gesture is one transaction/undo step.
-    pub fn pointer_down(&mut self, x: f32, y: f32, pressure: f32) -> Result<StrokeUpdate, PaintError> {
+    pub fn pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) -> Result<StrokeUpdate, PaintError> {
+        self.pointer_down_with_tilt(x, y, pressure, 0.0, 0.0)
+    }
+
+    /// Starts a stroke with pen tilt axes (`-1.0..=1.0`).
+    pub fn pointer_down_with_tilt(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) -> Result<StrokeUpdate, PaintError> {
         let mode = match self.tool {
             Tool::Brush => StrokeMode::Paint,
             Tool::Eraser => StrokeMode::Erase,
@@ -952,177 +1148,185 @@ impl PaintState {
         }
         let layer = self.ensure_active_layer()?;
         let brush = self.effective_stroke_brush(mode);
-        self.gesture = Some(ActiveGesture {
-            layer,
-            mode,
-            brush,
-            samples: vec![StrokeSample { x, y, pressure }],
-            dirty_tiles: Vec::new(),
-            dabs: 0,
-            stabilizer: self.stabilizer,
-            smoothed: (x, y, pressure),
-            raw_last: (x, y, pressure),
-        });
-        match self.rebuild_gesture() {
-            Ok(update) => Ok(update),
+        self.document.begin_transaction()?;
+        let mut session = match StrokeSession::new(mode, &brush) {
+            Ok(session) => session,
             Err(error) => {
-                self.gesture = None;
-                Err(error)
-            }
-        }
-    }
-
-    /// Adds one sample to the active gesture and rebuilds the live preview.
-    pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32) -> Result<StrokeUpdate, PaintError> {
-        let sample = {
-            let Some(gesture) = self.gesture.as_mut() else {
-                return Ok(StrokeUpdate::default());
-            };
-            gesture.raw_last = (x, y, pressure);
-            if gesture.stabilizer > 0.01 {
-                let k = 1.0 / (1.0 + gesture.stabilizer * 1.2);
-                gesture.smoothed.0 += (x - gesture.smoothed.0) * k;
-                gesture.smoothed.1 += (y - gesture.smoothed.1) * k;
-                gesture.smoothed.2 += (pressure - gesture.smoothed.2) * k;
-                StrokeSample {
-                    x: gesture.smoothed.0,
-                    y: gesture.smoothed.1,
-                    pressure: gesture.smoothed.2,
-                }
-            } else {
-                StrokeSample { x, y, pressure }
+                let _ = self.document.rollback_transaction();
+                return Err(error.into());
             }
         };
-        self.append_gesture_sample(sample)
-    }
-
-    fn append_gesture_sample(&mut self, sample: StrokeSample) -> Result<StrokeUpdate, PaintError> {
-        {
-            let Some(gesture) = self.gesture.as_mut() else {
-                return Ok(StrokeUpdate::default());
-            };
-            if let Some(last) = gesture.samples.last() {
-                if (last.x - sample.x).abs() < 1.0e-6
-                    && (last.y - sample.y).abs() < 1.0e-6
-                    && (last.pressure - sample.pressure).abs() < 1.0e-6
-                {
-                    return Ok(StrokeUpdate {
-                        dirty_tiles: gesture.dirty_tiles.clone(),
-                        dabs: gesture.dabs,
-                    });
-                }
+        let sample = StrokeSample {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+        };
+        let result = session.begin(&mut self.document, layer, self.selection.as_ref(), sample);
+        match result {
+            Ok(result) => {
+                let mut dirty_tiles = BTreeSet::new();
+                dirty_tiles.extend(result.dirty_tiles);
+                let dabs = result.dabs;
+                self.gesture = Some(ActiveGesture {
+                    layer,
+                    session,
+                    dirty_tiles,
+                    dabs,
+                });
+                Ok(StrokeUpdate {
+                    dirty_tiles: self
+                        .gesture
+                        .as_ref()
+                        .map(|gesture| gesture.dirty_tiles.iter().copied().collect())
+                        .unwrap_or_default(),
+                    dabs,
+                })
             }
-            gesture.samples.push(sample);
-        }
-        match self.rebuild_gesture() {
-            Ok(update) => Ok(update),
             Err(error) => {
-                self.gesture = None;
-                Err(error)
+                let _ = self.document.rollback_transaction();
+                Err(error.into())
             }
         }
     }
 
-    fn append_stabilizer_catchup(
+    /// Adds one sample to the active gesture and stamps only the new segment.
+    pub fn pointer_move(
         &mut self,
         x: f32,
         y: f32,
         pressure: f32,
     ) -> Result<StrokeUpdate, PaintError> {
-        let samples = {
-            let Some(gesture) = self.gesture.as_mut() else {
-                return Ok(StrokeUpdate::default());
-            };
-            if gesture.stabilizer <= 0.01 {
-                Vec::new()
-            } else {
-                let k = 1.0 / (1.0 + gesture.stabilizer * 1.2);
-                let mut sx = gesture.smoothed.0;
-                let mut sy = gesture.smoothed.1;
-                let mut sp = gesture.smoothed.2;
-                let mut out = Vec::with_capacity(10);
-                for _ in 0..8 {
-                    sx += (x - sx) * k;
-                    sy += (y - sy) * k;
-                    sp += (pressure - sp) * k;
-                    out.push(StrokeSample {
-                        x: sx,
-                        y: sy,
-                        pressure: sp,
-                    });
-                }
-                out.push(StrokeSample { x, y, pressure });
-                gesture.smoothed = (x, y, pressure);
-                gesture.raw_last = (x, y, pressure);
-                out
-            }
+        self.pointer_move_with_tilt(x, y, pressure, 0.0, 0.0)
+    }
+
+    /// Adds one sample with pen tilt to the active gesture.
+    pub fn pointer_move_with_tilt(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) -> Result<StrokeUpdate, PaintError> {
+        if self.gesture.is_none() {
+            return Ok(StrokeUpdate::default());
+        }
+        let sample = StrokeSample {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
         };
-        if samples.is_empty() {
-            self.pointer_move(x, y, pressure)
-        } else {
-            {
-                let Some(gesture) = self.gesture.as_mut() else {
-                    return Ok(StrokeUpdate::default());
+        let selection = self.selection.as_ref();
+        let mut gesture = self.gesture.take().expect("checked");
+        let result = gesture
+            .session
+            .push(&mut self.document, gesture.layer, selection, sample);
+        match result {
+            Ok(result) => {
+                gesture
+                    .dirty_tiles
+                    .extend(result.dirty_tiles.iter().copied());
+                gesture.dabs = gesture.session.total_dabs();
+                let update = StrokeUpdate {
+                    dirty_tiles: result.dirty_tiles,
+                    dabs: gesture.dabs,
                 };
-                for sample in samples {
-                    if let Some(last) = gesture.samples.last() {
-                        if (last.x - sample.x).abs() < 1.0e-6
-                            && (last.y - sample.y).abs() < 1.0e-6
-                            && (last.pressure - sample.pressure).abs() < 1.0e-6
-                        {
-                            continue;
-                        }
-                    }
-                    gesture.samples.push(sample);
-                }
+                self.gesture = Some(gesture);
+                Ok(update)
             }
-            match self.rebuild_gesture() {
-                Ok(update) => Ok(update),
-                Err(error) => {
-                    self.gesture = None;
-                    Err(error)
-                }
+            Err(error) => {
+                let _ = self.document.rollback_transaction();
+                self.gesture = None;
+                Err(error.into())
             }
         }
     }
 
     /// Ends the gesture, committing one undo transaction when pixels changed.
-    pub fn pointer_up(&mut self, x: f32, y: f32, pressure: f32) -> Result<StrokeUpdate, PaintError> {
+    pub fn pointer_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) -> Result<StrokeUpdate, PaintError> {
+        self.pointer_up_with_tilt(x, y, pressure, 0.0, 0.0)
+    }
+
+    /// Ends the gesture with a final tilt-aware sample.
+    pub fn pointer_up_with_tilt(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) -> Result<StrokeUpdate, PaintError> {
         if self.gesture.is_none() {
             return Ok(StrokeUpdate::default());
         }
-        let update = match self.append_stabilizer_catchup(x, y, pressure) {
-            Ok(update) => update,
-            Err(error) => {
-                self.gesture = None;
-                return Err(error);
-            }
+        let sample = StrokeSample {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
         };
-        if update.dirty_tiles.is_empty() {
+        let selection = self.selection.as_ref();
+        let mut gesture = self.gesture.take().expect("checked");
+        let mut failed = None;
+        if let Err(error) =
+            gesture
+                .session
+                .push(&mut self.document, gesture.layer, selection, sample)
+        {
+            failed = Some(error);
+        }
+        if failed.is_none() {
+            match gesture
+                .session
+                .finish(&mut self.document, gesture.layer, selection)
+            {
+                Ok(result) => {
+                    gesture.dirty_tiles.extend(result.dirty_tiles);
+                }
+                Err(error) => failed = Some(error),
+            }
+        }
+        if let Some(error) = failed {
+            let _ = self.document.rollback_transaction();
+            return Err(error.into());
+        }
+        gesture.dabs = gesture.session.total_dabs();
+        if gesture.dirty_tiles.is_empty() {
             if self.document.is_in_transaction() {
                 let _ = self.document.rollback_transaction();
             }
-            self.gesture = None;
-            return Ok(update);
+            return Ok(StrokeUpdate::default());
         }
         if let Err(error) = self.document.commit_transaction() {
-            let _ = self.pointer_cancel();
+            let _ = self.document.rollback_transaction();
             return Err(error.into());
         }
-        self.gesture = None;
         self.dirty = true;
-        Ok(update)
+        Ok(StrokeUpdate {
+            dirty_tiles: gesture.dirty_tiles.into_iter().collect(),
+            dabs: gesture.dabs,
+        })
     }
 
     /// Cancels the active gesture and rolls its transaction back.
     ///
-    /// The returned dirty tiles are the tiles that were previewed and must be
-    /// refreshed to remove the cancelled stroke from the canvas.
+    /// The returned dirty tiles are every tile previewed during the gesture
+    /// and must be refreshed to remove the cancelled stroke from the canvas.
     pub fn pointer_cancel(&mut self) -> Result<StrokeUpdate, PaintError> {
         let dirty_tiles = self
             .gesture
             .as_ref()
-            .map(|gesture| gesture.dirty_tiles.clone())
+            .map(|gesture| gesture.dirty_tiles.iter().copied().collect())
             .unwrap_or_default();
         if self.document.is_in_transaction() {
             self.document.rollback_transaction()?;
@@ -1132,40 +1336,6 @@ impl PaintState {
             dirty_tiles,
             dabs: 0,
         })
-    }
-
-    fn rebuild_gesture(&mut self) -> Result<StrokeUpdate, PaintError> {
-        let Some(mut gesture) = self.gesture.take() else {
-            return Err(PaintError::Busy);
-        };
-        if self.document.is_in_transaction() {
-            self.document.rollback_transaction()?;
-        }
-        self.document.begin_transaction()?;
-        let selection = self.selection.as_ref();
-        match apply_stroke_with_mask(
-            &mut self.document,
-            gesture.layer,
-            gesture.mode,
-            &gesture.brush,
-            &gesture.samples,
-            selection,
-        ) {
-            Ok(result) => {
-                gesture.dirty_tiles = result.dirty_tiles.clone();
-                gesture.dabs = result.dabs;
-                let update = StrokeUpdate {
-                    dirty_tiles: result.dirty_tiles,
-                    dabs: result.dabs,
-                };
-                self.gesture = Some(gesture);
-                Ok(update)
-            }
-            Err(error) => {
-                let _ = self.document.rollback_transaction();
-                Err(error.into())
-            }
-        }
     }
 
     #[must_use]
@@ -1207,7 +1377,11 @@ impl PaintState {
     /// Adds a new paint layer at the top of the root and selects it.
     pub fn add_layer(&mut self) -> Result<LayerId, PaintError> {
         self.require_idle()?;
-        let name = next_layer_name(&self.document, self.document.width(), self.document.height());
+        let name = next_layer_name(
+            &self.document,
+            self.document.width(),
+            self.document.height(),
+        );
         let id = self.document.edit(|d| d.create_paint_layer(name, None))?;
         self.active_layer = Some(id);
         self.dirty = true;
@@ -1223,8 +1397,7 @@ impl PaintState {
         if layer.visible() == visible {
             return Ok(false);
         }
-        self.document
-            .edit(|d| d.set_layer_visible(id, visible))?;
+        self.document.edit(|d| d.set_layer_visible(id, visible))?;
         self.dirty = true;
         Ok(true)
     }
@@ -1553,13 +1726,11 @@ impl PaintState {
                         1.0
                     } else {
                         match mode {
-                            GradientMode::Linear => {
-                                (((cx - start_x) * dx + (cy - start_y) * dy) / len_sq)
-                                    .clamp(0.0, 1.0)
-                            }
+                            GradientMode::Linear => (((cx - start_x) * dx + (cy - start_y) * dy)
+                                / len_sq)
+                                .clamp(0.0, 1.0),
                             GradientMode::Radial => {
-                                (((cx - start_x).powi(2) + (cy - start_y).powi(2)).sqrt()
-                                    / len)
+                                (((cx - start_x).powi(2) + (cy - start_y).powi(2)).sqrt() / len)
                                     .clamp(0.0, 1.0)
                             }
                         }

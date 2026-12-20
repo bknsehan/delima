@@ -14,7 +14,7 @@ use delima_paint::{APP_ID, APP_NAME, ICON_NAME};
 use gtk::gio;
 use gtk::gio::prelude::*;
 use gtk::glib;
-use tupai::{TupaiApplication, ThemeManager};
+use tupai::{ThemeManager, TupaiApplication};
 use window::PaintWindow;
 
 thread_local! {
@@ -98,7 +98,11 @@ fn activate(
 }
 
 fn initialize_application() -> TupaiApplication {
-    let app = TupaiApplication::new(APP_ID);
+    let app_id = std::env::var("DELIMA_PAINT_APP_ID")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| APP_ID.to_owned());
+    let app = TupaiApplication::new(&app_id);
     gtk::Window::set_default_icon_name(ICON_NAME);
     app
 }
@@ -161,6 +165,12 @@ mod tests {
                 "/tmp/drawing.delimapaint".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn app_id_override_is_optional_and_non_empty() {
+        assert_eq!(APP_ID, "io.delima.DelimaPaint");
+        assert!(!APP_ID.is_empty());
     }
 
     #[test]

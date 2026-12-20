@@ -9,15 +9,13 @@ fn add_paint(doc: &mut Document, name: &str, parent: Option<LayerId>) -> LayerId
 }
 
 fn sample(x: f32, y: f32, pressure: f32) -> StrokeSample {
-    StrokeSample { x, y, pressure }
+    StrokeSample::new(x, y, pressure)
 }
 
 fn brush(color: Rgba8, radius: f32, spacing: f32) -> Brush {
-    Brush {
-        color,
-        radius,
-        spacing,
-    }
+    let mut brush = Brush::new(color, radius, spacing);
+    brush.hardness = 1.0;
+    brush
 }
 
 const RED: Rgba8 = Rgba8::new(255, 0, 0, 255);
@@ -81,9 +79,12 @@ fn pressure_scales_alpha_and_zero_pressure_is_noop() {
         )
     })
     .unwrap();
-    assert_eq!(doc.pixel(layer, 10, 10), Some(Rgba8::new(10, 20, 30, 128)));
-    // Adjacent pixel center is 1px away: coverage = 1.5 - 1.0 = 0.5.
-    assert_eq!(doc.pixel(layer, 11, 10), Some(Rgba8::new(10, 20, 30, 64)));
+    // Pressure shapes flow (0.35 + 0.65 * 0.5 = 0.675) and radius; the
+    // center is fully covered: round(255 * 0.675) = 172.
+    assert_eq!(doc.pixel(layer, 10, 10), Some(Rgba8::new(10, 20, 30, 172)));
+    // Pressure shrinks the radius: 1.0 * (0.15 + 0.85 * 0.5) = 0.575 px, so
+    // the adjacent pixel center at 1 px is outside the dab.
+    assert_eq!(doc.pixel(layer, 11, 10), Some(Rgba8::TRANSPARENT));
 
     let mut blank = Document::new(64, 64).unwrap();
     let blank_layer = add_paint(&mut blank, "Ink", None);
@@ -130,11 +131,11 @@ fn source_over_and_erasing_preserve_straight_alpha_rules() {
         )
     })
     .unwrap();
-    // Source red alpha 128 over opaque blue.
-    assert_eq!(doc.pixel(layer, 10, 10), Some(Rgba8::new(128, 0, 127, 255)));
+    // Pressure 0.5 yields flow 0.675 -> source red alpha 172 over opaque blue.
+    assert_eq!(doc.pixel(layer, 10, 10), Some(Rgba8::new(172, 0, 83, 255)));
     assert_eq!(
         doc.pixel(layer, 10, 10),
-        Some(Rgba8::new(255, 0, 0, 128).over(BLUE))
+        Some(Rgba8::new(255, 0, 0, 172).over(BLUE))
     );
 
     // Partial erase preserves RGB, reduces alpha.
@@ -149,8 +150,8 @@ fn source_over_and_erasing_preserve_straight_alpha_rules() {
     })
     .unwrap();
     let after = doc.pixel(layer, 10, 10).unwrap();
-    assert_eq!(after.a, 127);
-    assert_eq!((after.r, after.g, after.b), (128, 0, 127));
+    assert_eq!(after.a, 83);
+    assert_eq!((after.r, after.g, after.b), (172, 0, 83));
 
     // Full erase canonicalizes to transparent.
     doc.edit(|d| {
