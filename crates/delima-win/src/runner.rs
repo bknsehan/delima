@@ -1,0 +1,1180 @@
+//! Runner detection, prefix/profile persistence, launch command building and
+//! desktop launcher shortcut generation for `delima-win`.
+//!
+//! All command construction and persistence helpers are pure: they take
+//! explicit paths and flags so tests never touch the host's real prefixes,
+//! configuration or Wine installation. Live process spawning is gated behind
+//! [`delima_system::mock`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use delima_system::win::{self, ProtonBuild, WinPaths, WinProbe};
+use delima_system::{Command, mock};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Runner id for the `wine` launcher.
+pub const RUNNER_WINE: &str = "wine";
+/// Runner id for the `wine64` launcher.
+pub const RUNNER_WINE64: &str = "wine64";
+/// Prefix for Proton build runner ids (`proton:<build>`).
+pub const RUNNER_PROTON_PREFIX: &str = "proton:";
+
+/// The kind of runner selected for an application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunnerKind {
+    /// 32/64-bit `wine` launcher.
+    Wine,
+    /// 64-bit `wine64` launcher.
+    Wine64,
+    /// A Proton build discovered in `compatibilitytools.d`.
+    Proton {
+        /// Build directory.
+        path: PathBuf,
+        /// Launcher script inside the build directory.
+        launcher: PathBuf,
+    },
+}
+
+/// One detected runner exposed to the UI and persisted profiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerOption {
+    /// Stable id stored in profiles (`wine`, `wine64`, `proton:<name>`).
+    pub id: String,
+    /// Human-readable label shown in the runner picker.
+    pub label: String,
+    /// Resolved runner details.
+    pub kind: RunnerKind,
+}
+
+/// Detects every available runner from `probe`, in preference order.
+///
+/// `wine` comes first, then `wine64`, then Proton builds in name order.
+#[must_use]
+pub fn detected_runners(probe: &WinProbe) -> Vec<RunnerOption> {
+    let mut runners = Vec::new();
+    if probe.wine.is_some() {
+        runners.push(RunnerOption {
+            id: RUNNER_WINE.to_string(),
+            label: "Wine".to_string(),
+            kind: RunnerKind::Wine,
+        });
+    }
+    if probe.wine64.is_some() {
+        runners.push(RunnerOption {
+            id: RUNNER_WINE64.to_string(),
+            label: "Wine64".to_string(),
+            kind: RunnerKind::Wine64,
+        });
+    }
+    for build in &probe.proton_builds {
+        runners.push(RunnerOption {
+            id: format!("{RUNNER_PROTON_PREFIX}{}", build.name),
+            label: format!("Proton: {}", build.name),
+            kind: RunnerKind::Proton {
+                path: build.path.clone(),
+                launcher: build.launcher(),
+            },
+        });
+    }
+    runners
+}
+
+/// Resolves one runner id against the current probe.
+#[must_use]
+pub fn resolve_runner(probe: &WinProbe, id: &str) -> Option<RunnerOption> {
+    if id == RUNNER_WINE {
+        return probe.wine.as_ref().map(|_| RunnerOption {
+            id: RUNNER_WINE.to_string(),
+            label: "Wine".to_string(),
+            kind: RunnerKind::Wine,
+        });
+    }
+    if id == RUNNER_WINE64 {
+        return probe.wine64.as_ref().map(|_| RunnerOption {
+            id: RUNNER_WINE64.to_string(),
+            label: "Wine64".to_string(),
+            kind: RunnerKind::Wine64,
+        });
+    }
+    let name = id.strip_prefix(RUNNER_PROTON_PREFIX)?;
+    let build: &ProtonBuild = probe
+        .proton_builds
+        .iter()
+        .find(|build| build.name == name)?;
+    Some(RunnerOption {
+        id: format!("{RUNNER_PROTON_PREFIX}{}", build.name),
+        label: format!("Proton: {}", build.name),
+        kind: RunnerKind::Proton {
+            path: build.path.clone(),
+            launcher: build.launcher(),
+        },
+    })
+}
+
+/// First detected runner id, or `None` when neither Wine nor Proton is installed.
+#[must_use]
+pub fn default_runner_id(probe: &WinProbe) -> Option<String> {
+    detected_runners(probe).into_iter().next().map(|runner| runner.id)
+}
+
+/// Validates a named prefix using the same rules as
+/// [`delima_system::win::prefix_dir`].
+#[must_use]
+pub fn valid_prefix_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.contains('\n')
+        && !name.contains('\r')
+}
+
+/// Turns a name or path into a lowercase filename-safe slug.
+#[must_use]
+pub fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else if !slug.is_empty() && !pending_dash {
+            slug.push('-');
+            pending_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() > 48 {
+        slug.truncate(48);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        "app".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Suggested default prefix name for an application path.
+#[must_use]
+pub fn suggested_prefix(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("app");
+    let slug = slugify(stem);
+    if valid_prefix_name(&slug) {
+        slug
+    } else {
+        "app".to_string()
+    }
+}
+
+/// Human-readable application name derived from a path.
+#[must_use]
+pub fn app_name(path: &Path) -> String {
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .or_else(|| path.file_name().and_then(|name| name.to_str()))
+        .unwrap_or("Windows App")
+        .trim();
+    if name.is_empty() {
+        "Windows App".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Lowercase extension of `path`, when present.
+#[must_use]
+pub fn extension_of(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|extension| !extension.is_empty())
+}
+
+/// Whether `path` ends in `.exe` (case-insensitive).
+#[must_use]
+pub fn is_exe_path(path: &Path) -> bool {
+    extension_of(path).as_deref() == Some("exe")
+}
+
+/// Whether `path` ends in `.msi` (case-insensitive).
+#[must_use]
+pub fn is_msi_path(path: &Path) -> bool {
+    extension_of(path).as_deref() == Some("msi")
+}
+
+/// Whether `path` is a supported Windows application (`exe` or `msi`).
+#[must_use]
+pub fn is_supported_windows_app(path: &Path) -> bool {
+    is_exe_path(path) || is_msi_path(path)
+}
+
+/// Makes a path absolute and resolves symlinks when the file exists.
+#[must_use]
+pub fn normalize_app_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Optional environment toggles stored in a launch profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchToggles {
+    /// `WINEESYNC=1`.
+    pub wineesync: bool,
+    /// `WINEFSYNC=1`.
+    pub winefsync: bool,
+    /// `PROTON_USE_WINED3D=1`.
+    pub proton_use_wined3d: bool,
+    /// `PROTON_ENABLE_NVAPI=1`.
+    pub proton_enable_nvapi: bool,
+    /// `PROTON_USE_WOW64=1`.
+    pub proton_use_wow64: bool,
+}
+
+/// One toggle's persisted key, environment variable and UI label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToggleSpec {
+    /// Profile/config key.
+    pub key: &'static str,
+    /// Environment variable emitted with value `1`.
+    pub env: &'static str,
+    /// Human-readable checkbox label.
+    pub label: &'static str,
+}
+
+/// All supported toggle specs in UI order.
+pub const TOGGLE_SPECS: [ToggleSpec; 5] = [
+    ToggleSpec {
+        key: "wineesync",
+        env: "WINEESYNC",
+        label: "WINEESYNC (esync)",
+    },
+    ToggleSpec {
+        key: "winefsync",
+        env: "WINEFSYNC",
+        label: "WINEFSYNC (fsync)",
+    },
+    ToggleSpec {
+        key: "proton_use_wined3d",
+        env: "PROTON_USE_WINED3D",
+        label: "PROTON_USE_WINED3D",
+    },
+    ToggleSpec {
+        key: "proton_enable_nvapi",
+        env: "PROTON_ENABLE_NVAPI",
+        label: "PROTON_ENABLE_NVAPI",
+    },
+    ToggleSpec {
+        key: "proton_use_wow64",
+        env: "PROTON_USE_WOW64",
+        label: "PROTON_USE_WOW64",
+    },
+];
+
+impl LaunchToggles {
+    /// Toggle keys in display order.
+    pub const KEYS: [&'static str; 5] = [
+        "wineesync",
+        "winefsync",
+        "proton_use_wined3d",
+        "proton_enable_nvapi",
+        "proton_use_wow64",
+    ];
+
+    /// Whether `key` is enabled; unknown keys return `false`.
+    #[must_use]
+    pub fn get(&self, key: &str) -> bool {
+        match key {
+            "wineesync" => self.wineesync,
+            "winefsync" => self.winefsync,
+            "proton_use_wined3d" => self.proton_use_wined3d,
+            "proton_enable_nvapi" => self.proton_enable_nvapi,
+            "proton_use_wow64" => self.proton_use_wow64,
+            _ => false,
+        }
+    }
+
+    /// Enables or disables `key`; unknown keys are ignored.
+    pub fn set(&mut self, key: &str, enabled: bool) {
+        match key {
+            "wineesync" => self.wineesync = enabled,
+            "winefsync" => self.winefsync = enabled,
+            "proton_use_wined3d" => self.proton_use_wined3d = enabled,
+            "proton_enable_nvapi" => self.proton_enable_nvapi = enabled,
+            "proton_use_wow64" => self.proton_use_wow64 = enabled,
+            _ => {}
+        }
+    }
+
+    /// Enabled toggle keys in display order.
+    #[must_use]
+    pub fn enabled_keys(&self) -> Vec<&'static str> {
+        Self::KEYS
+            .into_iter()
+            .filter(|key| self.get(key))
+            .collect()
+    }
+
+    /// Comma-separated list of enabled keys, for persistence.
+    #[must_use]
+    pub fn flags(&self) -> String {
+        self.enabled_keys().join(",")
+    }
+
+    /// Parses the persisted comma-separated flag list.
+    #[must_use]
+    pub fn parse_flags(flags: &str) -> Self {
+        let mut toggles = Self::default();
+        for token in flags.split([',', ' ']).map(str::trim).filter(|token| !token.is_empty()) {
+            let (key, enabled) = match token.split_once('=') {
+                Some((key, value)) => (
+                    key.trim(),
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off" | "no"
+                    ),
+                ),
+                None => (token, true),
+            };
+            toggles.set(key, enabled);
+        }
+        toggles
+    }
+
+    /// Environment assignments emitted for enabled toggles.
+    #[must_use]
+    pub fn env_vars(&self) -> Vec<(&'static str, &'static str)> {
+        TOGGLE_SPECS
+            .iter()
+            .filter(|spec| self.get(spec.key))
+            .map(|spec| (spec.env, "1"))
+            .collect()
+    }
+}
+
+/// Per-application launch profile persisted in `config.conf`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchProfile {
+    /// Absolute path to the `.exe` or `.msi` application.
+    pub app_path: PathBuf,
+    /// Display name used in the UI and `.desktop` shortcut.
+    pub name: String,
+    /// Runner id (`wine`, `wine64`, `proton:<build>`).
+    pub runner: String,
+    /// Named isolated prefix.
+    pub prefix: String,
+    /// Optional WINEESYNC/PROTON_* toggles.
+    pub toggles: LaunchToggles,
+    /// Extra arguments passed to the application.
+    pub args: Vec<String>,
+}
+
+impl LaunchProfile {
+    /// Builds a profile with default toggles and no extra arguments.
+    #[must_use]
+    pub fn new(path: &Path, runner: impl Into<String>, prefix: impl Into<String>) -> Self {
+        let path = normalize_app_path(path);
+        Self {
+            name: app_name(&path),
+            app_path: path,
+            runner: runner.into(),
+            prefix: prefix.into(),
+            toggles: LaunchToggles::default(),
+            args: Vec::new(),
+        }
+    }
+}
+
+/// Parses a shell-style argument string supporting single and double quotes.
+pub fn parse_arguments(input: &str) -> Result<Vec<String>, String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                } else if ch == '\\' && active == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    started = true;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        started = true;
+                    }
+                } else if ch.is_whitespace() {
+                    if started {
+                        arguments.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                } else {
+                    current.push(ch);
+                    started = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in arguments".to_string());
+    }
+    if started {
+        arguments.push(current);
+    }
+    Ok(arguments)
+}
+
+/// Formats arguments so they round-trip through [`parse_arguments`].
+#[must_use]
+pub fn format_arguments(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .map(|argument| {
+            if argument.is_empty() {
+                "\"\"".to_string()
+            } else if argument
+                .chars()
+                .all(|ch| !ch.is_whitespace() && ch != '"' && ch != '\'' && ch != '\\')
+            {
+                argument.clone()
+            } else {
+                let mut out = String::from("\"");
+                for ch in argument.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+                out
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Persistent profiles keyed by normalized application path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WinConfig {
+    /// Saved launch profiles.
+    pub profiles: BTreeMap<PathBuf, LaunchProfile>,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return None;
+    }
+    let mut output = Vec::with_capacity(input.len() / 2);
+    for chunk in input.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(chunk).ok()?;
+        output.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    Some(output)
+}
+
+fn encode_text(text: &str) -> String {
+    hex_encode(text.as_bytes())
+}
+
+fn decode_text(encoded: &str) -> Option<String> {
+    let bytes = hex_decode(encoded)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Serializes profiles into a stable line-oriented config file.
+#[must_use]
+pub fn serialize_config(config: &WinConfig) -> String {
+    let mut text = String::from("# delima-win profiles v1\n");
+    for profile in config.profiles.values() {
+        let args = profile.args.join("\u{1f}");
+        text.push_str("profile=");
+        text.push_str(&encode_text(&profile.app_path.to_string_lossy()));
+        text.push('|');
+        text.push_str(&encode_text(&profile.name));
+        text.push('|');
+        text.push_str(&encode_text(&profile.runner));
+        text.push('|');
+        text.push_str(&encode_text(&profile.prefix));
+        text.push('|');
+        text.push_str(&profile.toggles.flags());
+        text.push('|');
+        text.push_str(&encode_text(&args));
+        text.push('\n');
+    }
+    text
+}
+
+/// Parses a config file, skipping malformed records or invalid prefixes.
+#[must_use]
+pub fn parse_config(text: &str) -> WinConfig {
+    let mut config = WinConfig::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("profile=") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        let Some(path_text) = decode_text(parts[0]) else {
+            continue;
+        };
+        if path_text.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(path_text);
+        let name = decode_text(parts[1])
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| app_name(&path));
+        let Some(runner) = decode_text(parts[2]).filter(|runner| !runner.is_empty()) else {
+            continue;
+        };
+        let Some(prefix) = decode_text(parts[3]).filter(|prefix| valid_prefix_name(prefix)) else {
+            continue;
+        };
+        let toggles = LaunchToggles::parse_flags(parts[4]);
+        let Some(args_text) = decode_text(parts[5]) else {
+            continue;
+        };
+        let args = if args_text.is_empty() {
+            Vec::new()
+        } else {
+            args_text
+                .split('\u{1f}')
+                .map(ToString::to_string)
+                .collect()
+        };
+        let profile = LaunchProfile {
+            app_path: path.clone(),
+            name,
+            runner,
+            prefix,
+            toggles,
+            args,
+        };
+        config.profiles.insert(path, profile);
+    }
+    config
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{unique}",
+        std::process::id()
+    ));
+    if let Err(error) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not write {}: {error}", tmp.display()));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Loads profiles from `path`; a missing or malformed file yields defaults.
+#[must_use]
+pub fn load_config(path: &Path) -> WinConfig {
+    let Ok(text) = fs::read_to_string(path) else {
+        return WinConfig::default();
+    };
+    parse_config(&text)
+}
+
+/// Saves profiles atomically to `path`.
+pub fn save_config(path: &Path, config: &WinConfig) -> Result<(), String> {
+    atomic_write(path, serialize_config(config).as_bytes())
+}
+
+impl WinConfig {
+    /// Looks up the saved profile for `path`.
+    #[must_use]
+    pub fn profile(&self, path: &Path) -> Option<&LaunchProfile> {
+        self.profiles.get(&normalize_app_path(path))
+    }
+
+    /// Inserts or replaces a profile, normalizing its application path.
+    pub fn upsert(&mut self, mut profile: LaunchProfile) {
+        profile.app_path = normalize_app_path(&profile.app_path);
+        if profile.name.trim().is_empty() {
+            profile.name = app_name(&profile.app_path);
+        }
+        self.profiles.insert(profile.app_path.clone(), profile);
+    }
+
+    /// Removes a profile by application path.
+    pub fn remove(&mut self, path: &Path) -> bool {
+        self.profiles.remove(&normalize_app_path(path)).is_some()
+    }
+}
+
+/// Lists existing named prefix directories under `paths.prefixes`.
+#[must_use]
+pub fn list_prefixes(paths: &WinPaths) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(&paths.prefixes) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_prefix_name(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Combines directories on disk with prefixes referenced by saved profiles.
+#[must_use]
+pub fn known_prefixes(paths: &WinPaths, config: &WinConfig) -> Vec<String> {
+    let mut names: BTreeSet<String> = list_prefixes(paths).into_iter().collect();
+    for profile in config.profiles.values() {
+        if valid_prefix_name(&profile.prefix) {
+            names.insert(profile.prefix.clone());
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Creates the named isolated prefix directory when needed.
+pub fn ensure_prefix(paths: &WinPaths, name: &str) -> Result<PathBuf, String> {
+    let dir = win::prefix_dir(paths, name)
+        .ok_or_else(|| format!("Invalid prefix name \"{name}\"."))?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create prefix {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+fn env_assignment(key: &str, value: impl AsRef<OsStr>) -> OsString {
+    let mut out = OsString::from(key);
+    out.push("=");
+    out.push(value.as_ref());
+    out
+}
+
+/// Builds the `env ...` command that launches `profile`.
+///
+/// Wine runs `.exe` directly and routes `.msi` through `msiexec /i`. Proton
+/// runs through `proton run` with `STEAM_COMPAT_DATA_PATH` pointed at the
+/// isolated prefix directory.
+pub fn build_launch_command(
+    profile: &LaunchProfile,
+    probe: &WinProbe,
+    paths: &WinPaths,
+    home: Option<&Path>,
+) -> Result<Command, String> {
+    let prefix = win::prefix_dir(paths, &profile.prefix)
+        .ok_or_else(|| format!("Invalid prefix name \"{}\".", profile.prefix))?;
+    let runner = resolve_runner(probe, &profile.runner)
+        .ok_or_else(|| format!("Runner \"{}\" is not installed.", profile.runner))?;
+    let mut args: Vec<OsString> = Vec::new();
+    match runner.kind {
+        RunnerKind::Wine | RunnerKind::Wine64 => {
+            let binary = match runner.kind {
+                RunnerKind::Wine => probe
+                    .wine
+                    .clone()
+                    .ok_or_else(|| "Wine is not installed.".to_string())?,
+                RunnerKind::Wine64 => probe
+                    .wine64
+                    .clone()
+                    .ok_or_else(|| "Wine64 is not installed.".to_string())?,
+                RunnerKind::Proton { .. } => unreachable!(),
+            };
+            args.push(env_assignment("WINEPREFIX", &prefix));
+            for (key, value) in profile.toggles.env_vars() {
+                args.push(OsString::from(format!("{key}={value}")));
+            }
+            args.push(binary.into_os_string());
+            if is_msi_path(&profile.app_path) {
+                args.push(OsString::from("msiexec"));
+                args.push(OsString::from("/i"));
+            }
+            args.push(profile.app_path.clone().into_os_string());
+        }
+        RunnerKind::Proton { launcher, .. } => {
+            args.push(env_assignment("STEAM_COMPAT_DATA_PATH", &prefix));
+            if let Some(home) = home {
+                args.push(env_assignment(
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                    home.join(".steam/steam"),
+                ));
+            }
+            for (key, value) in profile.toggles.env_vars() {
+                args.push(OsString::from(format!("{key}={value}")));
+            }
+            args.push(launcher.into_os_string());
+            args.push(OsString::from("run"));
+            if is_msi_path(&profile.app_path) {
+                args.push(OsString::from("msiexec"));
+                args.push(OsString::from("/i"));
+            }
+            args.push(profile.app_path.clone().into_os_string());
+        }
+    }
+    for argument in &profile.args {
+        args.push(OsString::from(argument));
+    }
+    Ok(Command::new("env", args))
+}
+
+/// Result of a launch request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    /// The runner process was spawned.
+    Launched {
+        /// Command line that was executed.
+        command: String,
+    },
+    /// `delima_system::mock()` (or an injected mock) suppressed the spawn.
+    Mocked {
+        /// Command line that would have been executed.
+        command: String,
+    },
+}
+
+/// Spawns `profile` unless mocked.
+///
+/// The live spawn is always gated behind [`delima_system::mock`] as well as the
+/// explicit `mocked` flag, so tests and self-test runs never start real Wine or
+/// Proton processes.
+pub fn launch_profile(
+    profile: &LaunchProfile,
+    probe: &WinProbe,
+    paths: &WinPaths,
+    home: Option<&Path>,
+    mocked: bool,
+) -> Result<LaunchOutcome, String> {
+    let command = build_launch_command(profile, probe, paths, home)?;
+    let label = command.display();
+    if mocked || mock() {
+        return Ok(LaunchOutcome::Mocked { command: label });
+    }
+    let mut argv: Vec<OsString> = vec![OsString::from(command.program)];
+    argv.extend(command.args.iter().cloned());
+    let borrowed: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
+    gtk::gio::Subprocess::newv(&borrowed, gtk::gio::SubprocessFlags::NONE)
+        .map_err(|error| format!("Could not launch {label}: {error}"))?;
+    Ok(LaunchOutcome::Launched { command: label })
+}
+
+fn desktop_text(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn desktop_exec_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '+' | ':' | '=')
+        });
+    if plain {
+        return value.to_string();
+    }
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `.desktop` shortcut filename for a profile's slug.
+#[must_use]
+pub fn desktop_shortcut_file_name(profile: &LaunchProfile) -> String {
+    let slug_source = if profile.name.trim().is_empty() {
+        app_name(&profile.app_path)
+    } else {
+        profile.name.clone()
+    };
+    format!("delima-win-{}.desktop", slugify(&slug_source))
+}
+
+/// Destination path of a profile's launcher shortcut under `home`.
+#[must_use]
+pub fn desktop_shortcut_path(home: &Path, profile: &LaunchProfile) -> PathBuf {
+    home.join(".local/share/applications")
+        .join(desktop_shortcut_file_name(profile))
+}
+
+/// Builds the `.desktop` entry for a saved profile.
+#[must_use]
+pub fn desktop_shortcut_contents(profile: &LaunchProfile) -> String {
+    let name = if profile.name.trim().is_empty() {
+        app_name(&profile.app_path)
+    } else {
+        profile.name.clone()
+    };
+    let exec = format!(
+        "delima-win --prefix {} --runner {} {}",
+        desktop_exec_quote(&profile.prefix),
+        desktop_exec_quote(&profile.runner),
+        desktop_exec_quote(&profile.app_path.to_string_lossy())
+    );
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name={}\n\
+Comment=Launch {} with DELIMA Windows Apps\n\
+Exec={}\n\
+Icon=delima-win\n\
+Terminal=false\n\
+Categories=System;Utility;\n\
+StartupNotify=true\n",
+        desktop_text(&name),
+        desktop_text(&name),
+        exec
+    )
+}
+
+/// Writes `.local/share/applications/delima-win-<slug>.desktop` for `profile`.
+pub fn write_desktop_shortcut(home: &Path, profile: &LaunchProfile) -> Result<PathBuf, String> {
+    let path = desktop_shortcut_path(home, profile);
+    atomic_write(&path, desktop_shortcut_contents(profile).as_bytes())?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "delima-win-runner-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("fixture root");
+            Self { root }
+        }
+
+        fn paths(&self) -> WinPaths {
+            let root = self.root.join("data/delima-win");
+            WinPaths {
+                prefixes: root.join("prefixes"),
+                config: root.join("config.conf"),
+                root,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn probe_with_wine_and_proton() -> WinProbe {
+        WinProbe {
+            wine: Some(PathBuf::from("/usr/bin/wine")),
+            wine64: Some(PathBuf::from("/usr/bin/wine64")),
+            winetricks: Some(PathBuf::from("/usr/bin/winetricks")),
+            protontricks: None,
+            proton_builds: vec![ProtonBuild {
+                name: "GE-Proton9-20".to_string(),
+                path: PathBuf::from("/opt/proton/GE-Proton9-20"),
+            }],
+        }
+    }
+
+    #[test]
+    fn detects_and_resolves_wine_and_proton_runners() {
+        let probe = probe_with_wine_and_proton();
+        let runners = detected_runners(&probe);
+        let ids: Vec<&str> = runners.iter().map(|runner| runner.id.as_str()).collect();
+        assert_eq!(ids, ["wine", "wine64", "proton:GE-Proton9-20"]);
+        assert_eq!(default_runner_id(&probe).as_deref(), Some("wine"));
+        assert!(matches!(
+            resolve_runner(&probe, "wine").unwrap().kind,
+            RunnerKind::Wine
+        ));
+        let proton = resolve_runner(&probe, "proton:GE-Proton9-20").unwrap();
+        assert_eq!(proton.label, "Proton: GE-Proton9-20");
+        assert!(matches!(
+            proton.kind,
+            RunnerKind::Proton { launcher, .. } if launcher == PathBuf::from("/opt/proton/GE-Proton9-20/Proton")
+        ));
+        assert!(resolve_runner(&probe, "proton:missing").is_none());
+        assert!(default_runner_id(&WinProbe::default()).is_none());
+    }
+
+    #[test]
+    fn profile_config_round_trips_and_ignores_invalid_records() {
+        let fixture = Fixture::new("config");
+        let paths = fixture.paths();
+        let app = fixture.root.join("My Game.exe");
+        let mut profile = LaunchProfile::new(&app, "proton:GE-Proton9-20", "games");
+        profile.name = "My Game".to_string();
+        profile.toggles.wineesync = true;
+        profile.toggles.proton_enable_nvapi = true;
+        profile.args = vec!["--fullscreen".to_string(), "hello world".to_string()];
+        let mut config = WinConfig::default();
+        config.upsert(profile.clone());
+        save_config(&paths.config, &config).unwrap();
+
+        let loaded = load_config(&paths.config);
+        assert_eq!(loaded.profile(&app), Some(&profile));
+        assert_eq!(loaded, config);
+
+        // Malformed / invalid-prefix lines are ignored, valid ones still load.
+        let malformed = "# comment\nprofile=bad\nprofile=zz|zm9v|cnVubmVy|Li4=|wineesync|\n";
+        assert_eq!(parse_config(malformed), WinConfig::default());
+
+        assert!(config.remove(&app));
+        assert!(config.profiles.is_empty());
+        assert_eq!(load_config(&paths.config).profiles.len(), 1);
+        save_config(&paths.config, &config).unwrap();
+        assert!(load_config(&paths.config).profiles.is_empty());
+        // Atomic saves leave no temporary siblings behind.
+        let leftovers: Vec<_> = fs::read_dir(paths.config.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn builds_wine_and_proton_launch_commands() {
+        let fixture = Fixture::new("commands");
+        let paths = fixture.paths();
+        let probe = probe_with_wine_and_proton();
+        let app = fixture.root.join("game.exe");
+        fs::write(&app, b"MZ").unwrap();
+        let home = Path::new("/home/tester");
+
+        let mut wine_profile = LaunchProfile::new(&app, "wine", "play");
+        wine_profile.toggles.wineesync = true;
+        wine_profile.args = vec!["-windowed".to_string()];
+        let command = build_launch_command(&wine_profile, &probe, &paths, Some(home)).unwrap();
+        assert_eq!(command.program, "env");
+        let display = command.display();
+        assert!(display.contains(&format!("WINEPREFIX={}", paths.prefixes.join("play").display())));
+        assert!(display.contains("WINEESYNC=1"));
+        assert!(display.contains("/usr/bin/wine"));
+        assert!(display.contains(&app.to_string_lossy().to_string()));
+        assert!(display.contains("-windowed"));
+
+        // Property toggles emit PROTON_* environment variables.
+        let mut msi = LaunchProfile::new(&fixture.root.join("setup.msi"), "wine", "setup");
+        msi.toggles.winefsync = true;
+        let msi_command = build_launch_command(&msi, &probe, &paths, Some(home)).unwrap();
+        let msi_display = msi_command.display();
+        assert!(msi_display.contains("WINEFSYNC=1"));
+        assert!(msi_display.contains("msiexec /i"));
+        assert!(msi_display.contains("setup.msi"));
+
+        let mut proton_profile =
+            LaunchProfile::new(&app, "proton:GE-Proton9-20", "steamified");
+        proton_profile.toggles.proton_enable_nvapi = true;
+        let proton_command =
+            build_launch_command(&proton_profile, &probe, &paths, Some(home)).unwrap();
+        let proton_display = proton_command.display();
+        assert!(proton_display.contains(&format!(
+            "STEAM_COMPAT_DATA_PATH={}",
+            paths.prefixes.join("steamified").display()
+        )));
+        assert!(proton_display.contains("STEAM_COMPAT_CLIENT_INSTALL_PATH=/home/tester/.steam/steam"));
+        assert!(proton_display.contains("PROTON_ENABLE_NVAPI=1"));
+        assert!(proton_display.contains("/opt/proton/GE-Proton9-20/Proton run"));
+        assert!(proton_display.contains(&app.to_string_lossy().to_string()));
+
+        let missing_runner = LaunchProfile::new(&app, "wine", "play");
+        let mut missing_probe = probe_with_wine_and_proton();
+        missing_probe.wine = None;
+        assert!(build_launch_command(&missing_runner, &missing_probe, &paths, Some(home)).is_err());
+        let bad_prefix = LaunchProfile::new(&app, "wine", "../escape");
+        assert!(build_launch_command(&bad_prefix, &probe, &paths, Some(home)).is_err());
+    }
+
+    #[test]
+    fn mocked_launch_never_spawns_the_runner_binary() {
+        let fixture = Fixture::new("mock-launch");
+        let paths = fixture.paths();
+        let app = fixture.root.join("game.exe");
+        fs::write(&app, b"MZ").unwrap();
+        let probe = WinProbe {
+            wine: Some(PathBuf::from("/definitely/not/installed/wine")),
+            ..WinProbe::default()
+        };
+        let profile = LaunchProfile::new(&app, "wine", "mock");
+        let outcome = launch_profile(&profile, &probe, &paths, None, true).unwrap();
+        let LaunchOutcome::Mocked { command } = outcome else {
+            panic!("mocked launch must not spawn a process");
+        };
+        assert!(command.contains("/definitely/not/installed/wine"));
+        assert!(command.contains("WINEPREFIX="));
+    }
+
+    #[test]
+    fn desktop_shortcut_generation_quotes_paths_and_uses_slug() {
+        let fixture = Fixture::new("shortcut");
+        let home = fixture.root.join("home");
+        let app = fixture.root.join("My Game!.exe");
+        let mut profile = LaunchProfile::new(&app, "proton:GE-Proton9-20", "games");
+        profile.name = "My Game!".to_string();
+        let path = desktop_shortcut_path(&home, &profile);
+        assert_eq!(
+            path,
+            home.join(".local/share/applications/delima-win-my-game.desktop")
+        );
+        let contents = desktop_shortcut_contents(&profile);
+        for needle in [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=My Game!",
+            "Icon=delima-win",
+            "Terminal=false",
+            "Categories=System;Utility;",
+            "Exec=delima-win --prefix games --runner proton:GE-Proton9-20",
+        ] {
+            assert!(contents.contains(needle), "missing {needle:?} in:\n{contents}");
+        }
+        assert!(contents.contains("My Game!.exe"));
+        let written = write_desktop_shortcut(&home, &profile).unwrap();
+        assert_eq!(written, path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+
+        // Spaces force Exec quoting.
+        let spaced = LaunchProfile::new(&fixture.root.join("My Game.exe"), "wine", "my prefix");
+        let spaced_exec = desktop_shortcut_contents(&spaced);
+        assert!(spaced_exec.contains("\"my prefix\""));
+        assert!(spaced_exec.contains("\"/"));
+    }
+
+    #[test]
+    fn arguments_round_trip_quotes_and_reject_unclosed_quotes() {
+        let parsed = parse_arguments("--fullscreen \"hello world\" 'x y' escaped\\ space").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "--fullscreen".to_string(),
+                "hello world".to_string(),
+                "x y".to_string(),
+                "escaped space".to_string(),
+            ]
+        );
+        let formatted = format_arguments(&parsed);
+        assert_eq!(parse_arguments(&formatted).unwrap(), parsed);
+        assert!(parse_arguments("\"unterminated").is_err());
+    }
+
+    #[test]
+    fn prefix_names_are_validated_created_and_listed() {
+        let fixture = Fixture::new("prefixes");
+        let paths = fixture.paths();
+        for invalid in ["", ".", "..", "a/b", "a\\b", "bad\0name", "line\nbreak"] {
+            assert!(!valid_prefix_name(invalid), "{invalid:?}");
+        }
+        let created = ensure_prefix(&paths, "game").unwrap();
+        assert_eq!(created, paths.prefixes.join("game"));
+        assert!(created.is_dir());
+        assert_eq!(list_prefixes(&paths), vec!["game".to_string()]);
+        let mut config = WinConfig::default();
+        let app = fixture.root.join("other.exe");
+        let mut profile = LaunchProfile::new(&app, "wine", "work");
+        profile.prefix = "work".to_string();
+        config.upsert(profile);
+        assert_eq!(
+            known_prefixes(&paths, &config),
+            vec!["game".to_string(), "work".to_string()]
+        );
+        assert!(ensure_prefix(&paths, "../escape").is_err());
+    }
+
+    #[test]
+    fn slug_and_app_name_handle_odd_names() {
+        assert_eq!(slugify("My Game! 2026"), "my-game-2026");
+        assert_eq!(slugify("!!!"), "app");
+        assert_eq!(app_name(Path::new("/tmp/Hello.exe")), "Hello");
+        assert_eq!(suggested_prefix(Path::new("/tmp/Win App.exe")), "win-app");
+        assert!(is_exe_path(Path::new("/tmp/A.EXE")));
+        assert!(is_msi_path(Path::new("/tmp/A.msi")));
+        assert!(is_supported_windows_app(Path::new("/tmp/A.Msi")));
+        assert!(!is_supported_windows_app(Path::new("/tmp/A.zip")));
+    }
+}

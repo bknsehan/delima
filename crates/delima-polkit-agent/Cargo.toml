@@ -1,0 +1,23 @@
+[package]
+name = "delima-polkit-agent"
+description = "DELIMA PolicyKit authentication agent (Tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_polkit_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-polkit-agent"
+path = "src/main.rs"
+
+[dependencies]
+tupai = { path = "../tupai" }
+gtk.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "delima-shell"
+description = "DELIMA desktop shell: preview compositor for the Tupai design system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tupai = { path = "../tupai" }
+delima-greeter = { path = "../delima-greeter" }
+delima-ipc = { path = "../delima-ipc" }
+delima-native-capture = { path = "../delima-native-capture" }
+delima_gst_ffi = { path = "../delima-gst-ffi" }
+delima-system = { path = "../delima-system" }
+gtk.workspace = true
+
+[features]
+default = []
+# Native wlr-layer-shell mounting. Requires the gtk4-layer-shell system library.
+layer-shell = ["dep:gtk4-layer-shell"]
+
+[dependencies.gtk4-layer-shell]
+version = "0.9"
+optional = true
+
+[lints]
+workspace = true

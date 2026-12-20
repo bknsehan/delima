@@ -1,0 +1,256 @@
+/* delima-calendar stylesheet.
+ *
+ * Built from Tupai `@cr_*` tokens so light/dark, accent and surface-mode
+ * changes repaint the calendar without a second palette.
+ */
+
+.cal-header-label {
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: @cr_text_muted;
+}
+
+.cal-month-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.cal-weekday {
+  font-size: 11px;
+  font-weight: 700;
+  color: @cr_text_muted;
+  padding: 0 0 2px 0;
+}
+
+button.cal-day-cell {
+  padding: 4px 5px;
+  min-height: 58px;
+  background-color: @cr_bg;
+  background-image: none;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+  box-shadow: none;
+  color: @cr_text;
+  transition: none;
+}
+
+button.cal-day-cell:hover {
+  background-color: @cr_hover;
+  border-color: @cr_border_strong;
+}
+
+button.cal-day-cell:active {
+  background-color: @cr_active;
+}
+
+button.cal-day-cell.cal-day-outside {
+  background-color: transparent;
+  border-color: alpha(@cr_border, 0.45);
+}
+
+button.cal-day-cell.cal-day-outside .cal-day-number {
+  color: @cr_text_muted;
+  opacity: 0.65;
+}
+
+button.cal-day-cell.cal-day-selected {
+  border: 2px solid @cr_accent;
+  background-color: @cr_accent_soft;
+}
+
+.cal-day-number {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+button.cal-day-cell.cal-day-today .cal-day-number {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+.cal-event-pill {
+  padding: 1px 4px;
+  border-left: 2px solid @cr_accent;
+  border-radius: 3px;
+  background-color: @cr_accent_soft;
+  color: @cr_text;
+  font-size: 10px;
+}
+
+.cal-more-label {
+  padding: 0 4px;
+  font-size: 9px;
+  color: @cr_text_muted;
+}
+
+.cal-section-label {
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: @cr_text_muted;
+}
+
+.cal-mini-month-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+button.cal-nav-button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+button.cal-mini-nav {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.cal-mini-weekday {
+  font-size: 9px;
+  font-weight: 700;
+  color: @cr_text_muted;
+}
+
+button.cal-mini-day {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  box-shadow: none;
+  color: @cr_text;
+  font-size: 10px;
+  transition: none;
+}
+
+button.cal-mini-day:hover {
+  background-color: @cr_hover;
+}
+
+button.cal-mini-day.cal-mini-outside {
+  color: @cr_text_muted;
+  opacity: 0.55;
+}
+
+button.cal-mini-day.cal-mini-selected {
+  background-color: @cr_accent_soft;
+  border-color: @cr_accent;
+  color: @cr_accent;
+  font-weight: 700;
+}
+
+button.cal-mini-day.cal-mini-today {
+  background-color: @cr_accent;
+  border-color: @cr_accent;
+  color: @cr_on_accent;
+  font-weight: 700;
+}
+
+button.cal-sidebar-action {
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.cal-inspector-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.cal-inspector-subtitle {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.cal-event-row {
+  padding: 8px;
+  background-color: @cr_bg;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+}
+
+.cal-event-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.cal-event-meta {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.cal-event-notes {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+button.cal-row-button {
+  min-height: 18px;
+  min-width: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.cal-empty-label {
+  padding: 14px 4px;
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.cal-agenda-date {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: @cr_accent;
+}
+
+.cal-status {
+  padding: 0 4px 2px 4px;
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.cal-status-error {
+  color: @cr_destructive;
+  font-weight: 600;
+}
+
+.cal-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: @cr_text_muted;
+}
+
+.cal-dialog-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: @cr_destructive;
+}
+
+.cal-notes-view {
+  font-size: 12px;
+  background-color: @cr_bg;
+  color: @cr_text;
+}

@@ -1,0 +1,20 @@
+[package]
+name = "delima_gst_ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "Minimal safe GStreamer/VA-API FFI shim for native DMA-BUF recording (unsafe FFI lives only here)"
+publish = false
+
+# Excluded from the DELIMA workspace: the workspace forbids `unsafe_code`,
+# and this crate is the single FFI boundary for the native GStreamer
+# DMA-BUF -> VA-API encoder path. It does not inherit the root workspace lints.
+[lib]
+name = "delima_gst_ffi"
+path = "src/lib.rs"
+
+[dependencies]
+
+[build-dependencies]
+pkg-config = "0.3"

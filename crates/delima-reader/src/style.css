@@ -1,0 +1,162 @@
+/* delima-reader stylesheet.
+ *
+ * Built entirely from Tupai `@cr_*` tokens so light/dark, accent and
+ * surface-mode changes repaint Reader's chrome without a second palette.
+ */
+
+.tupai-surface {
+  background-color: @cr_bg;
+}
+
+.reader-header-button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.reader-header-button.reader-tool-active {
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+}
+
+.reader-tool-separator {
+  min-width: 1px;
+  margin: 6px 3px;
+  background-color: @cr_border;
+}
+
+.reader-page-entry {
+  min-width: 42px;
+  padding: 2px 4px;
+}
+
+.reader-page-total {
+  font-size: 12px;
+  color: @cr_text_muted;
+  margin-right: 2px;
+}
+
+.reader-empty-page {
+  background-color: @cr_bg;
+}
+
+.reader-empty-icon {
+  color: @cr_text_muted;
+}
+
+.reader-empty-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.reader-empty-subtitle {
+  font-size: 13px;
+  color: @cr_text_muted;
+}
+
+.reader-recent-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.reader-recent-row:hover {
+  background-color: @cr_accent_soft;
+}
+
+.reader-recent-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.reader-recent-dir {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.reader-search-bar {
+  padding: 6px 12px;
+  background-color: @cr_surface;
+  border-bottom: 1px solid @cr_border;
+}
+
+.reader-search-status {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.reader-search-error {
+  color: @cr_error;
+  font-weight: 600;
+}
+
+.reader-scroll {
+  background-color: @cr_bg;
+}
+
+.reader-page-wrap {
+  background-color: @cr_bg;
+}
+
+.reader-page-canvas {
+  background-color: @cr_surface;
+}
+
+.reader-status {
+  padding: 6px 12px;
+  background-color: @cr_surface;
+  border-top: 1px solid @cr_border;
+}
+
+.reader-status-label {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.reader-status-error {
+  color: @cr_error;
+  font-weight: 600;
+}
+
+.reader-sidebar-info {
+  padding: 10px 10px 12px 10px;
+  border-top: 1px solid @cr_border;
+}
+
+.reader-info-line {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.reader-info-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.reader-page-list {
+  background-color: transparent;
+}
+
+.reader-page-row {
+  padding: 6px 10px;
+  border-radius: 5px;
+}
+
+.reader-page-row label {
+  font-size: 12px;
+  color: @cr_text;
+}
+
+.reader-text-page {
+  background-color: @cr_bg;
+}
+
+.reader-text-view {
+  font-family: monospace;
+  font-size: 13px;
+  color: @cr_text;
+  background-color: @cr_surface;
+}

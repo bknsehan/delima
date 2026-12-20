@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=DELIMA
+Comment=DELIMA Desktop Environment
+Exec=delima-session
+Type=Application
+DesktopNames=delima

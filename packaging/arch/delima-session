@@ -1,0 +1,451 @@
+#!/bin/sh
+# DELIMA session launcher.
+#
+# Sets the session identity that `xdg-desktop-portal` matches against
+# `delima.portal` (`UseIn=delima;`) and `delima-portals.conf`, starts the
+# headless keyring service, then hands over to the compositor. The compositor
+# launches the shell and `delima-polkit-agent` once `WAYLAND_DISPLAY` exists.
+#
+# Extra arguments are forwarded to `delima-compositor`, e.g.
+#   delima-session --wallpaper ~/Pictures/forest.jpg
+
+set -u
+
+# The portal configuration is keyed on these: without them the GTK portal
+# answers every interface and the DELIMA settings backend never activates.
+XDG_CURRENT_DESKTOP=delima
+XDG_SESSION_DESKTOP=delima
+XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE
+
+# Push the session identity into the D-Bus/systemd user activation environment
+# before anything can D-Bus-activate xdg-desktop-portal. Without these variables
+# the portal frontend cannot match `delima.portal` (`UseIn=delima;`) and falls
+# back to the GTK portal, which exposes no ScreenCast interface.
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd \
+        XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
+        >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user import-environment \
+        XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
+        >/dev/null 2>&1 || true
+fi
+
+# Portal restarts are deferred to the compositor: it publishes the full
+# activation environment (including WAYLAND_DISPLAY and DISPLAY) only after the
+# Wayland and capture sockets are listening.
+
+# Whether a name is already owned on the session bus.
+bus_has_name() {
+    if command -v busctl >/dev/null 2>&1; then
+        busctl --user --no-pager list 2>/dev/null | grep -q "$1" && return 0
+        return 1
+    fi
+    if command -v dbus-send >/dev/null 2>&1; then
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+            /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+            string:"$1" 2>/dev/null | grep -q 'boolean true' && return 0
+    fi
+    return 1
+}
+
+# Secret service: DELIMA Keyring owns `org.freedesktop.secrets`. Started locked
+# when the session bus has no owner yet; PAM unlocks it through the per-user
+# control socket (or the prompt dialog unlocks on demand). Never blocks login.
+start_keyring() {
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+        if [ -S "$runtime_dir/bus" ]; then
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+            export DBUS_SESSION_BUS_ADDRESS
+        fi
+    fi
+    bus_has_name org.freedesktop.secrets && return 0
+    command -v delima-keyringd >/dev/null 2>&1 || return 0
+
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    control_socket="${DELIMA_KEYRING_PAM_SOCKET:-$runtime_dir/delima-keyring/control.sock}"
+    # A live daemon from PAM owns the socket; a stale socket is replaced by
+    # delima-keyringd itself. Any failure leaves secrets locked, not login.
+    delima-keyringd --production --start-locked --init-if-missing \
+        --control-socket "$control_socket" \
+        --prompt-cmd delima-keyring-prompt >/dev/null 2>&1 &
+    return 0
+}
+
+# Reads the first non-empty desktop ID for `want` from one section of a
+# mimeapps file.
+ini_first_id() {
+    [ -f "$1" ] || return 0
+    awk -v section_name="$2" -v want="$3" '
+        function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+        function section_of(line, text) {
+            text = trim(line)
+            if (text ~ /^\[.*\]$/) {
+                text = substr(text, 2, length(text) - 2)
+                return tolower(trim(text))
+            }
+            return ""
+        }
+        BEGIN { active = "" }
+        {
+            found_section = section_of($0)
+            if (found_section != "") {
+                active = found_section
+                next
+            }
+            if (active != tolower(section_name)) next
+            if ($0 ~ /^[[:space:]]*[#;]/ || index($0, "=") == 0) next
+            line = $0
+            key = line
+            sub(/=.*/, "", key)
+            if (tolower(trim(key)) != tolower(want)) next
+            value = line
+            sub(/^[^=]*=/, "", value)
+            n = split(value, ids, ";")
+            for (i = 1; i <= n; i++) {
+                id = trim(ids[i])
+                if (id != "") {
+                    print id
+                    exit
+                }
+            }
+        }
+    ' "$1"
+}
+
+ini_has_key() {
+    [ -f "$1" ] || return 1
+    awk -v section_name="$2" -v want="$3" '
+        function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+        function section_of(line, text) {
+            text = trim(line)
+            if (text ~ /^\[.*\]$/) {
+                text = substr(text, 2, length(text) - 2)
+                return tolower(trim(text))
+            }
+            return ""
+        }
+        BEGIN { active = ""; found = 0 }
+        {
+            found_section = section_of($0)
+            if (found_section != "") {
+                active = found_section
+                next
+            }
+            if (active != tolower(section_name)) next
+            if ($0 ~ /^[[:space:]]*[#;]/ || index($0, "=") == 0) next
+            key = $0
+            sub(/=.*/, "", key)
+            if (tolower(trim(key)) == tolower(want)) {
+                found = 1
+                exit
+            }
+        }
+        END { exit found ? 0 : 1 }
+    ' "$1"
+}
+
+# Sets one key in [Default Applications], preserving comments, sections and
+# unrelated keys.
+set_mimeapps_default() {
+    file="$1"
+    key="$2"
+    value="$3"
+    tmp="$file.delima-seed.$$"
+    if [ ! -f "$file" ]; then
+        printf '[Default Applications]\n%s=%s\n' "$key" "$value" > "$file"
+        return 0
+    fi
+    if ini_has_key "$file" "Default Applications" "$key"; then
+        if awk -v section_name="Default Applications" -v want="$key" -v value="$value" '
+            function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+            function section_of(line, text) {
+                text = trim(line)
+                if (text ~ /^\[.*\]$/) {
+                    text = substr(text, 2, length(text) - 2)
+                    return tolower(trim(text))
+                }
+                return ""
+            }
+            BEGIN { active = ""; done = 0 }
+            {
+                found_section = section_of($0)
+                if (found_section != "") {
+                    active = found_section
+                    print
+                    next
+                }
+                if (!done && active == tolower(section_name) && $0 !~ /^[[:space:]]*[#;]/ && index($0, "=") > 0) {
+                    line = $0
+                    key = line
+                    sub(/=.*/, "", key)
+                    if (tolower(trim(key)) == tolower(want)) {
+                        prefix = line
+                        sub(/=.*/, "", prefix)
+                        print prefix "=" value
+                        done = 1
+                        next
+                    }
+                }
+                print
+            }
+        ' "$file" > "$tmp"; then
+            mv "$tmp" "$file" || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    else
+        if awk -v key="$key" -v value="$value" '
+            function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+            function section_of(line, text) {
+                text = trim(line)
+                if (text ~ /^\[.*\]$/) {
+                    text = substr(text, 2, length(text) - 2)
+                    return tolower(trim(text))
+                }
+                return ""
+            }
+            BEGIN { exists = 0; inserted = 0 }
+            {
+                found_section = section_of($0)
+                if (found_section != "") {
+                    if (found_section == "default applications" && !exists) exists = 1
+                    print
+                    if (found_section == "default applications" && !inserted) {
+                        print key "=" value
+                        inserted = 1
+                    }
+                    next
+                }
+                print
+            }
+            END {
+                if (!exists) {
+                    print ""
+                    print "[Default Applications]"
+                    print key "=" value
+                }
+            }
+        ' "$file" > "$tmp"; then
+            mv "$tmp" "$file" || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+}
+
+# The default GIO will use for a directory: a scoped default wins, then the
+# generic default, then generic Added Associations.
+mimeapps_directory_choice() {
+    id=$(ini_first_id "$1" "Default Applications" "inode/directory")
+    if [ -z "$id" ]; then
+        id=$(ini_first_id "$1" "Added Associations" "inode/directory")
+    fi
+    printf '%s\n' "$id"
+}
+
+# Remove only legacy generic associations that can be identified as
+# DELIMA-generated. Older DELIMA seeded both inode/directory and
+# x-scheme-handler/file defaults, and prepended its ID to Added Associations.
+# A legacy generic file:// handler is never supported now, so it is removed;
+# inode/directory is removed only when paired with it. A lone generic directory
+# default, a multi-entry list, a legacy ID later in an Added Associations list,
+# and every unrelated association are preserved.
+clean_legacy_file_manager_entries() {
+    [ -f "$1" ] || return 0
+    tmp="$1.delima-clean.$$"
+    legacy_pair=$(awk '
+        function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+        function section_of(line, text) {
+            text = trim(line)
+            if (text ~ /^\[.*\]$/) {
+                text = substr(text, 2, length(text) - 2)
+                return tolower(trim(text))
+            }
+            return ""
+        }
+        function legacy(id) { return id == "delima-files.desktop" || id == "cherry-files.desktop" }
+        function single_legacy(value,   n, i, id, count, only) {
+            n = split(value, ids, ";")
+            count = 0
+            only = ""
+            for (i = 1; i <= n; i++) {
+                id = trim(ids[i])
+                if (id != "") {
+                    count++
+                    only = id
+                }
+            }
+            return count == 1 && legacy(only)
+        }
+        BEGIN { active = ""; dir_seen = 0; file_seen = 0; dir_ok = 0; file_ok = 0 }
+        {
+            found_section = section_of($0)
+            if (found_section != "") { active = found_section; next }
+            if (active != "default applications") next
+            if ($0 ~ /^[[:space:]]*[#;]/ || index($0, "=") == 0) next
+            line = $0
+            key = line
+            sub(/=.*/, "", key)
+            key = tolower(trim(key))
+            value = line
+            sub(/^[^=]*=/, "", value)
+            if (key == "inode/directory" && !dir_seen) {
+                dir_seen = 1
+                dir_ok = single_legacy(value)
+            } else if (key == "x-scheme-handler/file" && !file_seen) {
+                file_seen = 1
+                file_ok = single_legacy(value)
+            }
+        }
+        END { print (dir_seen && file_seen && dir_ok && file_ok) ? "1" : "0" }
+    ' "$1")
+    if awk -v legacy_pair="$legacy_pair" '
+        function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+        function section_of(line, text) {
+            text = trim(line)
+            if (text ~ /^\[.*\]$/) {
+                text = substr(text, 2, length(text) - 2)
+                return tolower(trim(text))
+            }
+            return ""
+        }
+        function legacy(id) { return id == "delima-files.desktop" || id == "cherry-files.desktop" }
+        function single_legacy(value,   n, i, id, count, only) {
+            n = split(value, ids, ";")
+            count = 0
+            only = ""
+            for (i = 1; i <= n; i++) {
+                id = trim(ids[i])
+                if (id != "") {
+                    count++
+                    only = id
+                }
+            }
+            return count == 1 && legacy(only)
+        }
+        BEGIN { active = "" }
+        {
+            found_section = section_of($0)
+            if (found_section != "") {
+                active = found_section
+                print
+                next
+            }
+            if ($0 ~ /^[[:space:]]*[#;]/ || index($0, "=") == 0) {
+                print
+                next
+            }
+            line = $0
+            key = line
+            sub(/=.*/, "", key)
+            key_trimmed = tolower(trim(key))
+            if (key_trimmed != "inode/directory" && key_trimmed != "x-scheme-handler/file") {
+                print
+                next
+            }
+            value = line
+            sub(/^[^=]*=/, "", value)
+            if (active == "default applications") {
+                if (key_trimmed == "x-scheme-handler/file" && single_legacy(value)) next
+                if (key_trimmed == "inode/directory" && legacy_pair == "1" && single_legacy(value)) next
+                print
+                next
+            }
+            if (active == "added associations") {
+                n = split(value, ids, ";")
+                leading = 1
+                changed = 0
+                kept = ""
+                for (i = 1; i <= n; i++) {
+                    id = trim(ids[i])
+                    if (id == "") continue
+                    if (leading && legacy(id)) {
+                        changed = 1
+                        continue
+                    }
+                    leading = 0
+                    kept = kept id ";"
+                }
+                if (changed) {
+                    if (kept != "") {
+                        prefix = line
+                        sub(/=.*/, "", prefix)
+                        print prefix "=" kept
+                    }
+                    next
+                }
+            }
+            print
+        }
+    ' "$1" > "$tmp"; then
+        if ! cmp -s "$1" "$tmp"; then
+            mv "$tmp" "$1" || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    else
+        rm -f "$tmp"
+    fi
+}
+
+# Seed first-run default application choices without overwriting explicit user
+# selections. DELIMA Files is the session fallback for directories only when
+# neither delima-mimeapps.list nor the generic mimeapps.list provides a
+# choice; explicit generic and DELIMA-specific defaults are preserved.
+# DELIMA Terminal is the fallback terminal, and DELIMA-native consumers read
+# default-apps.conf.
+seed_default_apps() {
+    [ -n "${HOME:-}" ] || return 0
+    config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    mkdir -p "$config_home" "$config_home/delima" 2>/dev/null || return 0
+
+    mimeapps="$config_home/delima-mimeapps.list"
+    shared="$config_home/mimeapps.list"
+
+    # Clean legacy generated entries first so they neither masquerade as an
+    # explicit choice nor leave a generic file:// handler behind.
+    clean_legacy_file_manager_entries "$shared"
+
+    scoped_choice=$(ini_first_id "$mimeapps" "Default Applications" "inode/directory")
+    generic_choice=$(mimeapps_directory_choice "$shared")
+    if [ -n "$scoped_choice" ]; then
+        effective_file_manager="$scoped_choice"
+    elif [ -n "$generic_choice" ]; then
+        effective_file_manager="$generic_choice"
+    else
+        effective_file_manager="delima-files.desktop"
+        set_mimeapps_default "$mimeapps" "inode/directory" "$effective_file_manager"
+    fi
+
+    if [ ! -e "$config_home/xdg-terminals.list" ]; then
+        printf 'delima-terminal.desktop\n' > "$config_home/xdg-terminals.list"
+    fi
+
+    default_apps="$config_home/delima/default-apps.conf"
+    if [ ! -e "$default_apps" ]; then
+        printf 'file_manager=%s\nterminal=delima-terminal.desktop\n' "$effective_file_manager" > "$default_apps"
+    fi
+}
+
+if [ -z "${TERMINAL:-}" ]; then
+    TERMINAL=delima-terminal
+    export TERMINAL
+fi
+
+start_keyring
+migrate=/usr/lib/delima/migrate-cherry
+if [ ! -x "$migrate" ]; then
+    migrate="$(dirname -- "$0")/delima-migrate-cherry"
+fi
+if [ -x "$migrate" ] && ! "$migrate"; then
+    printf '%s\n' 'DELIMA: Could not import CHERRY settings. See the migration error above.' >&2
+    exit 1
+fi
+command -v delima-gtk-unity >/dev/null 2>&1 && delima-gtk-unity sync >/dev/null 2>&1 || true
+seed_default_apps
+
+exec delima-compositor --with-shell "$@"

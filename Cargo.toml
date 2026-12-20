@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+exclude = [
+  "crates/delima-keyring/pam",
+  "crates/delima-gtk-unity/pw-buffer-ffi",
+  "crates/delima-gst-ffi",
+]
+members = [
+  "crates/delima-ipc",
+  "crates/delima-native-capture",
+  "crates/delima-system",
+  "crates/tupai",
+  "crates/tupai-showcase",
+  "crates/delima-compositor",
+  "crates/delima-shell",
+  "crates/delima-settings",
+  "crates/delima-files",
+  "crates/delima-system-monitor",
+  "crates/delima-viewer",
+  "crates/delima-archive",
+  "crates/delima-terminal",
+  "crates/delima-gtk-unity",
+  "crates/delima-greeter",
+  "crates/delima-notes",
+  "crates/delima-paint",
+  "crates/delima-polkit-agent",
+  "crates/delima-keyring",
+  "crates/delima-calc",
+  "crates/delima-media",
+  "crates/delima-reader",
+  "crates/delima-calendar",
+  "crates/delima-crash-reporter",
+  "crates/delima-win",
+  "crates/delima-xembed-sni",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bknsehan/delima"
+
+[workspace.dependencies]
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_20"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

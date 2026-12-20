@@ -1,0 +1,210 @@
+/* Delima Archive Manager styles, scoped under `.archive-*` classes and using
+ * Tupai `@cr_*` palette tokens so light/dark, accent and surface modes follow
+ * the desktop automatically. */
+
+.archive-root {
+  background-color: @cr_content;
+  color: @cr_text;
+}
+
+.archive-toolbar {
+  padding: 8px 12px;
+  background-color: @cr_chrome;
+  border-bottom: 1px solid @cr_border;
+}
+
+.archive-toolbar button.archive-tool {
+  min-height: 26px;
+  padding: 4px 11px;
+}
+
+.archive-toolbar button.archive-tool:disabled {
+  color: @cr_text_muted;
+  background-color: transparent;
+  border-color: transparent;
+}
+
+.archive-toolbar separator {
+  background-color: @cr_border;
+  min-width: 1px;
+}
+
+.archive-breadcrumb-bar {
+  padding: 5px 10px;
+  background-color: @cr_surface;
+  border-bottom: 1px solid @cr_border;
+}
+
+.archive-crumb-scroller {
+  background-color: transparent;
+}
+
+.archive-search {
+  min-height: 26px;
+  font-size: 12px;
+}
+
+.archive-crumb {
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-color: transparent;
+  background-color: transparent;
+  color: @cr_text_muted;
+}
+
+.archive-crumb:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.archive-crumb.archive-crumb-current {
+  color: @cr_text;
+  font-weight: bold;
+}
+
+.archive-crumb-sep {
+  color: @cr_text_muted;
+  font-size: 12px;
+  margin: 0 1px;
+}
+
+.archive-columns {
+  background-color: @cr_surface;
+  border-bottom: 1px solid @cr_border;
+  padding: 0 4px;
+}
+
+button.archive-col-button {
+  min-height: 24px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  color: @cr_text_muted;
+  font-size: 12px;
+  font-weight: bold;
+}
+
+button.archive-col-button:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+button.archive-col-button.archive-col-active {
+  color: @cr_text;
+}
+
+scrolledwindow.archive-list-scroller {
+  background-color: @cr_content;
+}
+
+list.archive-list {
+  background-color: @cr_content;
+}
+
+list.archive-list > row {
+  padding: 0;
+  border-bottom: 1px solid alpha(@cr_border, 0.45);
+  background-color: transparent;
+}
+
+list.archive-list > row:hover {
+  background-color: @cr_hover;
+}
+
+list.archive-list > row:selected {
+  background-color: @cr_accent_soft;
+  color: @cr_text;
+}
+
+list.archive-list > row:selected .archive-cell {
+  color: @cr_text;
+}
+
+.archive-row-grid {
+  padding: 5px 12px;
+}
+
+.archive-name {
+  font-size: 13px;
+}
+
+.archive-path-subtitle {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.archive-cell {
+  font-size: 12px;
+}
+
+.archive-meta {
+  color: @cr_text_muted;
+}
+
+.archive-lock {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: alpha(@cr_destructive, 0.16);
+  color: @cr_destructive;
+}
+
+.archive-empty {
+  color: @cr_text_muted;
+  padding: 24px;
+}
+
+.archive-welcome {
+  padding: 24px;
+}
+
+.archive-welcome-card {
+  padding: 24px 28px;
+}
+
+.archive-welcome-icon {
+  color: @cr_accent;
+}
+
+.archive-recent-button {
+  padding: 7px 10px;
+  border-radius: 5px;
+}
+
+.archive-statusbar {
+  padding: 5px 12px;
+  background-color: @cr_chrome;
+  border-top: 1px solid @cr_border;
+}
+
+.archive-status-label {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.archive-selection-label {
+  font-size: 12px;
+  color: @cr_text;
+  font-weight: bold;
+}
+
+.archive-busy-label {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.archive-toast {
+  margin: 14px;
+  padding: 8px 14px;
+  background-color: @cr_chrome;
+  border: 1px solid @cr_border_strong;
+  border-radius: 6px;
+}
+
+.archive-toast-label {
+  font-size: 12px;
+  color: @cr_text;
+}
+

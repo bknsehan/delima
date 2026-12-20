@@ -1,0 +1,10 @@
+[Unit]
+Description=DELIMA XDG Desktop Portal Backend
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.delima
+Environment="GDK_DEBUG=no-portals"
+ExecStart=/usr/lib/xdg-desktop-portal-delima
+Slice=session.slice

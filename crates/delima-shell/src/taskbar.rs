@@ -1,0 +1,989 @@
+//! Taskbar model: pinned launchers plus the windows that are really running.
+//!
+//! The compositor owns window state; this module only turns its snapshot into
+//! taskbar slots and decides what a click means. Keeping that decision pure is
+//! what makes the Windows taskbar rules (click to focus, click again to
+//! minimize, launch when nothing runs) unit-testable without a display server.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use delima_ipc::WindowGeometry;
+
+use crate::desktop_apps::{
+    self, DesktopApp, FALLBACK_WINDOW_ICON, display_name, window_app_identity,
+};
+
+/// One running toplevel, as reported by the compositor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunningWindow {
+    /// Compositor-side window id, used for focus/minimize requests.
+    pub id: u32,
+    /// `xdg_toplevel.app_id`.
+    pub app_id: String,
+    /// `xdg_toplevel.title`, used for the tooltip.
+    pub title: String,
+    /// Workspace the window lives on.
+    pub workspace: usize,
+    /// Whether the window holds keyboard focus.
+    pub focused: bool,
+    /// Whether the window is minimized.
+    pub minimized: bool,
+    /// Whether the compositor currently shows it (active workspace, not
+    /// minimized). Windows on another workspace are dimmed in the taskbar.
+    pub visible: bool,
+    /// Workspace-local bounds in permille, for miniature workspace previews.
+    pub geometry: WindowGeometry,
+    /// Parent toplevel id for transient/child dialogs.
+    pub parent_id: Option<u32>,
+}
+
+/// Live window snapshot shared by the taskbar and the workspace overview.
+///
+/// The overview draws a miniature of every workspace, so it has to re-render
+/// whenever the compositor reports a new snapshot; the feed owns both the data
+/// and the listeners, and stays GTK-free so the refresh rule is testable.
+#[derive(Clone, Default)]
+pub struct WindowFeed {
+    inner: Rc<FeedInner>,
+}
+
+#[derive(Default)]
+struct FeedInner {
+    windows: RefCell<Vec<RunningWindow>>,
+    listeners: RefCell<Vec<Box<dyn Fn()>>>,
+}
+
+impl WindowFeed {
+    /// Replaces the snapshot, notifying listeners only on a real change.
+    pub fn set(&self, windows: Vec<RunningWindow>) {
+        if *self.inner.windows.borrow() == windows {
+            return;
+        }
+        *self.inner.windows.borrow_mut() = windows;
+        for listener in self.inner.listeners.borrow().iter() {
+            listener();
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Vec<RunningWindow> {
+        self.inner.windows.borrow().clone()
+    }
+
+    pub fn connect_changed(&self, listener: impl Fn() + 'static) {
+        self.inner.listeners.borrow_mut().push(Box::new(listener));
+    }
+}
+
+/// Maximum characters kept in one preview row title before clamping.
+///
+/// The GTK label also ellipsizes at the popup width, so this clamp only stops
+/// pathological titles from making layout measure the whole string.
+pub const PREVIEW_TITLE_MAX_CHARS: usize = 64;
+
+/// One taskbar slot: an app, with the windows it currently owns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskbarEntry {
+    /// Desktop id the slot is keyed by (the pinned app's id, or the window's
+    /// app id when nothing is pinned).
+    pub app_id: String,
+    /// Display name.
+    pub name: String,
+    /// Icon name or absolute path.
+    pub icon: String,
+    /// Whether the app is pinned to the panel.
+    pub pinned: bool,
+    /// Running windows of this app, in compositor order.
+    pub windows: Vec<RunningWindow>,
+}
+
+impl TaskbarEntry {
+    /// Whether any window of this app is running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    /// Whether one of its windows is focused and visible.
+    #[must_use]
+    pub fn focused(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|window| window.focused && !window.minimized)
+    }
+
+    /// Whether every running window is minimized.
+    #[must_use]
+    pub fn minimized(&self) -> bool {
+        self.running() && self.windows.iter().all(|window| window.minimized)
+    }
+
+    /// Whether none of its windows is on screen (other workspace, or all
+    /// minimized).
+    #[must_use]
+    pub fn hidden(&self) -> bool {
+        self.running() && !self.windows.iter().any(|window| window.visible)
+    }
+
+    /// The window a context-menu action should target: the focused one,
+    /// otherwise the first non-minimized window, otherwise the first window.
+    #[must_use]
+    pub fn primary_window(&self) -> Option<&RunningWindow> {
+        self.windows
+            .iter()
+            .find(|window| window.focused && !window.minimized)
+            .or_else(|| self.windows.iter().find(|window| !window.minimized))
+            .or_else(|| self.windows.first())
+    }
+
+    /// Tooltip text: the focused window's title, else the app name.
+    #[must_use]
+    pub fn tooltip(&self) -> String {
+        let title = self
+            .windows
+            .iter()
+            .find(|window| window.focused && !window.title.is_empty())
+            .or_else(|| self.windows.iter().find(|window| !window.title.is_empty()))
+            .map(|window| window.title.clone());
+        match title {
+            Some(title) if title != self.name => format!("{title}\n{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// Accessible name for the taskbar slot.
+    ///
+    /// Multi-window slots announce their count even though the visual tooltip
+    /// is suppressed in favour of the hover switcher.
+    #[must_use]
+    pub fn accessible_label(&self) -> String {
+        if self.windows.len() > 1 {
+            format!("{} — {} windows", self.name, self.windows.len())
+        } else {
+            self.tooltip()
+        }
+    }
+
+    /// Rows for the hover multi-window preview, or `None` for 0 or 1 windows.
+    #[must_use]
+    pub fn preview_items(&self) -> Option<Vec<WindowPreviewItem>> {
+        if !uses_multi_window_preview(self) {
+            return None;
+        }
+        let fallback = if self.name.trim().is_empty() {
+            "Window"
+        } else {
+            self.name.as_str()
+        };
+        Some(
+            self.windows
+                .iter()
+                .map(|window| {
+                    let focused = window.focused && !window.minimized;
+                    let workspace = window.workspace.max(1);
+                    WindowPreviewItem {
+                        id: window.id,
+                        title: format_preview_title(&window.title, fallback),
+                        workspace,
+                        workspace_tag: format_workspace_tag(workspace),
+                        focused,
+                        minimized: window.minimized,
+                        visible: window.visible,
+                        state_label: preview_state_label(focused, window.minimized, window.visible),
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Whether a taskbar slot should use the hover preview/switcher.
+#[must_use]
+pub fn uses_multi_window_preview(entry: &TaskbarEntry) -> bool {
+    entry.windows.len() > 1
+}
+
+/// Compact badge text for a multi-window slot, or `None` for 0/1 windows.
+#[must_use]
+pub fn multi_window_badge(window_count: usize) -> Option<String> {
+    match window_count {
+        0 | 1 => None,
+        2..=9 => Some(window_count.to_string()),
+        _ => Some("9+".to_string()),
+    }
+}
+
+/// Collapses whitespace and clamps a window title to a safe one-line length.
+#[must_use]
+pub fn format_preview_title(title: &str, fallback: &str) -> String {
+    fn collapse(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let mut text = collapse(title);
+    if text.is_empty() {
+        text = collapse(fallback);
+    }
+    if text.is_empty() {
+        text = "Window".to_string();
+    }
+    let mut chars = text.chars();
+    let mut clamped: String = chars.by_ref().take(PREVIEW_TITLE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        clamped.push('…');
+    }
+    clamped
+}
+
+/// Workspace badge text for a preview row (`WS 1`, `WS 2`, …).
+#[must_use]
+pub fn format_workspace_tag(workspace: usize) -> String {
+    format!("WS {}", workspace.max(1))
+}
+
+/// Human-readable state badge for a preview row, if it needs one.
+#[must_use]
+pub fn preview_state_label(focused: bool, minimized: bool, visible: bool) -> Option<&'static str> {
+    if focused && !minimized {
+        Some("Focused")
+    } else if minimized {
+        Some("Minimized")
+    } else if !visible {
+        Some("Other workspace")
+    } else {
+        None
+    }
+}
+
+/// One row in the hover window switcher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowPreviewItem {
+    /// Compositor-side window id.
+    pub id: u32,
+    /// Clamped, single-line window title with a non-empty fallback.
+    pub title: String,
+    /// `1`-based workspace the window lives on.
+    pub workspace: usize,
+    /// Pre-formatted workspace tag (`WS n`).
+    pub workspace_tag: String,
+    /// Whether the window holds focus and is not minimized.
+    pub focused: bool,
+    /// Whether the window is minimized.
+    pub minimized: bool,
+    /// Whether the compositor currently shows the window.
+    pub visible: bool,
+    /// Optional state badge text.
+    pub state_label: Option<&'static str>,
+}
+
+impl WindowPreviewItem {
+    /// Clicking a row focuses that exact window (the compositor restores it
+    /// and switches to its workspace as needed).
+    #[must_use]
+    pub fn focus_action(&self) -> TaskbarAction {
+        TaskbarAction::Focus(self.id)
+    }
+
+    /// The per-row close button asks the compositor to close this window.
+    #[must_use]
+    pub fn close_action(&self) -> TaskbarAction {
+        TaskbarAction::CloseWindow(self.id)
+    }
+}
+
+/// What a click on a taskbar slot asks for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskbarAction {
+    /// Nothing is running: start the app.
+    Launch(String),
+    /// Focus (restoring and switching workspace as needed).
+    Focus(u32),
+    /// Minimize the window that currently has focus.
+    Minimize(u32),
+    /// Move window `id` to the 1-based `workspace`.
+    MoveWindow {
+        /// Compositor window id.
+        id: u32,
+        /// Target workspace, `1..=count`.
+        workspace: usize,
+    },
+    /// Ask the compositor to close window `id`.
+    CloseWindow(u32),
+    /// Force-quit the client owning window `id`.
+    ForceQuit(u32),
+}
+
+/// Taskbar contents: pinned apps and the compositor's window snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct Taskbar {
+    pinned: Vec<DesktopApp>,
+    /// Full installed application list, used to resolve unpinned windows.
+    apps: Vec<DesktopApp>,
+    windows: Vec<RunningWindow>,
+    active_workspace: usize,
+}
+
+impl Taskbar {
+    /// Creates an empty taskbar for the given pinned apps.
+    #[must_use]
+    pub fn new(pinned: Vec<DesktopApp>) -> Self {
+        Self {
+            pinned,
+            apps: Vec::new(),
+            windows: Vec::new(),
+            active_workspace: 1,
+        }
+    }
+
+    /// Replaces the pinned apps.
+    pub fn set_pinned(&mut self, pinned: Vec<DesktopApp>) {
+        self.pinned = pinned;
+    }
+
+    /// Replaces the installed apps available for unpinned window resolution.
+    pub fn set_apps(&mut self, apps: Vec<DesktopApp>) {
+        self.apps = apps;
+    }
+
+    /// Replaces the window snapshot.
+    pub fn set_windows(&mut self, windows: Vec<RunningWindow>) {
+        self.windows = windows;
+    }
+
+    /// Records the compositor's active workspace.
+    pub fn set_active_workspace(&mut self, workspace: usize) {
+        self.active_workspace = workspace;
+    }
+
+    /// Slots in display order: pinned apps first, then running apps that are
+    /// not pinned, each grouping all of its windows.
+    ///
+    /// A child window is grouped into the slot of the topmost ancestor present
+    /// in the snapshot, even when its own `app_id` is empty. A window with no
+    /// app id and no parent still gets a slot keyed `window:<id>`, so a client
+    /// that never set an app id can never disappear from the taskbar.
+    #[must_use]
+    pub fn entries(&self) -> Vec<TaskbarEntry> {
+        let owners = self.owner_keys();
+        let mut entries: Vec<TaskbarEntry> = Vec::new();
+        let mut claimed: Vec<bool> = vec![false; self.windows.len()];
+
+        for app in &self.pinned {
+            let mut windows: Vec<RunningWindow> = Vec::new();
+            for (index, window) in self.windows.iter().enumerate() {
+                if claimed[index] || !owner_matches(&app.id, &owners[index]) {
+                    continue;
+                }
+                claimed[index] = true;
+                windows.push(window.clone());
+            }
+            entries.push(TaskbarEntry {
+                app_id: app.id.clone(),
+                name: app.name.clone(),
+                icon: app.icon.clone(),
+                pinned: true,
+                windows,
+            });
+        }
+
+        let mut seen: Vec<String> = Vec::new();
+        for index in 0..self.windows.len() {
+            if claimed[index] {
+                continue;
+            }
+            let owner = owners[index].clone();
+            if seen.iter().any(|key| owner_matches(key, &owner)) {
+                continue;
+            }
+            seen.push(owner.clone());
+            let mut windows: Vec<RunningWindow> = Vec::new();
+            for (index, window) in self.windows.iter().enumerate() {
+                if claimed[index] || !owner_matches(&owner, &owners[index]) {
+                    continue;
+                }
+                claimed[index] = true;
+                windows.push(window.clone());
+            }
+            if owner.starts_with("window:") {
+                let title = windows
+                    .iter()
+                    .find(|window| !window.title.is_empty())
+                    .map(|window| window.title.clone())
+                    .unwrap_or_else(|| "Window".to_string());
+                entries.push(TaskbarEntry {
+                    app_id: owner,
+                    name: title,
+                    icon: FALLBACK_WINDOW_ICON.to_string(),
+                    pinned: false,
+                    windows,
+                });
+                continue;
+            }
+            let app = self.desktop_app(&owner);
+            let identity = window_app_identity(app.as_ref(), &owner);
+            entries.push(TaskbarEntry {
+                app_id: identity.app_id,
+                name: identity.name,
+                icon: identity.icon,
+                pinned: false,
+                windows,
+            });
+        }
+        entries
+    }
+
+    /// Resolves what clicking the slot keyed by `app_id` should do.
+    #[must_use]
+    pub fn activate(&self, app_id: &str) -> Option<TaskbarAction> {
+        let entry = self
+            .entries()
+            .into_iter()
+            .find(|entry| entry.app_id == app_id)?;
+        Some(Self::action_for(&entry, self.active_workspace))
+    }
+
+    /// Windows-style click rules for one slot.
+    ///
+    /// A transient child always wins over its parent: while the app group is
+    /// active, clicking the slot focuses the topmost child dialog instead of
+    /// minimizing the parent and burying the dialog behind it.
+    #[must_use]
+    pub fn action_for(entry: &TaskbarEntry, active_workspace: usize) -> TaskbarAction {
+        if !entry.running() {
+            return TaskbarAction::Launch(entry.app_id.clone());
+        }
+        let child = topmost_transient(entry, false);
+        if let Some(focused) = entry
+            .windows
+            .iter()
+            .find(|window| window.focused && !window.minimized)
+        {
+            if let Some(child) = child
+                && child.id != focused.id
+            {
+                return TaskbarAction::Focus(child.id);
+            }
+            return TaskbarAction::Minimize(focused.id);
+        }
+        if let Some(child) = child
+            && child.workspace == active_workspace
+        {
+            return TaskbarAction::Focus(child.id);
+        }
+        let target = child
+            .or_else(|| {
+                entry
+                    .windows
+                    .iter()
+                    .rfind(|window| !window.minimized && window.workspace == active_workspace)
+            })
+            .or_else(|| entry.windows.iter().find(|window| !window.minimized))
+            // Everything is minimized: the compositor restores on focus.
+            .or_else(|| topmost_transient(entry, true))
+            .or_else(|| entry.windows.first());
+        match target {
+            Some(window) => TaskbarAction::Focus(window.id),
+            None => TaskbarAction::Launch(entry.app_id.clone()),
+        }
+    }
+
+    /// Taskbar slot key for every window, in snapshot order.
+    ///
+    /// Walks the parent chain to the topmost ancestor present in the snapshot,
+    /// so grandchildren group with their root application. A cycle in
+    /// malformed client state stops at the first repeated id instead of
+    /// looping, and an empty app id falls back to `window:<id>`.
+    fn owner_keys(&self) -> Vec<String> {
+        let by_id: std::collections::HashMap<u32, usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| (window.id, index))
+            .collect();
+        self.windows
+            .iter()
+            .enumerate()
+            .map(|(index, _window)| {
+                let mut current = index;
+                let mut visited = vec![index];
+                while let Some(parent) = self.windows[current].parent_id
+                    && let Some(&parent_index) = by_id.get(&parent)
+                {
+                    if visited.contains(&parent_index) {
+                        break;
+                    }
+                    visited.push(parent_index);
+                    current = parent_index;
+                }
+                let root = &self.windows[current];
+                if root.app_id.is_empty() {
+                    format!("window:{}", root.id)
+                } else {
+                    root.app_id.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Desktop entry matching a window's app id, pinned apps first.
+    fn desktop_app(&self, app_id: &str) -> Option<DesktopApp> {
+        desktop_apps::find_app(&self.pinned, app_id)
+            .or_else(|| desktop_apps::find_app(&self.apps, app_id))
+            .cloned()
+    }
+}
+
+/// Whether two taskbar slot keys name the same group.
+///
+/// Real app ids match through the shared punctuation/case rule; the
+/// `window:<id>` fallback keys are compared literally so two id-less windows
+/// never collapse into one slot.
+fn owner_matches(left: &str, right: &str) -> bool {
+    if left.starts_with("window:") || right.starts_with("window:") {
+        left == right
+    } else {
+        entry_matches(left, right)
+    }
+}
+
+/// Topmost active transient child inside an entry.
+///
+/// "Topmost" is the last window in compositor order whose parent also belongs
+/// to the entry, which is exactly the dialog the compositor stacked above its
+/// parent. `include_minimized` lets recovery fall back to a hidden dialog when
+/// the whole group is minimized.
+fn topmost_transient(entry: &TaskbarEntry, include_minimized: bool) -> Option<&RunningWindow> {
+    let ids: Vec<u32> = entry.windows.iter().map(|window| window.id).collect();
+    entry.windows.iter().rev().find(|window| {
+        (include_minimized || !window.minimized)
+            && window.parent_id.is_some_and(|parent| ids.contains(&parent))
+    })
+}
+
+/// Whether a taskbar key and a window's app id refer to the same application.
+///
+/// The rule lives in `delima-ipc` so the compositor's `LaunchOrFocus` resolves
+/// apps exactly the way the taskbar groups them.
+fn entry_matches(key: &str, app_id: &str) -> bool {
+    delima_ipc::app_ids_match(key, app_id)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_titles_drop_the_internal_prefix() {
+        // User-facing titles must read as the app, never as its id namespace.
+        assert_eq!(display_name("io.delima.DelimaSettings"), "Settings");
+        assert_eq!(display_name("delima-settings"), "Settings");
+        assert_eq!(display_name("io.delima.TupaiShowcase"), "TupaiShowcase");
+        assert_eq!(display_name("org.gnome.Nautilus"), "Nautilus");
+        assert_eq!(display_name("firefox"), "Firefox");
+        assert_eq!(display_name("delima"), "Delima");
+        assert_eq!(display_name(""), "Application");
+    }
+
+    fn app(id: &str, name: &str) -> DesktopApp {
+        DesktopApp {
+            id: id.into(),
+            name: name.into(),
+            icon: "application-x-executable-symbolic".into(),
+            exec: id.into(),
+            wm_class: None,
+        }
+    }
+
+    fn window(id: u32, app_id: &str, workspace: usize) -> RunningWindow {
+        RunningWindow {
+            id,
+            app_id: app_id.into(),
+            title: format!("{app_id} #{id}"),
+            workspace,
+            focused: false,
+            minimized: false,
+            visible: true,
+            geometry: WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 500,
+                height: 500,
+            },
+            parent_id: None,
+        }
+    }
+
+    fn child(id: u32, parent: u32, app_id: &str, workspace: usize) -> RunningWindow {
+        let mut window = self::window(id, app_id, workspace);
+        window.parent_id = Some(parent);
+        window
+    }
+
+    fn taskbar(pinned: Vec<DesktopApp>, windows: Vec<RunningWindow>) -> Taskbar {
+        let mut taskbar = Taskbar::new(pinned);
+        taskbar.set_windows(windows);
+        taskbar
+    }
+
+    fn taskbar_with_apps(
+        pinned: Vec<DesktopApp>,
+        apps: Vec<DesktopApp>,
+        windows: Vec<RunningWindow>,
+    ) -> Taskbar {
+        let mut taskbar = Taskbar::new(pinned);
+        taskbar.set_apps(apps);
+        taskbar.set_windows(windows);
+        taskbar
+    }
+
+    fn installed(id: &str, name: &str, icon: &str) -> DesktopApp {
+        DesktopApp {
+            id: id.into(),
+            name: name.into(),
+            icon: icon.into(),
+            exec: id.into(),
+            wm_class: Some(id.into()),
+        }
+    }
+
+    #[test]
+    fn pinned_apps_without_windows_are_listed_but_not_running() {
+        let taskbar = taskbar(vec![app("firefox", "Firefox")], Vec::new());
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].pinned);
+        assert!(!entries[0].running());
+        assert_eq!(
+            taskbar.activate("firefox"),
+            Some(TaskbarAction::Launch("firefox".into()))
+        );
+    }
+
+    #[test]
+    fn running_window_fills_its_pinned_slot() {
+        let taskbar = taskbar(
+            vec![app("tupai-showcase", "Tupai Showcase")],
+            vec![window(7, "io.delima.TupaiShowcase", 1)],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].running());
+        assert_eq!(entries[0].name, "Tupai Showcase");
+        assert_eq!(entries[0].windows.len(), 1);
+    }
+
+    #[test]
+    fn unpinned_running_apps_follow_the_pinned_ones() {
+        let taskbar = taskbar(
+            vec![app("firefox", "Firefox")],
+            vec![window(1, "org.gnome.Nautilus", 1)],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].app_id, "firefox");
+        assert_eq!(entries[1].app_id, "org.gnome.Nautilus");
+        assert!(!entries[1].pinned);
+        assert_eq!(entries[1].name, "Nautilus");
+    }
+
+    #[test]
+    fn windows_of_one_app_share_a_single_slot() {
+        let taskbar = taskbar(
+            Vec::new(),
+            vec![
+                window(1, "foot", 1),
+                window(2, "foot", 1),
+                window(3, "other", 1),
+            ],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].windows.len(), 2);
+        assert_eq!(entries[1].windows.len(), 1);
+    }
+
+    #[test]
+    fn clicking_the_focused_window_minimizes_it() {
+        let mut running = window(4, "foot", 1);
+        running.focused = true;
+        let taskbar = taskbar(vec![app("foot", "Foot")], vec![running]);
+        assert_eq!(taskbar.activate("foot"), Some(TaskbarAction::Minimize(4)));
+    }
+
+    #[test]
+    fn clicking_a_background_window_focuses_it() {
+        let taskbar = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(4, "foot", 1), window(5, "foot", 1)],
+        );
+        assert_eq!(taskbar.activate("foot"), Some(TaskbarAction::Focus(5)));
+    }
+
+    #[test]
+    fn focus_prefers_windows_on_the_active_workspace() {
+        let mut taskbar = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(4, "foot", 1), window(5, "foot", 2)],
+        );
+        assert_eq!(taskbar.activate("foot"), Some(TaskbarAction::Focus(4)));
+
+        taskbar.set_active_workspace(2);
+        assert_eq!(taskbar.activate("foot"), Some(TaskbarAction::Focus(5)));
+    }
+
+    #[test]
+    fn clicking_a_minimized_slot_restores_it() {
+        let mut running = window(9, "foot", 2);
+        running.minimized = true;
+        let taskbar = taskbar(vec![app("foot", "Foot")], vec![running]);
+        assert!(taskbar.entries()[0].minimized());
+        // The compositor restores on focus, so the action is a plain focus.
+        assert_eq!(taskbar.activate("foot"), Some(TaskbarAction::Focus(9)));
+    }
+
+    #[test]
+    fn a_minimized_focused_window_does_not_count_as_focused() {
+        let mut running = window(9, "foot", 1);
+        running.focused = true;
+        running.minimized = true;
+        let entry = taskbar(vec![app("foot", "Foot")], vec![running]).entries()[0].clone();
+        assert!(!entry.focused());
+        assert_eq!(Taskbar::action_for(&entry, 1), TaskbarAction::Focus(9));
+    }
+
+    #[test]
+    fn tooltip_prefers_the_window_title() {
+        let entry =
+            taskbar(vec![app("foot", "Foot")], vec![window(1, "foot", 1)]).entries()[0].clone();
+        assert_eq!(entry.tooltip(), "foot #1\nFoot");
+
+        let entry = taskbar(vec![app("foot", "Foot")], Vec::new()).entries()[0].clone();
+        assert_eq!(entry.tooltip(), "Foot");
+    }
+
+    #[test]
+    fn windows_without_app_id_still_get_a_fallback_slot() {
+        let mut orphan = window(1, "", 1);
+        orphan.title = "Untitled dialog".into();
+        let taskbar = taskbar(Vec::new(), vec![orphan]);
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app_id, "window:1");
+        assert_eq!(entries[0].name, "Untitled dialog");
+        assert_eq!(taskbar.activate("window:1"), Some(TaskbarAction::Focus(1)));
+    }
+
+    #[test]
+    fn child_windows_group_with_their_parent_even_without_an_app_id() {
+        let taskbar = taskbar(
+            vec![app("delima-files", "Files")],
+            vec![window(1, "io.delima.DelimaFiles", 1), child(2, 1, "", 1)],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1, "the child must not be dropped");
+        assert_eq!(entries[0].windows.len(), 2);
+        assert!(entries[0].windows.iter().any(|window| window.id == 2));
+    }
+
+    #[test]
+    fn activating_a_parent_group_focuses_its_transient_child() {
+        let mut parent = window(1, "io.delima.DelimaFiles", 1);
+        parent.focused = true;
+        let taskbar = taskbar(Vec::new(), vec![parent, child(2, 1, "", 1)]);
+        assert_eq!(
+            taskbar.activate("io.delima.DelimaFiles"),
+            Some(TaskbarAction::Focus(2)),
+            "a focused parent must hand focus to its dialog, never minimize it"
+        );
+    }
+
+    #[test]
+    fn a_minimized_group_recovers_its_transient_child() {
+        let mut parent = window(1, "io.delima.DelimaFiles", 1);
+        parent.minimized = true;
+        let mut dialog = child(2, 1, "", 1);
+        dialog.minimized = true;
+        let taskbar = taskbar(Vec::new(), vec![parent, dialog]);
+        assert_eq!(
+            taskbar.activate("io.delima.DelimaFiles"),
+            Some(TaskbarAction::Focus(2))
+        );
+    }
+
+    #[test]
+    fn nested_grandchildren_group_with_the_root_and_cycles_terminate() {
+        let taskbar = taskbar(
+            Vec::new(),
+            vec![window(1, "foot", 1), child(2, 1, "", 1), child(3, 2, "", 1)],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].windows.len(), 3);
+
+        // A malformed client loop must not hang the grouping walk.
+        let mut first = window(10, "", 1);
+        first.parent_id = Some(11);
+        let mut second = window(11, "", 1);
+        second.parent_id = Some(10);
+        let cyclic = self::taskbar(Vec::new(), vec![first, second]);
+        assert_eq!(cyclic.entries().len(), 2);
+    }
+
+    #[test]
+    fn primary_window_prefers_focused_then_unminimized() {
+        let mut focused = window(1, "foot", 1);
+        focused.focused = true;
+        let mut minimized = window(2, "foot", 1);
+        minimized.minimized = true;
+        let entry = taskbar(Vec::new(), vec![minimized, focused]).entries();
+        assert_eq!(entry[0].primary_window().map(|w| w.id), Some(1));
+
+        let entry = taskbar(Vec::new(), vec![window(3, "foot", 1)]).entries();
+        assert_eq!(entry[0].primary_window().map(|w| w.id), Some(3));
+
+        let pinned = DesktopApp {
+            name: "Foot".into(),
+            icon: String::new(),
+            exec: "foot".into(),
+            id: "foot".into(),
+            wm_class: None,
+        };
+        let idle = taskbar(vec![pinned], Vec::new());
+        assert!(idle.entries()[0].primary_window().is_none());
+    }
+
+    #[test]
+    fn app_ids_match_across_punctuation_and_case() {
+        assert!(entry_matches("tupai-showcase", "io.delima.TupaiShowcase"));
+        assert!(entry_matches("org.gnome.Nautilus", "org.gnome.Nautilus"));
+        assert!(!entry_matches("firefox", "foot"));
+    }
+
+    #[test]
+    fn unpinned_running_windows_resolve_installed_desktop_icons() {
+        let apps = vec![
+            installed("delima-files", "File Manager", "delima-files"),
+            installed("delima-settings", "Settings", "delima-settings"),
+            installed("delima-terminal", "Terminal", "delima-terminal"),
+        ];
+        let taskbar = taskbar_with_apps(
+            Vec::new(),
+            apps,
+            vec![
+                window(1, "io.delima.DelimaSettings", 1),
+                window(2, "io.delima.DelimaFiles", 1),
+                window(3, "dev.delima.Terminal", 1),
+            ],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].app_id, "delima-settings");
+        assert_eq!(entries[0].name, "Settings");
+        assert_eq!(entries[0].icon, "delima-settings");
+        assert_eq!(entries[1].app_id, "delima-files");
+        assert_eq!(entries[1].name, "File Manager");
+        assert_eq!(entries[1].icon, "delima-files");
+        assert_eq!(entries[2].app_id, "delima-terminal");
+        assert_eq!(entries[2].name, "Terminal");
+        assert_eq!(entries[2].icon, "delima-terminal");
+    }
+
+    #[test]
+    fn unknown_windows_get_the_neutral_non_terminal_fallback_icon() {
+        let taskbar = taskbar_with_apps(
+            Vec::new(),
+            vec![installed("firefox", "Firefox", "firefox")],
+            vec![window(5, "com.example.Unknown", 1)],
+        );
+        let entries = taskbar.entries();
+        assert_eq!(entries[0].name, "Unknown");
+        assert_eq!(entries[0].icon, FALLBACK_WINDOW_ICON);
+        assert_ne!(entries[0].icon, "application-x-executable-symbolic");
+    }
+
+    #[test]
+    fn multi_window_preview_appears_only_above_one_window() {
+        let none = taskbar(vec![app("foot", "Foot")], Vec::new()).entries();
+        assert!(none[0].preview_items().is_none());
+        assert!(!uses_multi_window_preview(&none[0]));
+        assert_eq!(multi_window_badge(0), None);
+        assert_eq!(multi_window_badge(1), None);
+
+        let one = taskbar(vec![app("foot", "Foot")], vec![window(1, "foot", 1)]).entries();
+        assert!(one[0].preview_items().is_none());
+        assert!(!uses_multi_window_preview(&one[0]));
+
+        let two = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(1, "foot", 1), window(2, "foot", 2)],
+        )
+        .entries();
+        assert!(uses_multi_window_preview(&two[0]));
+        assert_eq!(two[0].preview_items().map(|items| items.len()), Some(2));
+        assert_eq!(multi_window_badge(2), Some("2".into()));
+        assert_eq!(multi_window_badge(9), Some("9".into()));
+        assert_eq!(multi_window_badge(10), Some("9+".into()));
+    }
+
+    #[test]
+    fn preview_items_format_titles_workspaces_and_states() {
+        let mut focused = window(1, "foot", 3);
+        focused.title = "  Editor\n\twith   spaces  ".into();
+        focused.focused = true;
+        let mut minimized = window(2, "foot", 1);
+        minimized.title = String::new();
+        minimized.focused = true;
+        minimized.minimized = true;
+        minimized.visible = false;
+        let entry =
+            taskbar(vec![app("foot", "Foot")], vec![focused, minimized]).entries()[0].clone();
+
+        let items = entry.preview_items().expect("two windows preview");
+        assert_eq!(items[0].title, "Editor with spaces");
+        assert_eq!(items[0].workspace, 3);
+        assert_eq!(items[0].workspace_tag, "WS 3");
+        assert!(items[0].focused);
+        assert!(!items[0].minimized);
+        assert_eq!(items[0].state_label, Some("Focused"));
+
+        // Empty titles fall back to the slot name, and a minimized window is
+        // never reported as focused even if the raw flag says so.
+        assert_eq!(items[1].title, "Foot");
+        assert_eq!(items[1].workspace_tag, "WS 1");
+        assert!(!items[1].focused);
+        assert!(items[1].minimized);
+        assert_eq!(items[1].state_label, Some("Minimized"));
+
+        let long = "x".repeat(PREVIEW_TITLE_MAX_CHARS + 8);
+        let clamped = format_preview_title(&long, "Foot");
+        assert_eq!(clamped.chars().count(), PREVIEW_TITLE_MAX_CHARS + 1);
+        assert!(clamped.ends_with('…'));
+        assert_eq!(format_preview_title("\n\t", ""), "Window");
+        assert_eq!(format_workspace_tag(0), "WS 1");
+        assert_eq!(
+            preview_state_label(false, false, false),
+            Some("Other workspace")
+        );
+        assert_eq!(preview_state_label(false, false, true), None);
+    }
+
+    #[test]
+    fn preview_rows_select_focus_and_close_actions_for_their_window() {
+        let entry = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(7, "foot", 1), window(8, "foot", 2)],
+        )
+        .entries()[0]
+            .clone();
+        let items = entry.preview_items().expect("multi-window preview");
+        assert_eq!(items[0].focus_action(), TaskbarAction::Focus(7));
+        assert_eq!(items[0].close_action(), TaskbarAction::CloseWindow(7));
+        assert_eq!(items[1].focus_action(), TaskbarAction::Focus(8));
+        assert_eq!(items[1].close_action(), TaskbarAction::CloseWindow(8));
+        assert_eq!(entry.accessible_label(), "Foot — 2 windows");
+        // Single-window slots keep the plain tooltip label.
+        let single = taskbar(vec![app("foot", "Foot")], vec![window(9, "foot", 1)]).entries();
+        assert_eq!(single[0].accessible_label(), "foot #9\nFoot");
+    }
+}

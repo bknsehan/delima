@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<defs>
+<linearGradient id="tupaicons-capture-brackets" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#cbd5e1"/><stop offset="1" stop-color="#64748b"/></linearGradient>
+<linearGradient id="tupaicons-capture-housing" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2b2f37"/><stop offset="0.5" stop-color="#22252c"/><stop offset="1" stop-color="#1a1c22"/></linearGradient>
+<linearGradient id="tupaicons-capture-ceramic" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e2e8f0"/></linearGradient>
+<linearGradient id="tupaicons-capture-record" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#e11d48"/><stop offset="1" stop-color="#9f1239"/></linearGradient>
+<clipPath id="tupaicons-capture-clip-1"><circle cx="63" cy="62" r="19"/></clipPath>
+</defs>
+<path d="M12.0 43.0L12.0 19.0L20.0 11.0L44.0 11.0Q47.5 11.0 47.5 14.5L47.5 22.0L26.0 22.0L23.0 25.0L23.0 46.5L15.5 46.5Q12.0 46.5 12.0 43.0Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<path d="M12.0 43.0L12.0 19.0L20.0 11.0L44.0 11.0Q47.5 11.0 47.5 14.5L47.5 22.0L26.0 22.0L23.0 25.0L23.0 46.5L15.5 46.5Q12.0 46.5 12.0 43.0Z" fill="#171b24" transform="translate(1.3 1.4)"/>
+<path d="M12.0 43.0L12.0 19.0L20.0 11.0L44.0 11.0Q47.5 11.0 47.5 14.5L47.5 22.0L26.0 22.0L23.0 25.0L23.0 46.5L15.5 46.5Q12.0 46.5 12.0 43.0Z" fill="url(#tupaicons-capture-brackets)" stroke="#475569" stroke-width="1.1"/>
+<path d="M82.0 11.0L106.0 11.0L114.0 19.0L114.0 43.0Q114.0 46.5 110.5 46.5L103.0 46.5L103.0 25.0L100.0 22.0L78.5 22.0L78.5 14.5Q78.5 11.0 82.0 11.0Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<path d="M82.0 11.0L106.0 11.0L114.0 19.0L114.0 43.0Q114.0 46.5 110.5 46.5L103.0 46.5L103.0 25.0L100.0 22.0L78.5 22.0L78.5 14.5Q78.5 11.0 82.0 11.0Z" fill="#171b24" transform="translate(1.3 1.4)"/>
+<path d="M82.0 11.0L106.0 11.0L114.0 19.0L114.0 43.0Q114.0 46.5 110.5 46.5L103.0 46.5L103.0 25.0L100.0 22.0L78.5 22.0L78.5 14.5Q78.5 11.0 82.0 11.0Z" fill="url(#tupaicons-capture-brackets)" stroke="#475569" stroke-width="1.1"/>
+<path d="M114.0 81.0L114.0 105.0L106.0 113.0L82.0 113.0Q78.5 113.0 78.5 109.5L78.5 102.0L100.0 102.0L103.0 99.0L103.0 77.5L110.5 77.5Q114.0 77.5 114.0 81.0Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<path d="M114.0 81.0L114.0 105.0L106.0 113.0L82.0 113.0Q78.5 113.0 78.5 109.5L78.5 102.0L100.0 102.0L103.0 99.0L103.0 77.5L110.5 77.5Q114.0 77.5 114.0 81.0Z" fill="#171b24" transform="translate(1.3 1.4)"/>
+<path d="M114.0 81.0L114.0 105.0L106.0 113.0L82.0 113.0Q78.5 113.0 78.5 109.5L78.5 102.0L100.0 102.0L103.0 99.0L103.0 77.5L110.5 77.5Q114.0 77.5 114.0 81.0Z" fill="url(#tupaicons-capture-brackets)" stroke="#475569" stroke-width="1.1"/>
+<path d="M44.0 113.0L20.0 113.0L12.0 105.0L12.0 81.0Q12.0 77.5 15.5 77.5L23.0 77.5L23.0 99.0L26.0 102.0L47.5 102.0L47.5 109.5Q47.5 113.0 44.0 113.0Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<path d="M44.0 113.0L20.0 113.0L12.0 105.0L12.0 81.0Q12.0 77.5 15.5 77.5L23.0 77.5L23.0 99.0L26.0 102.0L47.5 102.0L47.5 109.5Q47.5 113.0 44.0 113.0Z" fill="#171b24" transform="translate(1.3 1.4)"/>
+<path d="M44.0 113.0L20.0 113.0L12.0 105.0L12.0 81.0Q12.0 77.5 15.5 77.5L23.0 77.5L23.0 99.0L26.0 102.0L47.5 102.0L47.5 109.5Q47.5 113.0 44.0 113.0Z" fill="url(#tupaicons-capture-brackets)" stroke="#475569" stroke-width="1.1"/>
+<path d="M21 12.5H44M82 12.5H105" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<circle cx="63" cy="62" r="36" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<circle cx="63" cy="62" r="36" fill="#171b24" transform="translate(1.3 1.4)"/>
+<circle cx="63" cy="62" r="36" fill="url(#tupaicons-capture-housing)" stroke="#475569" stroke-width="1.2"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<circle cx="63" cy="62" r="26" fill="#090b0f"/>
+</g>
+<circle cx="63" cy="62" r="26" fill="url(#tupaicons-capture-ceramic)"/>
+<circle cx="63" cy="62" r="19" fill="url(#tupaicons-capture-record)" stroke="#69142d" stroke-width="1.2"/>
+<g clip-path="url(#tupaicons-capture-clip-1)">
+<path d="M39 62A24 24 0 0 1 87 62H82A19 19 0 0 0 44 62Z" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
+</g>
+<path d="M29 62A34 34 0 0 1 97 62" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-opacity="0.4"/>
+</svg>

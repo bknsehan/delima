@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-delimapaint">
+    <comment>DELIMA Paint project</comment>
+    <glob pattern="*.delimapaint"/>
+    <magic priority="50">
+      <match type="string" value="DLMPAINT" offset="0"/>
+    </magic>
+    <sub-class-of type="application/octet-stream"/>
+  </mime-type>
+</mime-info>

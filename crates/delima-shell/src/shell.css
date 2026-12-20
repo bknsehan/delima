@@ -1,0 +1,2058 @@
+@define-color accent_bg_color @cr_accent;
+@define-color accent_color @cr_accent;
+@define-color accent_fg_color @cr_on_accent;
+/* Delima shell surfaces.
+ *
+ * Loaded at application priority on top of Tupai, so it relies on Tupai's
+ * palette tokens (@cr_*) and reuses its radii/borders.
+ */
+
+/* ---------------------------------------------------------- shell glass
+ *
+ * The shell paints the palette's glass tokens rather than its own colors, so
+ * Material tinting and the Glass Opacity control reach these surfaces exactly
+ * as they reach window chrome: `@cr_glass_float` for bars that sit straight on
+ * the wallpaper, `@cr_glass_card` for the cards floating above them.
+ */
+
+.tupai-panel,
+.tupai-preview-hud,
+.tupai-peek-island,
+.tupai-notification-toast,
+.tupai-volume-osd,
+.tupai-alt-tab {
+  background-color: @cr_glass_float;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 28px alpha(#000000, 0.32);
+}
+
+.tupai-overview-card,
+.tupai-workspace-card,
+.tupai-quick-popover,
+.tupai-side-panel,
+popover.tupai-context-menu > contents,
+popover.tupai-window-preview > contents,
+popover.tupai-confirm > contents {
+  background-color: @cr_glass_card;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 56px alpha(#000000, 0.42);
+}
+
+/* Light appearance: `window` gets the `light` scheme via Tupai's provider, but
+ * GTK CSS cannot branch on it here, so the light tint is applied through the
+ * `.tupai-light-glass` class the view toggles. */
+/* Only the hairline and shadow flip with the palette: the fill already comes
+ * from the light or dark glass token, so tinting stays intact here too. */
+.tupai-light-glass .tupai-panel,
+.tupai-light-glass .tupai-preview-hud,
+.tupai-light-glass .tupai-peek-island,
+.tupai-light-glass .tupai-notification-toast,
+.tupai-light-glass .tupai-volume-osd,
+.tupai-light-glass .tupai-alt-tab {
+  border-color: rgba(0, 0, 0, 0.09);
+  box-shadow: 0 8px 24px alpha(#000000, 0.16);
+}
+
+.tupai-light-glass .tupai-overview-card,
+.tupai-light-glass .tupai-workspace-card,
+.tupai-light-glass .tupai-quick-popover,
+.tupai-light-glass .tupai-side-panel,
+.tupai-light-glass popover.tupai-context-menu > contents,
+.tupai-light-glass popover.tupai-window-preview > contents,
+.tupai-light-glass popover.tupai-confirm > contents {
+  border-color: rgba(0, 0, 0, 0.09);
+  box-shadow: 0 18px 48px alpha(#000000, 0.22);
+}
+
+/* --------------------------------------------------------------- backdrop */
+
+.tupai-desktop {
+  background-color: @cr_bg;
+}
+
+.tupai-wallpaper {
+  background-color: @cr_bg;
+}
+
+.tupai-wallpaper-base {
+  background-image: linear-gradient(
+    160deg,
+    shade(@cr_accent, 0.55) 0%,
+    @cr_bg 55%,
+    @cr_content 100%
+  );
+}
+
+.tupai-wallpaper-glow {
+  background-image: radial-gradient(
+    circle at 78% 18%,
+    alpha(@cr_accent, 0.28) 0%,
+    alpha(@cr_accent, 0.06) 38%,
+    transparent 70%
+  );
+}
+
+/* A fake application window so the preview reads as a desktop. */
+.tupai-window-mock {
+  padding: 28px;
+  border-radius: 8px;
+  border: 1px solid @cr_border;
+  background-color: @cr_surface;
+  box-shadow: 0 18px 48px alpha(#000000, 0.35);
+}
+
+/* ------------------------------------------------------------------ panel */
+
+/* Height is owned by Rust (`PanelSize::height()` sets the request); a CSS
+ * min-height here would silently override the Compact preset. */
+.tupai-panel {
+  padding: 0 10px;
+  border-top: 1px solid @cr_border;
+  border-radius: 0;
+  box-shadow: 0 -6px 24px alpha(#000000, 0.25);
+}
+
+/* Size presets: the Rust side sets the request, these tune the inner metrics. */
+.tupai-panel-compact {
+  padding: 0 8px;
+}
+
+.tupai-panel-standard {
+  padding: 0 10px;
+}
+
+.tupai-panel-large {
+  padding: 0 12px;
+}
+
+/* Crisp, high-contrast panel foreground over any wallpaper.
+ * Dark glass gets near-white ink; the light-glass scope flips to near-black. */
+.tupai-panel,
+.tupai-peek-island {
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.tupai-light-glass .tupai-panel,
+.tupai-light-glass .tupai-peek-island {
+  color: rgba(16, 18, 22, 0.92);
+}
+
+.tupai-panel .tupai-clock,
+.tupai-peek-island .tupai-clock {
+  color: rgba(255, 255, 255, 0.97);
+  font-weight: bold;
+  text-shadow: 0 1px 2px alpha(#000000, 0.45);
+}
+
+.tupai-light-glass .tupai-panel .tupai-clock,
+.tupai-light-glass .tupai-peek-island .tupai-clock {
+  color: rgba(12, 14, 18, 0.95);
+  text-shadow: 0 1px 1px alpha(#ffffff, 0.5);
+}
+
+/* Tray + workspace ink: same rule for every icon button and pill. */
+.tupai-panel .tupai-indicator,
+.tupai-panel .tupai-indicator image,
+.tupai-panel .tupai-launch-icon image,
+.tupai-panel .tupai-workspace-pill,
+.tupai-peek-island image {
+  color: rgba(255, 255, 255, 0.93);
+}
+
+.tupai-light-glass .tupai-panel .tupai-indicator,
+.tupai-light-glass .tupai-panel .tupai-indicator image,
+.tupai-light-glass .tupai-panel .tupai-launch-icon image,
+.tupai-light-glass .tupai-panel .tupai-workspace-pill,
+.tupai-light-glass .tupai-peek-island image {
+  color: rgba(16, 18, 22, 0.9);
+}
+
+.tupai-panel-compact .tupai-launch-icon {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px;
+}
+
+/* Compact hides nothing, so every child has to fit 34px: the 28px indicator
+ * box plus its 2px padding, and the 26px taskbar icon above its running dot,
+ * would otherwise force a 36px minimum and silently defeat the preset. */
+.tupai-panel-compact .tupai-indicator {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px;
+}
+
+.tupai-panel-compact .tupai-launch-icon,
+.tupai-light-glass .tupai-panel-compact .tupai-launch-icon {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 1px;
+}
+
+.tupai-panel-compact .tupai-clock-button {
+  padding: 1px 6px;
+}
+
+.tupai-panel-compact .tupai-workspace-pill {
+  padding: 2px 6px;
+}
+
+.tupai-panel-compact .tupai-layout-pill {
+  padding: 1px 6px;
+}
+
+.tupai-panel-large .tupai-launch-icon {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 2px;
+}
+
+.tupai-panel .tupai-indicator:hover {
+  color: rgba(255, 255, 255, 1);
+  background-color: alpha(#ffffff, 0.14);
+}
+
+.tupai-light-glass .tupai-panel-compact .tupai-launch-icon {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px;
+}
+
+/* Compact hides nothing, so every child has to fit 34px: the 28px indicator
+ * box plus its 2px padding, and the 26px taskbar icon above its running dot,
+ * would otherwise force a 36px minimum and silently defeat the preset. */
+.tupai-panel-compact .tupai-indicator {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px;
+}
+
+.tupai-panel-compact .tupai-launch-icon,
+.tupai-light-glass .tupai-panel-compact .tupai-launch-icon {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 1px;
+}
+
+.tupai-panel-compact .tupai-clock-button {
+  padding: 1px 6px;
+}
+
+.tupai-panel-compact .tupai-workspace-pill {
+  padding: 2px 6px;
+}
+
+.tupai-panel-compact .tupai-layout-pill {
+  padding: 1px 6px;
+}
+
+.tupai-panel-large .tupai-launch-icon {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 2px;
+}
+
+.tupai-panel .tupai-indicator:hover {
+  color: rgba(10, 12, 16, 1);
+  background-color: alpha(#000000, 0.08);
+}
+
+.tupai-panel .tupai-clock {
+  font-weight: bold;
+}
+
+.tupai-launch-icon {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.tupai-launch-icon:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-launch-icon:active {
+  background-color: @cr_active;
+}
+
+/* Immediate launch feedback on a pinned taskbar icon. */
+.tupai-launch-icon.tupai-launching {
+  background-color: @cr_accent_soft;
+  border-color: alpha(@cr_accent, 0.65);
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.28);
+}
+
+.tupai-running-dot {
+  background-color: @cr_border_strong;
+  border-radius: 999px;
+}
+
+.tupai-running-dot.tupai-running-active {
+  background-color: @cr_accent;
+}
+
+/* A slot whose window is focused reads as pressed, like a Windows taskbar. */
+.tupai-launch-icon.tupai-taskbar-focused {
+  background-color: @cr_hover;
+  border-color: @cr_border_strong;
+}
+
+/* Drag-and-drop hover announces "drop activates here" immediately. */
+.tupai-launch-icon.tupai-dnd-hover {
+  border: 1.5px solid @cr_accent;
+  background-color: alpha(@cr_accent, 0.22);
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.32);
+}
+
+.tupai-light-glass .tupai-launch-icon.tupai-dnd-hover {
+  border: 1.5px solid @cr_accent;
+  background-color: alpha(@cr_accent, 0.22);
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.26);
+}
+
+/* Minimized windows keep their dot but dim the icon. */
+.tupai-launch-icon.tupai-taskbar-minimized image,
+.tupai-launch-icon.tupai-taskbar-hidden image {
+  opacity: 0.55;
+}
+
+.tupai-running-dot.tupai-running-focused {
+  min-width: 10px;
+}
+
+/* Compact count badge on a taskbar slot that groups several windows. */
+.tupai-multi-window-badge {
+  min-width: 11px;
+  min-height: 11px;
+  padding: 0 3px;
+  border: 1px solid alpha(#000000, 0.28);
+  border-radius: 999px;
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  font-size: 9px;
+  font-weight: bold;
+}
+
+.tupai-panel .tupai-indicator.tupai-bt-off {
+  opacity: 0.55;
+}
+
+.tupai-indicator {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  color: @cr_text_muted;
+  box-shadow: none;
+}
+
+.tupai-indicator:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-workspace-pill {
+  padding: 4px 7px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: alpha(#ffffff, 0.06);
+}
+
+.tupai-light-glass .tupai-workspace-pill {
+  background-color: alpha(#000000, 0.04);
+}
+
+.tupai-workspace-pill:hover {
+  border-color: @cr_border_strong;
+  background-color: alpha(#ffffff, 0.11);
+}
+
+.tupai-light-glass .tupai-workspace-pill:hover {
+  background-color: alpha(#000000, 0.08);
+}
+
+/* The DrawingArea reads `@cr_accent` through its foreground color while the
+ * enclosing `.tupai-workspace-pill` supplies the dark/light dot ink. */
+.tupai-workspace-track {
+  color: @cr_accent;
+}
+
+.tupai-layout-pill {
+  min-width: 26px;
+  padding: 2px 7px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: alpha(#ffffff, 0.06);
+}
+
+.tupai-light-glass .tupai-layout-pill {
+  background-color: alpha(#000000, 0.04);
+}
+
+.tupai-layout-pill:hover {
+  border-color: @cr_border_strong;
+}
+
+.tupai-layout-code {
+  font-size: 11px;
+  font-weight: bold;
+  letter-spacing: 0.4px;
+}
+
+/* Workspace dots: white on dark glass, near-black on light glass, so the
+ * inactive dots stay crisp against the panel instead of melting into it. */
+.tupai-workspace-dot {
+  min-width: 5px;
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: alpha(#ffffff, 0.88);
+}
+
+.tupai-light-glass .tupai-workspace-dot {
+  background-color: alpha(#1c1c1e, 0.62);
+}
+
+/* The active workspace is a wider pill in the accent colour. */
+.tupai-workspace-dot.tupai-workspace-active {
+  min-width: 12px;
+  background-color: @cr_accent;
+}
+
+.tupai-badge {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  font-size: 10px;
+  font-weight: bold;
+}
+
+/* Fixed icon slot for the Side Panel trigger. The badge is an overlay child,
+ * so its digits never widen this box or shift neighboring indicators. The
+ * 28×26 box keeps room for the bell lower-left while staying inside the
+ * Compact panel's 34 px height. */
+.tupai-notification-slot {
+  min-width: 28px;
+  min-height: 26px;
+}
+
+/* Compact corner pill: override the base badge metrics so 1-, 2- and 3-char
+ * counts stay centered and never become a wide bar over the bell glyph. */
+.tupai-badge-overlay {
+  min-width: 12px;
+  min-height: 12px;
+  padding: 0 3px;
+  font-size: 8.5px;
+  line-height: 1;
+  border: 1px solid alpha(#000000, 0.28);
+}
+
+/* ---------------------------------------------------------- live recording */
+
+.tupai-rec-pill {
+  min-height: 24px;
+  padding: 2px 8px;
+  margin: 0 2px;
+  border: 1px solid alpha(@cr_destructive, 0.58);
+  border-radius: 999px;
+  background-color: alpha(@cr_destructive, 0.16);
+  color: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 0 10px alpha(@cr_destructive, 0.18);
+}
+
+.tupai-light-glass .tupai-rec-pill {
+  color: rgba(16, 18, 22, 0.92);
+}
+
+.tupai-rec-pill:hover {
+  border-color: @cr_destructive;
+  background-color: alpha(@cr_destructive, 0.28);
+}
+
+.tupai-rec-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: @cr_destructive;
+  box-shadow:
+    0 0 6px alpha(@cr_destructive, 0.95),
+    0 0 12px alpha(@cr_destructive, 0.55);
+}
+
+.tupai-rec-label {
+  font-family: monospace;
+  font-feature-settings: "tnum" 1;
+  font-size: 11px;
+  font-weight: bold;
+  letter-spacing: 0.4px;
+}
+
+/* ----------------------------------------------------------------- island */
+
+.tupai-peek-island {
+  min-height: 34px;
+  padding: 0 10px;
+  margin: 6px;
+  border: 1px solid @cr_border;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px alpha(#000000, 0.3);
+}
+
+.tupai-peek-island .tupai-clock {
+  font-weight: bold;
+  margin-right: 2px;
+}
+
+.tupai-island-separator {
+  background-color: @cr_border_strong;
+}
+
+/* The fullscreen island reuses BottomPanel's numberless workspace pill. */
+.tupai-peek-island .tupai-workspace-pill {
+  margin: 0 2px;
+}
+
+/* Quick toggles: Wi-Fi, mute, DND, surface mode. */
+.tupai-island-toggle {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px;
+  border-radius: 6px;
+  color: @cr_text_muted;
+}
+
+.tupai-island-toggle:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-island-toggle.tupai-island-active {
+  color: @cr_accent;
+  background-color: alpha(@cr_accent, 0.20);
+}
+
+.tupai-peek-island .tupai-island-toggle.tupai-island-active image {
+  color: @cr_accent;
+}
+
+/* Subtle fullscreen edge-lock pin and its shortcut hint. */
+.tupai-peek-island .tupai-edge-lock {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 1px;
+  border-radius: 999px;
+  color: @cr_text_muted;
+}
+
+.tupai-peek-island .tupai-edge-lock:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-edge-hint {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: @cr_text_muted;
+  margin: 0 4px 0 2px;
+}
+
+.tupai-edge-hint.tupai-edge-locked {
+  color: @cr_accent;
+}
+
+/* ------------------------------------------------------- notification toast */
+
+.tupai-notification-toast {
+  min-height: 40px;
+  padding: 10px 12px;
+  margin: 8px;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  box-shadow: 0 10px 28px alpha(#000000, 0.35);
+}
+
+button.tupai-toast-close,
+button.tupai-notification-close {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+button.tupai-toast-close:hover,
+button.tupai-notification-close:hover {
+  background-color: alpha(@cr_text, 0.10);
+  color: @cr_text;
+}
+
+button.tupai-toast-close:active,
+button.tupai-notification-close:active {
+  background-color: alpha(@cr_text, 0.16);
+}
+
+/* Transparent: the chrome stays *glass*.
+ *
+ * The fill still comes from the glass tokens, so this mode keeps the Material
+ * tint and the Glass Opacity setting; only the depth (hairline + shadow) drops,
+ * so the desktop reads through it. */
+.tupai-matte-glass .tupai-panel,
+.tupai-matte-glass .tupai-preview-hud,
+.tupai-matte-glass .tupai-peek-island,
+.tupai-matte-glass .tupai-notification-toast,
+.tupai-matte-glass .tupai-volume-osd {
+  background-color: @cr_glass_float;
+  border-color: @cr_border;
+  box-shadow: 0 6px 18px alpha(#000000, 0.26);
+}
+
+.tupai-matte-glass .tupai-overview-card,
+.tupai-matte-glass .tupai-workspace-card,
+.tupai-matte-glass .tupai-quick-popover,
+.tupai-matte-glass .tupai-side-panel,
+.tupai-matte-glass popover.tupai-context-menu > contents,
+.tupai-matte-glass popover.tupai-window-preview > contents,
+.tupai-matte-glass popover.tupai-confirm > contents {
+  background-color: @cr_glass_card;
+  border-color: @cr_border;
+  box-shadow: 0 16px 44px alpha(#000000, 0.38);
+}
+
+/* Solid: every shell surface drops transparency entirely. `@cr_chrome` and
+ * `@cr_content` are opaque palette tokens, so both themes stay correct. */
+.tupai-solid-surface .tupai-panel,
+.tupai-solid-surface .tupai-preview-hud,
+.tupai-solid-surface .tupai-peek-island,
+.tupai-solid-surface .tupai-notification-toast,
+.tupai-solid-surface .tupai-volume-osd {
+  background-color: @cr_chrome;
+  border-color: @cr_border;
+  box-shadow: 0 6px 18px alpha(#000000, 0.26);
+}
+
+.tupai-solid-surface .tupai-overview-card,
+.tupai-solid-surface .tupai-workspace-card,
+.tupai-solid-surface .tupai-quick-popover,
+.tupai-solid-surface .tupai-side-panel,
+.tupai-solid-surface popover.tupai-context-menu > contents,
+.tupai-solid-surface popover.tupai-window-preview > contents,
+.tupai-solid-surface popover.tupai-confirm > contents {
+  background-color: @cr_content;
+  border-color: @cr_border;
+  box-shadow: 0 16px 44px alpha(#000000, 0.38);
+}
+
+.tupai-solid-surface .tupai-quick-section,
+.tupai-solid-surface .tupai-side-section {
+  background-color: @cr_surface;
+}
+
+.tupai-quick-popover {
+  padding: 12px;
+  border-radius: 12px;
+}
+
+.tupai-quick-section {
+  padding: 8px 10px;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  background-color: alpha(@cr_surface, 0.72);
+}
+
+.tupai-accent-swatches {
+  margin: 2px 0;
+}
+
+.tupai-accent-swatch {
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px alpha(@cr_text, 0.22);
+  transition: box-shadow 120ms ease-out;
+}
+
+.tupai-accent-swatch:hover {
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.65);
+}
+
+.tupai-quick-section entry.tupai-accent-hex {
+  min-width: 72px;
+  font-family: monospace;
+}
+
+.tupai-quick-section entry.tupai-invalid {
+  box-shadow: 0 0 0 1px @cr_destructive;
+}
+
+.tupai-volume-osd {
+  min-height: 34px;
+  padding: 6px 14px;
+  margin: 0 0 50px 0;
+  border: 1px solid @cr_border;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px alpha(#000000, 0.32);
+}
+
+.tupai-osd-bar trough {
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: alpha(@cr_text, 0.16);
+}
+
+.tupai-osd-bar progress {
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: @cr_accent;
+}
+
+/* ------------------------------------------------------------- alt-tab HUD
+ *
+ * Horizontal glass switcher driven by the compositor's Alt+Tab state.
+ */
+.tupai-alt-tab {
+  padding: 12px;
+  border-radius: 14px;
+}
+
+.tupai-alt-tab-scroller {
+  background-color: transparent;
+}
+
+.tupai-alt-tab-row {
+  padding: 2px;
+}
+
+.tupai-alt-tab-item {
+  padding: 8px;
+  border: 1px solid @cr_border;
+  border-radius: 10px;
+  background-color: alpha(#ffffff, 0.04);
+}
+
+.tupai-alt-tab-item.tupai-alt-tab-selected {
+  border-color: @cr_accent;
+  background-color: @cr_accent_soft;
+  box-shadow: 0 0 0 1px @cr_accent;
+}
+
+.tupai-alt-tab-preview,
+.tupai-alt-tab-placeholder {
+  border-radius: 6px;
+}
+
+.tupai-alt-tab-thumb {
+  border-radius: 6px;
+  background-color: alpha(#000000, 0.25);
+}
+
+.tupai-alt-tab-placeholder {
+  background-color: alpha(#000000, 0.18);
+}
+
+.tupai-alt-tab-title {
+  font-size: 12px;
+  font-weight: bold;
+  color: @cr_text;
+}
+
+.tupai-alt-tab-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: alpha(@cr_accent, 0.22);
+  color: @cr_accent;
+  font-size: 10px;
+  font-weight: bold;
+}
+
+.tupai-alt-tab-count {
+  background-color: alpha(@cr_accent, 0.34);
+  color: @cr_text;
+}
+
+/* ------------------------------------------------------------------ scrim
+ *
+ * The overlay backdrop is a plain dim tint, so the wallpaper and windows stay
+ * faintly readable through the scrim.
+ */
+
+.tupai-scrim {
+  background-color: rgba(10, 12, 16, 0.48);
+}
+
+/* The scrim carries enough weight that the cards read as raised without a
+ * backdrop filter behind them. */
+.tupai-matte-glass .tupai-scrim {
+  background-color: rgba(10, 12, 16, 0.58);
+}
+
+.tupai-light-glass .tupai-scrim {
+  background-color: rgba(12, 14, 18, 0.36);
+}
+
+/* ------------------------------------------------------- fullscreen overview
+ *
+ * `Super` owns the whole output: a dark dimmed scrim, then a transparent
+ * full-width container (24px outer margins) holding the Workspace Overview
+ * strip and the launcher / Quick Settings cards. Only the cards carry glass.
+ */
+
+.tupai-overview {
+  padding: 0;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.tupai-overview-card {
+  padding: 16px;
+  border-radius: 10px;
+}
+
+/* Centered Start sheet; fixed dimensions come from Rust (`compact_sheet_size`). */
+.tupai-overview-launcher {
+  padding: 14px;
+}
+
+.tupai-start-sheet {
+  border-radius: 12px;
+}
+
+.tupai-sheet-divider {
+  min-height: 1px;
+  background-color: @cr_border;
+}
+
+.tupai-sheet-footer {
+  padding-top: 4px;
+}
+
+/* Start Sheet profile pill: squircle avatar + display name, left of the
+ * session actions. Clicking opens the Accounts page. */
+.tupai-profile-pill {
+  min-height: 28px;
+  padding: 2px 9px 2px 3px;
+  border: 1px solid @cr_border;
+  border-radius: 9px;
+  background-color: alpha(@cr_surface, 0.55);
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-profile-pill:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-profile-avatar {
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  background-color: @cr_accent_soft;
+  padding: 0;
+}
+
+.tupai-profile-avatar-initials {
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0;
+}
+
+.tupai-profile-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.tupai-launcher-search {
+  min-height: 32px;
+  border-radius: 6px;
+  border: 1px solid @cr_border;
+  background-color: @cr_surface;
+}
+
+/* Inline calculator result card above the launcher search results. */
+.tupai-calc-banner {
+  padding: 6px 8px;
+  border: 1px solid alpha(@cr_accent, 0.35);
+  border-radius: 8px;
+  background-color: alpha(@cr_surface, 0.72);
+}
+
+.tupai-calc-icon {
+  color: @cr_accent;
+}
+
+.tupai-calc-expr {
+  color: @cr_text;
+  font-size: 13px;
+  font-weight: 600;
+  font-feature-settings: "tnum" 1;
+}
+
+.tupai-calc-action {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: @cr_surface;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+  font-size: 11px;
+}
+
+.tupai-calc-action:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-register-btn {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: @cr_surface;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-register-btn:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-app-grid {
+  padding: 2px;
+  background-color: transparent;
+}
+
+.tupai-app-tile {
+  padding: 6px 4px;
+  min-width: 0;
+  min-height: 78px;
+  border: none;
+  border-radius: 8px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.tupai-app-tile:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-app-tile:active {
+  background-color: @cr_accent_soft;
+}
+
+/* Immediate launch feedback on a clicked Start tile. */
+.tupai-app-tile.tupai-launching {
+  background-color: @cr_accent_soft;
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.30);
+  transition: background-color 120ms ease-out, box-shadow 180ms ease-out;
+}
+
+.tupai-app-tile-name {
+  font-size: 11px;
+  color: @cr_text;
+}
+
+.tupai-app-list {
+  background-color: transparent;
+}
+
+.tupai-app-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.tupai-app-row:hover {
+  background-color: @cr_hover;
+}
+
+list.tupai-app-list row {
+  border-radius: 6px;
+}
+
+list.tupai-app-list row:selected .tupai-app-row {
+  background-color: @cr_accent_soft;
+}
+
+.tupai-notification {
+  padding: 10px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: @cr_surface;
+}
+
+.tupai-qs-toggle {
+  padding: 7px 9px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: @cr_surface;
+}
+
+.tupai-session-actions {
+  padding: 6px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: @cr_surface;
+}
+
+.tupai-session-action {
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: @cr_text_muted;
+}
+
+.tupai-session-action:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+/* ------------------------------------------------------------ empty state */
+
+.tupai-empty-state {
+  padding: 22px 8px;
+}
+
+.tupai-empty-bell {
+  color: @cr_text_muted;
+  opacity: 0.55;
+}
+
+.tupai-empty-title {
+  font-weight: bold;
+  color: @cr_text_muted;
+}
+
+/* ------------------------------------------------------- segmented switcher */
+
+.tupai-segmented {
+  padding: 3px;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  background-color: alpha(#ffffff, 0.05);
+}
+
+.tupai-segment {
+  min-height: 24px;
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+.tupai-segment:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-segment.tupai-segment-active {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+/* --------------------------------------------------------- context menu */
+
+/* Single-layer popovers: the positioning shell stays transparent and every
+ * frame/shadow lives on `> contents` alone. A nested card inside was what
+ * produced the double border and layered boxes. */
+popover.tupai-context-menu,
+popover.tupai-confirm,
+popover.tupai-window-preview {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  padding: 0;
+  margin: 0;
+}
+
+popover.tupai-context-menu > contents {
+  padding: 4px;
+  border-radius: 8px;
+}
+
+/* Menu rows must appear instantly and never animate while the first row is
+ * mapped; GTK's default button transitions read as a bottom-row blink. */
+.tupai-context-menu,
+.tupai-context-item {
+  transition: none;
+  animation: none;
+}
+
+popover.tupai-confirm > contents {
+  padding: 12px;
+  border-radius: 10px;
+}
+
+popover.tupai-window-preview > contents {
+  padding: 8px;
+  border-radius: 10px;
+}
+
+.tupai-context-item {
+  min-height: 26px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 4px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+/* Pointer-opened menus must never paint a focus wash or ring while the first
+ * row is mapped; keyboard navigation uses .tupai-menu-active instead. */
+.tupai-context-item:focus,
+.tupai-context-item:focus-visible {
+  background-color: transparent;
+  background-image: none;
+  outline: none;
+  outline-width: 0;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+.tupai-context-item:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-context-item.tupai-menu-active {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-context-destructive {
+  color: @cr_destructive;
+}
+
+.tupai-context-destructive:hover,
+.tupai-context-destructive.tupai-menu-active {
+  background-color: alpha(@cr_destructive, 0.16);
+}
+
+/* Shell CSS loads above Tupai, so the shared pointer-idle suppression must be
+ * mirrored here: a stationary pointer on open paints nothing until real motion,
+ * while keyboard selection (.tupai-menu-active) stays visible. */
+.tupai-menu-idle .tupai-context-item:hover:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item:focus:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item:focus-visible:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item:focus-within:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item:active:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item:selected:not(.tupai-menu-active) {
+  background-color: transparent;
+  background-image: none;
+  color: @cr_text;
+  outline: none;
+  outline-width: 0;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+.tupai-menu-idle .tupai-context-item.tupai-context-destructive:hover:not(.tupai-menu-active),
+.tupai-menu-idle .tupai-context-item.tupai-context-destructive:active:not(.tupai-menu-active) {
+  background-color: transparent;
+  color: @cr_destructive;
+}
+
+.tupai-workspace-targets {
+  padding: 0 4px 4px 4px;
+}
+
+.tupai-workspace-target {
+  min-width: 24px;
+  min-height: 22px;
+  padding: 2px 0;
+  font-weight: bold;
+}
+
+/* ------------------------------------------------- multi-window preview
+ *
+ * Compact hover switcher for taskbar slots with two or more windows. */
+.tupai-window-preview-heading {
+  padding: 0 4px 4px 4px;
+  color: @cr_text_muted;
+  font-size: 11px;
+  font-weight: bold;
+}
+
+.tupai-window-preview-row {
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background-color: transparent;
+}
+
+.tupai-window-preview-row:hover {
+  border-color: @cr_border;
+  background-color: @cr_hover;
+}
+
+.tupai-window-preview-row.tupai-window-preview-focused {
+  border-color: alpha(@cr_accent, 0.55);
+  background-color: @cr_accent_soft;
+}
+
+.tupai-window-preview-open {
+  min-height: 44px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-window-preview-open:focus,
+.tupai-window-preview-open:focus-visible,
+.tupai-window-preview-close:focus,
+.tupai-window-preview-close:focus-visible {
+  background-color: transparent;
+  background-image: none;
+  outline: none;
+  outline-width: 0;
+  box-shadow: none;
+}
+
+.tupai-window-preview-open:hover {
+  background-color: transparent;
+}
+
+.tupai-window-preview-row.tupai-window-preview-minimized .tupai-window-preview-open {
+  opacity: 0.62;
+}
+
+.tupai-window-preview-scroller {
+  background-color: transparent;
+}
+
+.tupai-window-preview-thumb {
+  border-radius: 5px;
+  background-color: alpha(#000000, 0.22);
+}
+
+.tupai-window-preview-icon {
+  border-radius: 5px;
+  background-color: alpha(@cr_text, 0.08);
+}
+
+.tupai-window-preview-title {
+  color: @cr_text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tupai-window-preview-tag,
+.tupai-window-preview-state {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: @cr_surface;
+  color: @cr_text_muted;
+  font-size: 10px;
+  font-weight: bold;
+}
+
+.tupai-window-preview-state.tupai-window-preview-state-focused {
+  background-color: alpha(@cr_accent, 0.22);
+  color: @cr_accent;
+}
+
+.tupai-window-preview-state.tupai-window-preview-state-minimized {
+  background-color: alpha(@cr_text, 0.12);
+  color: @cr_text_muted;
+}
+
+.tupai-window-preview-close {
+  min-width: 24px;
+  min-height: 24px;
+  margin-right: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.tupai-window-preview-close:hover {
+  background-color: alpha(@cr_destructive, 0.18);
+  color: @cr_destructive;
+}
+
+/* ------------------------------------------------------------ session bar
+ *
+ * Compact, horizontally centered pill card at the bottom of the overview. */
+
+.tupai-session-pill {
+  padding: 6px;
+}
+
+.tupai-session-bar {
+  padding: 0;
+}
+
+.tupai-session-divider {
+  min-width: 1px;
+  margin: 2px 4px;
+  background-color: @cr_border;
+}
+
+.tupai-session-button {
+  min-height: 26px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+.tupai-session-button:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-session-danger:hover {
+  background-color: @cr_destructive;
+  border-color: @cr_destructive;
+  color: #ffffff;
+}
+
+/* ---------------------------------------------------- workspace overview */
+
+.tupai-overview-workspaces {
+  background-color: transparent;
+}
+
+/* Wallpaper backdrop inside each workspace cell, with a dark scrim so the
+ * 1px dividers, miniatures and the active accent border stay crisp. */
+.tupai-workspace-backdrop {
+  background-color: @cr_bg;
+}
+
+.tupai-workspace-scrim {
+  background-color: alpha(#000000, 0.28);
+}
+
+.tupai-light-glass .tupai-workspace-scrim {
+  background-color: alpha(#000000, 0.14);
+}
+
+/* Single continuous glass strip containing joined workspace cells. */
+.tupai-workspace-strip {
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid @cr_border;
+  background-image: none;
+}
+
+.tupai-workspace-scroller {
+  background-color: transparent;
+}
+
+.tupai-workspace-joined {
+  border-radius: 6px;
+  border: 1px solid @cr_border;
+  background-color: alpha(#000000, 0.16);
+}
+
+.tupai-light-glass .tupai-workspace-joined {
+  background-color: alpha(#000000, 0.06);
+}
+
+.tupai-workspace-cells {
+  background-color: transparent;
+}
+
+.tupai-workspace-cell {
+  background-color: transparent;
+}
+
+.tupai-workspace-cell-joined {
+  border-left: 1px solid @cr_border;
+}
+
+.tupai-workspace-cell-active {
+  box-shadow: inset 0 0 0 2px @cr_accent;
+  background-color: alpha(@cr_accent, 0.12);
+}
+
+.tupai-workspace-canvas {
+  background-color: transparent;
+}
+
+/* Miniature window: hairline border, subtle top chrome, app icon, accent when focused. */
+.tupai-workspace-mini {
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid alpha(#ffffff, 0.36);
+  border-radius: 4px;
+  background-color: alpha(#ffffff, 0.12);
+  background-image: none;
+  box-shadow: none;
+}
+
+.tupai-workspace-mini:hover {
+  border-color: alpha(#ffffff, 0.65);
+  background-color: alpha(#ffffff, 0.20);
+}
+
+.tupai-workspace-mini.tupai-workspace-mini-focused {
+  border-color: @cr_accent;
+  background-color: alpha(@cr_accent, 0.32);
+}
+
+.tupai-workspace-thumb {
+  border-radius: 3px;
+  background-color: alpha(#000000, 0.25);
+}
+
+.tupai-workspace-badge {
+  min-width: 12px;
+  min-height: 12px;
+  padding: 1px;
+  border-radius: 3px;
+  background-color: alpha(#000000, 0.55);
+}
+
+.tupai-workspace-mini-chrome {
+  min-height: 3px;
+  border-bottom: 1px solid alpha(#ffffff, 0.18);
+  background-color: alpha(#ffffff, 0.10);
+}
+
+.tupai-workspace-mini image {
+  opacity: 0.90;
+}
+
+.tupai-workspace-add {
+  min-width: 24px;
+  min-height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+.tupai-workspace-add:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+/* ---------------------------------------------------------- Start canvas
+ *
+ * Windows 8.1-inspired Pinned groups: calm named sections of Compact and Wide
+ * tiles, no Metro flashiness.
+ */
+
+.tupai-start-group {
+  margin-bottom: 4px;
+}
+
+.tupai-start-group-name {
+  font-weight: bold;
+  color: @cr_text;
+}
+
+.tupai-start-group-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+.tupai-start-group-btn:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-start-grid {
+  padding: 2px;
+  background-color: transparent;
+}
+
+/* Wide featured tile: calm glass card with icon, title, exec subtitle.
+ * Shares the fixed tile metrics so Pinned and All Apps cells match exactly. */
+.tupai-start-wide {
+  padding: 6px 4px;
+  min-width: 0;
+  min-height: 78px;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  background-color: @cr_surface;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-start-wide:hover {
+  border-color: @cr_accent;
+  background-color: @cr_hover;
+}
+
+.tupai-start-wide.tupai-launching {
+  background-color: @cr_accent_soft;
+  border-color: alpha(@cr_accent, 0.65);
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.28);
+}
+
+.tupai-start-wide-child .tupai-start-wide:focus {
+  border-color: @cr_accent;
+}
+
+.tupai-start-wide-name {
+  font-weight: bold;
+  color: @cr_text;
+}
+
+.tupai-start-wide-sub {
+  font-size: 10px;
+  color: @cr_text_muted;
+}
+
+/* Integrated Edit Applications pane (inside the launcher stack). */
+.tupai-edit-page {
+  padding: 4px;
+}
+
+.tupai-edit-form {
+  padding: 6px;
+}
+
+.tupai-editor-row {
+  border-radius: 6px;
+  background-color: transparent;
+}
+
+/* -------------------------------------------------------------- preview HUD */
+
+.tupai-preview-hud {
+  padding: 5px 7px;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px alpha(#000000, 0.22);
+}
+
+.tupai-hud-button {
+  min-height: 24px;
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+
+.tupai-preview-hud .tupai-value {
+  padding: 0 4px;
+  color: @cr_text_muted;
+}
+
+/* --------------------------------------------------- native layer surfaces
+ * A wlr-layer-shell surface is positioned by the compositor, so any CSD
+ * shadow, margin or radius would become part of the committed buffer and
+ * inflate the surface (a 38px panel would commit an 86px buffer, leaving a
+ * grey strip above it). Strip every decoration; the panel keeps its own 1px
+ * top hairline.
+ */
+window.delima-layer,
+window.delima-layer.csd,
+window.delima-layer:backdrop,
+window.delima-layer .csd,
+window.delima-layer.csd:backdrop {
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-width: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  -gtk-icon-shadow: none;
+  transition: none;
+}
+
+/* The panel widget inside a layer surface: flat, hairline only. */
+window.delima-layer .tupai-panel {
+  margin: 0;
+  border-radius: 0;
+  border-width: 0;
+  /* The hairline is drawn inside the panel, so the committed surface stays
+   * exactly the panel height instead of height + 1px. */
+  box-shadow: inset 0 1px @cr_border;
+}
+
+window.delima-layer .tupai-quick-popover,
+window.delima-layer .tupai-side-panel {
+  margin: 0;
+  box-shadow: none;
+}
+
+.tupai-side-panel {
+  padding: 14px;
+  border-radius: 12px;
+}
+
+/* The Side Panel sections sit inside the panel's glass card, so they take the
+ * same translucent surface fill as the tray popover's sections. Without it a
+ * section had no fill of its own and kept whatever the parent painted before a
+ * Tinted Surfaces toggle. */
+.tupai-side-section {
+  padding: 10px;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  background-color: alpha(@cr_surface, 0.72);
+}
+
+.tupai-sidepanel-trigger {
+  padding: 2px 6px;
+}
+
+.tupai-clock-button {
+  padding: 2px 8px;
+}
+
+.tupai-tray-page {
+  padding: 2px;
+}
+
+/* Live clock header: tabular figures so the seconds never reflow the line. */
+.tupai-calendar-clock {
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid @cr_border;
+  margin-bottom: 2px;
+}
+
+.tupai-calendar-time {
+  font-size: 30px;
+  font-weight: 300;
+  letter-spacing: 0.5px;
+  color: @cr_text;
+  font-feature-settings: "tnum" 1;
+}
+
+.tupai-calendar-date {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.tupai-calendar-weekday {
+  padding: 2px 0;
+  color: @cr_text_muted;
+}
+
+.tupai-calendar-day {
+  border-radius: 6px;
+  font-size: 12px;
+  color: @cr_text;
+}
+
+.tupai-calendar-day.tupai-calendar-muted {
+  color: @cr_text_muted;
+  opacity: 0.45;
+}
+
+.tupai-calendar-day.tupai-calendar-today {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  font-weight: bold;
+}
+
+.tupai-calendar-today-btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  min-height: 22px;
+}
+
+.tupai-tray-list-row {
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.tupai-tray-list-row:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-tray-list-row.tupai-tray-row-active {
+  background-color: @cr_accent_soft;
+  border-color: alpha(@cr_accent, 0.38);
+}
+
+.tupai-tray-check {
+  color: @cr_accent;
+}
+
+.tupai-tray-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid @cr_border;
+  background-color: alpha(@cr_surface, 0.68);
+  color: @cr_text_muted;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.tupai-audio-mute-active {
+  color: @cr_accent;
+}
+
+
+scale > trough > highlight,
+scale > trough > fill { background-color: @cr_accent; border-radius: 999px; }
+scale > trough > slider { background-color: @cr_on_accent; border: 1px solid @cr_accent; }
+entry:focus-within { border-color: @cr_accent; outline-color: alpha(@cr_accent, 0.58); outline-width: 0; box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22); }
+searchentry:focus-within { border-color: @cr_accent; outline-color: alpha(@cr_accent, 0.58); outline-width: 0; box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22); }
+
+/* ------------------------------------------------ focus rings
+ *
+ * `shell.css` loads at application priority, above Tupai, so the stock theme's
+ * blue `:focus-visible` outline has to be re-stated here as well or the tray
+ * popovers, the drawer search and the panel controls keep the Adwaita blue.
+ *
+ * Listed per leaf control, never as `*:focus-visible`: the shell's layer
+ * surfaces are windows, and a wildcard drew a ring around the whole panel, tray
+ * popover and side panel when Tab moved focus into them.
+ */
+checkbutton:focus-visible,
+checkbutton check:focus-visible,
+checkbutton radio:focus-visible,
+button:focus-visible,
+switch:focus-visible,
+row:focus-visible {
+  outline: 2px solid alpha(@cr_accent, 0.58);
+  outline-offset: 1px;
+}
+
+/* Shell surfaces are containers: no ring, ever. */
+.tupai-panel,
+.tupai-panel *,
+.tupai-tray,
+.tupai-tray-popover,
+.tupai-side-panel,
+.tupai-peek-island,
+.tupai-notification-toast,
+.tupai-drawer,
+.tupai-overlay,
+.tupai-quick-settings,
+.tupai-launcher,
+window,
+headerbar,
+windowhandle,
+scrolledwindow,
+viewport,
+box,
+stack,
+overlay,
+revealer,
+list,
+listbox,
+flowbox {
+  outline: none;
+  outline-width: 0;
+}
+
+/* Rows inside the shell's lists are leaves, so they keep an inset ring. */
+.tupai-side-panel row:focus-visible,
+.tupai-tray row:focus-visible,
+.tupai-notification:focus-visible {
+  outline: 2px solid alpha(@cr_accent, 0.58);
+  outline-offset: -2px;
+}
+
+button.destructive-action:focus-visible,
+entry.tupai-invalid:focus-within {
+  outline-color: alpha(@cr_destructive, 0.58);
+  outline: 2px solid alpha(@cr_destructive, 0.58);
+}
+text selection, selection { background-color: @cr_accent; color: @cr_on_accent; }
+
+/* ------------------------------------------------ clipboard picker selection
+ *
+ * The picker is a real `GtkListBox` with `Single` selection, so the stock theme
+ * paints `list > row:selected` in its own blue. Nothing here set that rule, so
+ * the selected history entry was the one surface still blue with a custom
+ * accent. Both the row and the hover state follow the accent now.
+ */
+.tupai-clipboard-list {
+  background-color: transparent;
+}
+
+.tupai-clipboard-list > row {
+  border-radius: 6px;
+}
+
+.tupai-clipboard-list > row:hover {
+  background-color: @cr_hover;
+}
+
+.tupai-clipboard-list > row:selected,
+.tupai-clipboard-list > row:selected:hover {
+  background-color: @cr_accent_soft;
+  color: @cr_text;
+}
+
+.tupai-clipboard-list > row:selected .tupai-clipboard-preview {
+  color: @cr_text;
+}
+
+/* ------------------------------------------------ notification actions
+ *
+ * Action buttons sit inside a notification row and the transient toast. They
+ * are ordinary leaf buttons, so they inherit the accent focus ring; the spacing
+ * keeps them clear of the body text and the row's dismiss control.
+ */
+.tupai-notification-actions {
+  margin-top: 6px;
+}
+
+.tupai-notification .tupai-notification-actions {
+  margin: 4px 0;
+}
+
+.tupai-notification-actions > flowboxchild,
+.tupai-side-tray-apps > flowboxchild {
+  padding: 0;
+}
+
+.tupai-notification-action {
+  min-height: 22px;
+  padding: 2px 10px;
+  border-radius: 5px;
+  font-size: 0.92em;
+  background-color: alpha(@cr_accent, 0.16);
+  color: @cr_text;
+  border: 1px solid alpha(@cr_accent, 0.34);
+}
+
+.tupai-notification-action:hover {
+  background-color: alpha(@cr_accent, 0.26);
+}
+
+.tupai-notification-action:active {
+  background-color: alpha(@cr_accent, 0.34);
+}
+
+/* ------------------------------------------------------- screenshot picker */
+
+.tupai-screenshot-overlay {
+  background-color: #000000;
+}
+
+/* The drawing area reads the palette accent through its foreground color. */
+.tupai-screenshot-area {
+  color: @cr_accent;
+}
+
+.tupai-screenshot-size-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background-color: alpha(#000000, 0.78);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: bold;
+}
+
+.tupai-screenshot-actions {
+  padding: 6px 8px;
+  border-radius: 999px;
+  background-color: alpha(#18181b, 0.88);
+  border: 1px solid alpha(#ffffff, 0.14);
+  box-shadow: 0 8px 28px alpha(#000000, 0.35);
+}
+
+.tupai-screenshot-actions button {
+  min-height: 24px;
+  padding: 3px 12px;
+  border-radius: 999px;
+}
+
+.tupai-screenshot-primary {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+/* Side Panel marquee: clipped single-line viewport for long titles/bodies.
+ * The panel keeps a fixed 340px width; overflow scrolls horizontally instead
+ * of stretching the sidebar. */
+.tupai-marquee {
+  min-width: 0;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+
+.tupai-marquee > label {
+  min-width: 0;
+}
+
+/* Waydroid keymapper. Only accents inherit desktop theme settings. */
+window.delima-km-surface {
+  background: transparent;
+}
+.delima-km-root.editing {
+  background: rgba(11, 14, 20, 0.42);
+  border: 2px solid alpha(@cr_accent, 0.72);
+}
+.delima-km-hint {
+  background: rgba(17, 19, 23, 0.78);
+  color: #f2f5fa;
+  border: 1px solid alpha(@cr_accent, 0.48);
+  border-radius: 16px;
+  padding: 16px 22px;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+.delima-km-hint.delima-km-listen {
+  border-color: @cr_accent;
+  box-shadow:
+    0 0 0 3px @cr_accent_soft,
+    0 4px 16px rgba(0, 0, 0, 0.25);
+}
+.delima-km-bar,
+.delima-km-panel,
+popover.delima-km-menu > contents {
+  background: rgba(17, 19, 23, 0.94);
+  color: #f2f5fa;
+  border: 1px solid alpha(@cr_accent, 0.48);
+  border-radius: 16px;
+  padding: 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  font-size: 13px;
+}
+.delima-km-bar {
+  padding: 7px 14px;
+  border-radius: 24px;
+  font-weight: 600;
+}
+button.delima-km-action,
+.delima-km-panel spinbutton,
+.delima-km-panel spinbutton button,
+.delima-km-panel spinbutton text,
+.delima-km-menu entry {
+  background: rgba(17, 19, 23, 0.75);
+  color: #f2f5fa;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  padding: 6px 10px;
+  box-shadow: none;
+}
+button.delima-km-action:hover,
+.delima-km-panel spinbutton button:hover {
+  background: @cr_accent_soft;
+  border-color: @cr_accent;
+}
+button.delima-km-primary,
+.delima-km-chip {
+  background: @cr_accent;
+  color: @cr_on_accent;
+  border: none;
+  border-radius: 99px;
+  padding: 2px 7px;
+  font-weight: 700;
+  box-shadow: none;
+}
+button.delima-km-primary:hover {
+  background: @cr_accent_hover;
+}
+button.delima-km-edge {
+  background: rgba(17, 19, 23, 0.75);
+  color: #f2f5fa;
+  border: 1px solid alpha(@cr_accent, 0.48);
+  border-radius: 99px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: none;
+}
+button.delima-km-edge:hover {
+  background: @cr_accent_soft;
+  border-color: @cr_accent;
+}
+.delima-km-button,
+.delima-km-ring,
+.delima-km-dot {
+  background: rgba(17, 19, 23, 0.52);
+  color: #ffffff;
+  border: 2px solid alpha(@cr_accent, 0.82);
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 16px;
+  text-shadow: 0 1px 3px #000000;
+}
+.delima-km-button { padding: 0 6px; }
+.delima-km-ring { background: rgba(17, 19, 23, 0.30); }
+.delima-km-dot { border: 1px solid white; }
+.delima-km-selected {
+  border-color: @cr_accent_hover;
+  box-shadow: 0 0 0 4px @cr_accent_soft;
+}
+.delima-km-letter {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @cr_accent;
+  font-size: 17px;
+  font-weight: 800;
+  text-shadow: 0 0 3px #000000, 0 1px 2px #000000;
+}
+
+/* Desktop captions remain readable over either light or dark photos. */
+flowbox.desktop-icons, flowbox.desktop-icons > flowboxchild {
+  background: transparent;
+  color: white;
+  transition: none;
+}
+flowbox.desktop-icons > flowboxchild {
+  min-width: 96px;
+  min-height: 96px;
+  border-radius: 12px;
+  padding: 8px;
+}
+flowbox.desktop-icons > flowboxchild:selected {
+  background: alpha(@accent_bg_color, 0.68);
+}
+flowbox.desktop-icons image { -gtk-icon-shadow: 0 1px 4px rgba(0,0,0,0.7); }
+flowbox.desktop-icons label {
+  color: white;
+  background: rgba(12,16,24,0.62);
+  padding: 3px 7px;
+  border-radius: 10px;
+  font-weight: 500;
+}

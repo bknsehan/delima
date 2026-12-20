@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Reader
+Comment=Read PDF, plain-text and Markdown documents
+Exec=delima-reader %U
+Icon=delima-reader
+StartupWMClass=delima-reader
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupNotify=true

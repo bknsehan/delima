@@ -1,0 +1,19 @@
+[package]
+name = "delima-terminal"
+description = "DELIMA terminal: an alacritty_terminal-backed GTK4 terminal with Tupai chrome"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tupai = { path = "../tupai" }
+gtk.workspace = true
+alacritty_terminal = { version = "0.26", default-features = false }
+pangocairo = "0.22"
+async-channel = "2"
+rustix = { version = "0.38", features = ["std", "termios", "event", "pipe"] }
+
+[lints]
+workspace = true

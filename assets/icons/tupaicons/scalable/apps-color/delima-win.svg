@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<defs>
+<linearGradient id="tupaicons-win-graphite" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2b2f37"/><stop offset="0.5" stop-color="#22252c"/><stop offset="1" stop-color="#1a1c22"/></linearGradient>
+<linearGradient id="tupaicons-win-glass-0" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#bae6fd"/><stop offset="1" stop-color="#60a5fa"/></linearGradient>
+<linearGradient id="tupaicons-win-glass-1" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#93c5fd"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
+<linearGradient id="tupaicons-win-glass-2" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
+<linearGradient id="tupaicons-win-glass-3" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+<linearGradient id="tupaicons-win-alloy" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="0.5" stop-color="#e2e8f0"/><stop offset="1" stop-color="#94a3b8"/></linearGradient>
+</defs>
+<rect x="14" y="16" width="98" height="94" rx="10" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<rect x="14" y="16" width="98" height="94" rx="10" fill="#171b24" transform="translate(1.3 1.4)"/>
+<rect x="14" y="16" width="98" height="94" rx="10" fill="url(#tupaicons-win-graphite)" stroke="#475569" stroke-width="1.2"/>
+<path d="M22 17.5H104" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-opacity="0.4"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<path d="M27 38L55 34V58L27 59Z" fill="#090b0f"/>
+<path d="M61 33L99 27V57L61 58Z" fill="#090b0f"/>
+<path d="M27 65L55 66V90L27 86Z" fill="#090b0f"/>
+<path d="M61 66L99 67V97L61 91Z" fill="#090b0f"/>
+</g>
+<path d="M27 38L55 34V58L27 59Z" fill="url(#tupaicons-win-glass-0)"/>
+<path d="M61 33L99 27V57L61 58Z" fill="url(#tupaicons-win-glass-1)"/>
+<path d="M27 65L55 66V90L27 86Z" fill="url(#tupaicons-win-glass-2)"/>
+<path d="M61 66L99 67V97L61 91Z" fill="url(#tupaicons-win-glass-3)"/>
+<path d="M28 39L54 35M62 34L98 28" fill="none" stroke="#e0f2fe" stroke-width="1.3" stroke-opacity="0.4"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<path d="M91.40 78.40 L92.60 77.20 L93.00 74.00 L93.80 73.20 L100.20 73.20 L101.00 74.00 L101.40 77.20 L102.60 78.40 L104.07 79.01 L105.77 79.01 L108.31 77.03 L109.45 77.03 L113.97 81.55 L113.97 82.69 L111.99 85.23 L111.99 86.93 L112.60 88.40 L113.80 89.60 L117.00 90.00 L117.80 90.80 L117.80 97.20 L117.00 98.00 L113.80 98.40 L112.60 99.60 L111.99 101.07 L111.99 102.77 L113.97 105.31 L113.97 106.45 L109.45 110.97 L108.31 110.97 L105.77 108.99 L104.07 108.99 L102.60 109.60 L101.40 110.80 L101.00 114.00 L100.20 114.80 L93.80 114.80 L93.00 114.00 L92.60 110.80 L91.40 109.60 L89.93 108.99 L88.23 108.99 L85.69 110.97 L84.55 110.97 L80.03 106.45 L80.03 105.31 L82.01 102.77 L82.01 101.07 L81.40 99.60 L80.20 98.40 L77.00 98.00 L76.20 97.20 L76.20 90.80 L77.00 90.00 L80.20 89.60 L81.40 88.40 L82.01 86.93 L82.01 85.23 L80.03 82.69 L80.03 81.55 L84.55 77.03 L85.69 77.03 L88.23 79.01 L89.93 79.01Z" fill="#090b0f"/>
+</g>
+<path d="M91.40 78.40 L92.60 77.20 L93.00 74.00 L93.80 73.20 L100.20 73.20 L101.00 74.00 L101.40 77.20 L102.60 78.40 L104.07 79.01 L105.77 79.01 L108.31 77.03 L109.45 77.03 L113.97 81.55 L113.97 82.69 L111.99 85.23 L111.99 86.93 L112.60 88.40 L113.80 89.60 L117.00 90.00 L117.80 90.80 L117.80 97.20 L117.00 98.00 L113.80 98.40 L112.60 99.60 L111.99 101.07 L111.99 102.77 L113.97 105.31 L113.97 106.45 L109.45 110.97 L108.31 110.97 L105.77 108.99 L104.07 108.99 L102.60 109.60 L101.40 110.80 L101.00 114.00 L100.20 114.80 L93.80 114.80 L93.00 114.00 L92.60 110.80 L91.40 109.60 L89.93 108.99 L88.23 108.99 L85.69 110.97 L84.55 110.97 L80.03 106.45 L80.03 105.31 L82.01 102.77 L82.01 101.07 L81.40 99.60 L80.20 98.40 L77.00 98.00 L76.20 97.20 L76.20 90.80 L77.00 90.00 L80.20 89.60 L81.40 88.40 L82.01 86.93 L82.01 85.23 L80.03 82.69 L80.03 81.55 L84.55 77.03 L85.69 77.03 L88.23 79.01 L89.93 79.01Z" fill="url(#tupaicons-win-alloy)" stroke="#111318" stroke-width="2"/>
+<circle cx="97" cy="94" r="8" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
+</svg>

@@ -1,0 +1,24 @@
+[package]
+name = "delima-crash-reporter"
+description = "DELIMA crash reporter (tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_crash_reporter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-crash-reporter"
+path = "src/main.rs"
+
+[dependencies]
+tupai = { path = "../tupai" }
+delima-system = { path = "../delima-system" }
+gtk.workspace = true
+
+[lints]
+workspace = true

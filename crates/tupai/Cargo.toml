@@ -1,0 +1,20 @@
+[package]
+name = "tupai"
+description = "Tupai: a compact, low-overhead GTK4 design system for the DELIMA desktop environment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gtk.workspace = true
+# Retained because `Cargo.lock` is pinned; the blur-region client code that
+# used these bindings has been removed. `gdk4-wayland` links the system
+# `gtk4-wayland` library that GTK itself uses.
+gdk4-wayland = { version = "0.11", features = ["wayland_crate", "v4_20"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[lints]
+workspace = true

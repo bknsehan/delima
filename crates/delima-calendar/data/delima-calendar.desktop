@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Comment=Plan events and keep track of your schedule
+Exec=delima-calendar %U
+Icon=delima-calendar
+StartupWMClass=io.delima.DelimaCalendar
+Terminal=false
+Categories=Office;Calendar;GTK;
+MimeType=text/calendar;
+StartupNotify=true

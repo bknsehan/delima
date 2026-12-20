@@ -1,0 +1,12 @@
+[Icon Theme]
+Name=Delima Icons
+Comment=Application icons for the DELIMA Desktop Environment
+Inherits=Adwaita,hicolor
+Directories=scalable/apps
+
+[scalable/apps]
+Size=128
+MinSize=16
+MaxSize=512
+Type=Scalable
+Context=Applications

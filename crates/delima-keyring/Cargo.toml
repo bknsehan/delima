@@ -1,0 +1,65 @@
+[package]
+name = "delima-keyring"
+description = "DELIMA Secret Service daemon, encrypted vault and PAM bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "delima_keyring"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-keyring"
+path = "src/main.rs"
+
+[[bin]]
+name = "delima-keyringd"
+path = "src/bin/delima-keyringd.rs"
+
+[[bin]]
+name = "delima-keyring-prompt"
+path = "src/bin/delima-keyring-prompt.rs"
+required-features = ["prompt-gui"]
+
+[features]
+default = ["prompt-gui"]
+# GTK4/Tupai unlock dialog binary. Disabled for lean consumers such as the PAM module.
+prompt-gui = ["dep:gtk", "dep:tupai"]
+
+[dependencies]
+aes = "0.8"
+anyhow = "1"
+argon2 = "0.5"
+async-channel = "2"
+async-io = "2"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+gtk = { workspace = true, optional = true }
+hkdf = "0.12"
+num-bigint = "0.4"
+rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tupai = { path = "../tupai", optional = true }
+zeroize = { version = "1", features = ["derive"] }
+zbus = "5"
+
+[dev-dependencies]
+# The dependency makes `cargo test` build the PAM cdylib that `tests/pam_sandbox.rs` and
+# `tests/control_socket.rs` `dlopen`; its `test-support` feature exposes safe wrappers so
+# the integration tests themselves remain free of `unsafe`. The PAM package is excluded
+# from the DELIMA workspace with its own FFI `unsafe`; `delima-keyring` itself forbids it.
+pam_delima_keyring = { path = "pam", features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true

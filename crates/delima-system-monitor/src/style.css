@@ -1,0 +1,334 @@
+/* delima-system-monitor stylesheet.
+ *
+ * Scoped under .sysmon-* classes and built exclusively from Tupai `@cr_*`
+ * palette tokens, so light/dark, accent and surface-mode switches repaint
+ * everything without a second palette or hard-coded transparency.
+ */
+
+/* ------------------------------------------------------------------ header */
+
+.sysmon-switcher {
+  background-color: transparent;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  padding: 0;
+}
+
+.sysmon-switcher button.sysmon-view-button {
+  background-image: none;
+  background-color: transparent;
+  min-height: 26px;
+  padding: 2px 11px;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  color: @cr_text_muted;
+  font-weight: 600;
+  box-shadow: none;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.sysmon-switcher button.sysmon-view-button:first-child {
+  border-radius: 5px 0 0 5px;
+}
+
+.sysmon-switcher button.sysmon-view-button:last-child {
+  border-radius: 0 5px 5px 0;
+}
+
+.sysmon-switcher button.sysmon-view-button:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.sysmon-switcher button.sysmon-view-button:checked {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+.sysmon-header-label {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.sysmon-interval {
+  min-height: 26px;
+  min-width: 62px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+/* --------------------------------------------------------------- resources */
+
+.sysmon-resources {
+  background-color: transparent;
+}
+
+.sysmon-card {
+  padding: 12px 14px;
+}
+
+.sysmon-big-value {
+  font-size: 26px;
+  font-weight: 800;
+  color: @cr_text;
+}
+
+.sysmon-chart {
+  color: @cr_accent;
+  background-color: transparent;
+}
+
+.sysmon-legend-row {
+  margin-top: -2px;
+}
+
+.sysmon-legend-item {
+  padding: 0;
+}
+
+.sysmon-legend-swatch {
+  color: @cr_accent;
+  background-color: transparent;
+}
+
+.sysmon-legend-label {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.sysmon-memory-bar {
+  color: @cr_accent;
+  background-color: transparent;
+}
+
+.sysmon-metrics {
+  margin-top: 2px;
+}
+
+.sysmon-metric-value {
+  font-family: monospace;
+  font-weight: bold;
+  color: @cr_text;
+}
+
+.sysmon-section-title {
+  font-weight: bold;
+  color: @cr_text;
+}
+
+.sysmon-rate-primary {
+  color: @cr_accent;
+  font-family: monospace;
+}
+
+.sysmon-rate-secondary {
+  color: @cr_text_muted;
+  font-family: monospace;
+}
+
+.sysmon-temp {
+  color: @cr_accent;
+  font-weight: bold;
+  font-size: 12px;
+}
+
+.sysmon-core-expander {
+  margin-top: 2px;
+}
+
+.sysmon-core-flow {
+  padding-top: 4px;
+}
+
+.sysmon-core-cell {
+  padding: 2px 0;
+}
+
+.sysmon-core-percent {
+  font-family: monospace;
+}
+
+.sysmon-core-bar > trough,
+.sysmon-swap-bar > trough,
+.sysmon-vram-bar > trough,
+.sysmon-fs-bar > trough {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: alpha(@cr_text, 0.14);
+}
+
+.sysmon-core-bar > trough > progress,
+.sysmon-swap-bar > trough > progress,
+.sysmon-vram-bar > trough > progress,
+.sysmon-fs-bar > trough > progress {
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: @cr_accent;
+  background-image: none;
+  border: none;
+}
+
+.sysmon-thermal-chip {
+  background-color: alpha(@cr_accent, 0.14);
+  border: 1px solid alpha(@cr_accent, 0.30);
+  border-radius: 5px;
+  color: @cr_text;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* --------------------------------------------------------------- processes */
+
+.sysmon-processes {
+  background-color: transparent;
+}
+
+.sysmon-process-toolbar {
+  background-color: transparent;
+}
+
+.sysmon-scope-switcher {
+  background-color: transparent;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+  padding: 0;
+}
+
+.sysmon-scope-switcher button.sysmon-scope-button {
+  background-image: none;
+  background-color: transparent;
+  min-height: 26px;
+  padding: 2px 10px;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  color: @cr_text_muted;
+  font-weight: 600;
+  box-shadow: none;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.sysmon-scope-switcher button.sysmon-scope-button:first-child {
+  border-radius: 5px 0 0 5px;
+}
+
+.sysmon-scope-switcher button.sysmon-scope-button:last-child {
+  border-radius: 0 5px 5px 0;
+}
+
+.sysmon-scope-switcher button.sysmon-scope-button:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.sysmon-scope-switcher button.sysmon-scope-button:checked {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+.sysmon-detail-key {
+  font-size: 12px;
+}
+
+.sysmon-detail-value {
+  font-family: monospace;
+  color: @cr_text;
+}
+
+.sysmon-fs-open {
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 12px;
+}
+
+.sysmon-process-headers {
+  padding-bottom: 2px;
+  border-bottom: 1px solid @cr_border;
+}
+
+.sysmon-sort-button {
+  background-image: none;
+  background-color: transparent;
+  border: none;
+  border-radius: 4px;
+  box-shadow: none;
+  min-height: 22px;
+  min-width: 0;
+  padding: 4px 0;
+  margin: 0;
+}
+
+.sysmon-sort-button:hover {
+  background-color: @cr_hover;
+}
+
+.sysmon-sort-label {
+  font-size: 11px;
+  font-weight: bold;
+  color: @cr_text_muted;
+}
+
+.sysmon-process-scroller {
+  background-color: transparent;
+}
+
+.sysmon-process-list {
+  background-color: transparent;
+}
+
+.sysmon-process-list > row {
+  padding: 0;
+  background-color: transparent;
+}
+
+.sysmon-process-row {
+  min-height: 24px;
+  border-radius: 4px;
+  padding: 0;
+}
+
+.sysmon-process-list > row:hover .sysmon-process-row {
+  background-color: @cr_hover;
+}
+
+.sysmon-process-list > row:selected .sysmon-process-row {
+  background-color: @cr_accent_soft;
+}
+
+.sysmon-process-name {
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.sysmon-process-actions {
+  background-color: transparent;
+}
+
+.sysmon-context-body {
+  background-color: transparent;
+  outline: none;
+  box-shadow: none;
+}
+
+.sysmon-context-body:focus,
+.sysmon-context-body:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.sysmon-context-item {
+  padding: 6px 12px;
+  min-height: 24px;
+}
+
+/* ------------------------------------------------------------- filesystems */
+
+.sysmon-filesystems {
+  background-color: transparent;
+}
+
+.sysmon-fs-percent {
+  font-weight: bold;
+  color: @cr_accent;
+}

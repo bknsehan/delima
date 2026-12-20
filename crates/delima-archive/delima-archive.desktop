@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Archive Manager
+Comment=Create, inspect, test and extract archive files
+Exec=delima-archive %U
+Icon=delima-archive
+Terminal=false
+StartupNotify=true
+StartupWMClass=delima-archive
+Categories=System;Utility;Archiving;Compression;
+MimeType=application/zip;application/x-7z-compressed;application/x-tar;application/gzip;application/x-compressed-tar;application/x-xz-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/vnd.rar;
+Keywords=archive;zip;7z;tar;extract;compress;rar;

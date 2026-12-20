@@ -1,0 +1,6 @@
+#!/bin/sh
+# Minimal compositor wrapper for greetd running DELIMA's greeter.
+# `--exit-with-spawn` ensures the compositor exits immediately once
+# `delima-greeter` finishes authentication and quits so greetd can hand
+# over to the user's selected session.
+exec delima-compositor --backend auto --exit-with-spawn --no-xwayland --spawn "delima-greeter --require-greetd --layer-shell"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Perform calculations
+Exec=delima-calc
+Icon=delima-calc
+StartupWMClass=delima-calc
+Terminal=false
+Categories=Utility;Calculator;
+StartupNotify=true

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Run commands
+Exec=delima-terminal %f
+Icon=delima-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=delima-terminal
+Keywords=shell;prompt;command;console;

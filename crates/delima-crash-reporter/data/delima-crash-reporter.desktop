@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Crash Reporter
+Comment=View local crash diagnostics and export reports
+Exec=delima-crash-reporter
+Icon=delima-crash-reporter
+StartupWMClass=delima-crash-reporter
+Terminal=false
+Categories=System;Monitor;Utility;GTK;
+StartupNotify=true

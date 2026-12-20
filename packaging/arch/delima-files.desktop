@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=File Manager
+Comment=Browse and manage files
+Exec=delima-files %U
+Icon=delima-files
+Terminal=false
+Categories=System;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=delima-files
+Keywords=folder;directory;browse;

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<defs>
+<linearGradient id="tupaicons-media-deck" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2b2f37"/><stop offset="0.5" stop-color="#22252c"/><stop offset="1" stop-color="#1a1c22"/></linearGradient>
+<clipPath id="tupaicons-media-clip-1"><rect x="12" y="19" width="102" height="86" rx="10"/></clipPath>
+<linearGradient id="tupaicons-media-band-0" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#4338ca"/><stop offset="1" stop-color="#312e81"/></linearGradient>
+<linearGradient id="tupaicons-media-band-1" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#4f46e5"/></linearGradient>
+<linearGradient id="tupaicons-media-band-2" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#8b83ed"/><stop offset="1" stop-color="#6955d3"/></linearGradient>
+<linearGradient id="tupaicons-media-lower" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#cbd5e1"/><stop offset="1" stop-color="#94a3b8"/></linearGradient>
+<clipPath id="tupaicons-media-clip-2"><path d="M47 30L90 55 47 80Z"/></clipPath>
+<linearGradient id="tupaicons-media-upper" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e2e8f0"/></linearGradient>
+</defs>
+<rect x="12" y="19" width="102" height="86" rx="10" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<rect x="12" y="19" width="102" height="86" rx="10" fill="#171b24" transform="translate(1.3 1.4)"/>
+<rect x="12" y="19" width="102" height="86" rx="10" fill="url(#tupaicons-media-deck)" stroke="#475569" stroke-width="1.2"/>
+<path d="M21 20.5H105" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-opacity="0.4"/>
+<g clip-path="url(#tupaicons-media-clip-1)">
+<rect x="12" y="91" width="34" height="14" rx="0" fill="url(#tupaicons-media-band-0)"/>
+<rect x="46" y="91" width="34" height="14" rx="0" fill="url(#tupaicons-media-band-1)"/>
+<rect x="80" y="91" width="34" height="14" rx="0" fill="url(#tupaicons-media-band-2)"/>
+<path d="M12 91H114" fill="none" stroke="#111318" stroke-width="1.6" stroke-opacity="1"/>
+<path d="M12 92.5H114" fill="none" stroke="#ffffff" stroke-width="0.9" stroke-opacity="0.25"/>
+</g>
+<rect x="12" y="19" width="102" height="86" rx="10" fill="none" stroke="#475569" stroke-width="1.2"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<path d="M47 30L90 55 47 80Z" fill="#090b0f"/>
+</g>
+<path d="M47 30L90 55 47 80Z" fill="url(#tupaicons-media-lower)"/>
+<g clip-path="url(#tupaicons-media-clip-2)">
+<path d="M47 30L90 55 60 58 47 69Z" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
+</g>
+<path d="M47 30L90 55 60 58 47 69Z" fill="url(#tupaicons-media-upper)"/>
+</svg>

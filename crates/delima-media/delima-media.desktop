@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Media Player
+Comment=Play audio and video
+Exec=delima-media %U
+Icon=delima-media
+StartupWMClass=delima-media
+Terminal=false
+Categories=AudioVideo;Player;Video;Audio;
+MimeType=video/mp4;video/x-matroska;video/webm;audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/mp4;
+StartupNotify=true

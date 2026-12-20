@@ -1,0 +1,452 @@
+/* delima-greeter stylesheet: uses Tupai @cr_* palette tokens. */
+
+window.delima-greeter-window {
+  background-color: @cr_bg;
+  color: @cr_text;
+  border-radius: 0;
+  margin: 0;
+  border: none;
+  box-shadow: none;
+}
+
+.delima-greeter-backdrop.dark {
+  background-image:
+    radial-gradient(ellipse at 20% 18%, alpha(@cr_accent, 0.28), transparent 55%),
+    radial-gradient(ellipse at 82% 84%, alpha(@cr_accent, 0.18), transparent 52%),
+    linear-gradient(155deg, #101218 0%, #191a22 52%, #11131a 100%);
+}
+
+.delima-greeter-backdrop.light {
+  background-image:
+    radial-gradient(ellipse at 20% 18%, alpha(@cr_accent, 0.20), transparent 55%),
+    radial-gradient(ellipse at 82% 84%, alpha(@cr_accent, 0.14), transparent 52%),
+    linear-gradient(155deg, #eef1f7 0%, #e4e8f1 52%, #f4f6fa 100%);
+}
+
+.delima-greeter-scrim.dark {
+  background-color: rgba(10, 11, 15, 0.24);
+}
+
+.delima-greeter-scrim.dark.delima-greeter-scrim-idle {
+  background-color: rgba(8, 9, 13, 0.34);
+}
+
+.delima-greeter-scrim.light {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.delima-greeter-scrim.light.delima-greeter-scrim-idle {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+/* Compact glass pills: session selector (sign-in) and preview/power controls. */
+.delima-greeter-topbar {
+  background-color: @cr_glass_float;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  padding: 4px 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.delima-greeter-controls {
+  padding: 4px 6px;
+}
+
+/* ---- Idle stage: wallpaper, wordmark and an oversized readable clock. ---- */
+.delima-greeter-wordmark {
+  font-size: 16px;
+  font-weight: 800;
+  color: @cr_text;
+}
+
+.delima-greeter-idle-clock {
+  font-size: 104px;
+  font-weight: 800;
+  color: @cr_text;
+}
+
+.delima-greeter-idle-date {
+  font-size: 18px;
+  font-weight: 500;
+  color: @cr_text;
+}
+
+.delima-greeter-idle-rule {
+  min-width: 44px;
+  min-height: 2px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background-color: @cr_accent;
+}
+
+.delima-greeter-idle-hint {
+  font-size: 13px;
+  color: @cr_text;
+}
+
+.delima-greeter-idle.dark .delima-greeter-idle-clock,
+.delima-greeter-idle.dark .delima-greeter-idle-date,
+.delima-greeter-idle.dark .delima-greeter-idle-hint,
+.delima-greeter-idle.dark .delima-greeter-wordmark {
+  text-shadow: 0 2px 24px rgba(0, 0, 0, 0.55);
+}
+
+.delima-greeter-idle.light .delima-greeter-idle-clock,
+.delima-greeter-idle.light .delima-greeter-idle-date,
+.delima-greeter-idle.light .delima-greeter-idle-hint,
+.delima-greeter-idle.light .delima-greeter-wordmark {
+  text-shadow: 0 2px 24px rgba(255, 255, 255, 0.75);
+}
+
+/* ---- Sign-in stage ------------------------------------------------------ */
+.delima-greeter-compact-clock-time {
+  font-size: 14px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.delima-greeter-compact-clock-date {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.delima-greeter-signin.dark .delima-greeter-compact-clock label,
+.delima-greeter-signin.dark .delima-greeter-hint {
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+}
+
+.delima-greeter-signin.light .delima-greeter-compact-clock label,
+.delima-greeter-signin.light .delima-greeter-hint {
+  text-shadow: 0 1px 12px rgba(255, 255, 255, 0.75);
+}
+
+.delima-greeter-hint {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.delima-greeter-preview-pill {
+  background-color: alpha(@cr_accent, 0.18);
+  border: 1px solid alpha(@cr_accent, 0.45);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.delima-greeter-card-scroller,
+.delima-greeter-account-scroller,
+.delima-greeter-account-list {
+  background-color: transparent;
+  border: none;
+}
+
+.delima-greeter-card {
+  background-color: @cr_glass_card;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  padding: 24px 24px 20px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  transition: transform 90ms ease-out;
+}
+
+.delima-greeter-card.delima-greeter-shake {
+  border-color: @cr_destructive;
+}
+
+.delima-greeter-avatar {
+  min-width: 64px;
+  min-height: 64px;
+  border-radius: 14px;
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  font-size: 22px;
+  font-weight: 700;
+  border: 1px solid alpha(@cr_on_accent, 0.18);
+}
+
+.delima-greeter-avatar-frame {
+  background-color: transparent;
+  padding: 0;
+}
+
+.delima-greeter-username-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+/* Account list: compact rows with initials badges; selected row follows Tupai's accent wash. */
+row.delima-greeter-account-row {
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+
+row.delima-greeter-account-row:hover {
+  background-color: @cr_hover;
+}
+
+row.delima-greeter-account-row:selected,
+row.delima-greeter-account-row:selected:hover {
+  background-color: @cr_accent_soft;
+  color: @cr_text;
+}
+
+.delima-greeter-account-badge {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.delima-greeter-account-badge-frame {
+  background-color: transparent;
+  padding: 0;
+}
+
+.delima-greeter-account-name {
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.delima-greeter-banner {
+  border-radius: 5px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.delima-greeter-banner.error {
+  background-color: alpha(@cr_destructive, 0.14);
+  border: 1px solid alpha(@cr_destructive, 0.48);
+  color: @cr_text;
+}
+
+.delima-greeter-banner.info {
+  background-color: alpha(@cr_accent, 0.14);
+  border: 1px solid alpha(@cr_accent, 0.42);
+  color: @cr_text;
+}
+
+.delima-greeter-capslock {
+  font-size: 11px;
+  font-weight: 600;
+  color: @cr_destructive;
+}
+
+.delima-greeter-power-popover {
+  padding: 8px;
+  min-width: 210px;
+}
+
+.delima-greeter-power-item {
+  padding: 7px 10px;
+  border-radius: 5px;
+}
+
+/* Compact layout for low-resolution screens. */
+.delima-greeter-compact .delima-greeter-idle-clock {
+  font-size: 64px;
+}
+
+.delima-greeter-compact .delima-greeter-idle-date {
+  font-size: 15px;
+}
+
+.delima-greeter-compact .delima-greeter-idle-hint {
+  font-size: 12px;
+}
+
+.delima-greeter-compact .delima-greeter-card {
+  padding: 16px 14px 14px;
+}
+
+.delima-greeter-compact .delima-greeter-avatar {
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 10px;
+  font-size: 18px;
+}
+
+.delima-greeter-compact .delima-greeter-username-title {
+  font-size: 16px;
+}
+
+/* Primary action ("Sign In" / "Continue") and inputs: strictly derive
+ * foreground ink from Tupai's @cr_on_accent luminance token so text stays
+ * crisp for every accent color. */
+.delima-greeter-window button.tupai-primary {
+  background-image: none;
+  background-color: @cr_accent;
+  border-color: @cr_accent;
+  color: @cr_on_accent;
+  font-weight: 600;
+}
+
+.delima-greeter-window button.tupai-primary label,
+.delima-greeter-window button.tupai-primary spinner,
+.delima-greeter-window button.tupai-primary image {
+  color: @cr_on_accent;
+}
+
+.delima-greeter-window button.tupai-primary:hover {
+  background-image: none;
+  background-color: @cr_accent_hover;
+  border-color: @cr_accent_hover;
+  color: @cr_on_accent;
+}
+
+.delima-greeter-window button.tupai-primary:active {
+  background-image: none;
+  background-color: @cr_accent_active;
+  border-color: @cr_accent_active;
+  color: @cr_on_accent;
+}
+
+.delima-greeter-window button.tupai-primary:focus-visible {
+  outline: 2px solid alpha(@cr_on_accent, 0.72);
+  outline-offset: -3px;
+}
+
+.delima-greeter-window button.tupai-primary:disabled {
+  background-image: none;
+  background-color: alpha(@cr_accent, 0.55);
+  border-color: alpha(@cr_accent, 0.55);
+  color: @cr_on_accent;
+}
+
+.delima-greeter-window entry,
+.delima-greeter-window passwordentry {
+  min-height: 24px;
+  padding: 6px 10px;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+  background-color: @cr_surface;
+  background-image: none;
+  color: @cr_text;
+  caret-color: @cr_text;
+  box-shadow: none;
+}
+
+.delima-greeter-window entry > text,
+.delima-greeter-window passwordentry > text {
+  color: @cr_text;
+  caret-color: @cr_text;
+}
+
+.delima-greeter-window passwordentry > image {
+  color: @cr_text_muted;
+}
+
+.delima-greeter-window passwordentry > image:hover {
+  color: @cr_text;
+}
+
+.delima-greeter-window entry:focus-within,
+.delima-greeter-window passwordentry:focus-within {
+  border-color: @cr_accent;
+  outline: none;
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.28);
+}
+
+.delima-greeter-window text selection,
+.delima-greeter-window selection {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+}
+
+/* ---- Lock screen preview card ------------------------------------------- */
+.delima-greeter-lock-card {
+  min-width: 340px;
+}
+
+.delima-greeter-lock-password {
+  min-width: 260px;
+}
+
+.delima-greeter-lock-actions {
+  margin-top: 4px;
+}
+
+.delima-greeter-lock-success {
+  color: @cr_text;
+}
+
+/* ---- Session selector dropdown ------------------------------------------ */
+.delima-greeter-window dropdown.delima-greeter-session-dropdown > button {
+  background-color: @cr_surface;
+  background-image: none;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+  color: @cr_text;
+  box-shadow: none;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown > button:hover {
+  background-color: @cr_hover;
+  border-color: @cr_border_strong;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown > button:checked,
+.delima-greeter-window dropdown.delima-greeter-session-dropdown > button:focus-visible {
+  border-color: @cr_accent;
+  box-shadow: 0 0 0 2px @cr_accent_soft;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents {
+  background-color: @cr_glass_float;
+  background-image: none;
+  border: 1px solid @cr_border;
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row {
+  border-radius: 5px;
+  padding: 5px 8px;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row:hover {
+  background-color: @cr_hover;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row:selected,
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row:selected:hover {
+  background-color: @cr_accent_soft;
+  color: @cr_text;
+}
+
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row:selected image {
+  color: @cr_accent;
+}
+
+/* GtkDropDown's inner viewport and list carry their own theme backgrounds. */
+dropdown.delima-greeter-session-dropdown popover scrolledwindow,
+dropdown.delima-greeter-session-dropdown popover viewport,
+dropdown.delima-greeter-session-dropdown popover listview,
+dropdown.delima-greeter-session-dropdown popover listitem,
+dropdown.delima-greeter-session-dropdown popover row {
+  background: transparent;
+  color: @cr_text;
+  box-shadow: none;
+}
+dropdown.delima-greeter-session-dropdown popover row:hover,
+dropdown.delima-greeter-session-dropdown popover listitem:hover {
+  background: @cr_hover;
+  border-radius: 6px;
+}
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover listview > row:selected,
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover listview > row:selected:hover,
+dropdown.delima-greeter-session-dropdown popover listitem:selected {
+  background: @cr_accent;
+  border-radius: 6px;
+  color: @cr_on_accent;
+}
+dropdown.delima-greeter-session-dropdown popover listview > row:selected label,
+.delima-greeter-window dropdown.delima-greeter-session-dropdown popover > contents listview > row:selected image {
+  color: @cr_on_accent;
+}

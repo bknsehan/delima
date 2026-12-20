@@ -1,0 +1,30 @@
+[package]
+name = "delima-greeter"
+description = "DELIMA native greetd login manager (tupai + GTK4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tupai = { path = "../tupai" }
+delima-system = { path = "../delima-system" }
+gtk.workspace = true
+
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+pangocairo = "0.22"
+xkbcommon = "0.8"
+
+[features]
+default = []
+# Native wlr-layer-shell overlay. Requires the gtk4-layer-shell system library.
+layer-shell = ["dep:gtk4-layer-shell"]
+
+[dependencies.gtk4-layer-shell]
+version = "0.9"
+optional = true
+
+[lints]
+workspace = true

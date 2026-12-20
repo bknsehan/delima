@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.delima
+Exec=/usr/bin/env GDK_DEBUG=no-portals /usr/lib/xdg-desktop-portal-delima
+SystemdService=xdg-desktop-portal-delima.service

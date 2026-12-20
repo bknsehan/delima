@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Monitor
+Comment=View CPU, memory, network, disk, GPU and process activity
+Exec=delima-system-monitor
+Icon=delima-system-monitor
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=true
+StartupWMClass=delima-system-monitor

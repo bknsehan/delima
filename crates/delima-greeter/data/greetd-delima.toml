@@ -1,0 +1,13 @@
+# Reference /etc/greetd/config.toml snippet for delima-greeter.
+#
+# Install:
+#   sudo install -Dm644 delima.desktop /usr/share/wayland-sessions/delima.desktop
+#   sudo install -Dm755 delima-greeter-session /usr/bin/delima-greeter-session
+#   sudo install -Dm644 greetd-delima.toml /etc/greetd/config.toml
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "delima-greeter-session"
+user = "greeter"

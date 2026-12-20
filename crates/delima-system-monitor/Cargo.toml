@@ -1,0 +1,23 @@
+[package]
+name = "delima-system-monitor"
+description = "DELIMA system monitor (tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_system_monitor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-system-monitor"
+path = "src/main.rs"
+
+[dependencies]
+tupai = { path = "../tupai" }
+gtk.workspace = true
+
+[lints]
+workspace = true

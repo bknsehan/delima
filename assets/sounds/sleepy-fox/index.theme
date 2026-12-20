@@ -1,0 +1,8 @@
+[Sound Theme]
+Name=Sleepy Fox
+Comment=Warm, calm, organic sound theme
+Directories=stereo
+Inherits=freedesktop
+
+[stereo]
+OutputProfile=stereo

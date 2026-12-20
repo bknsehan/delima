@@ -1,0 +1,25 @@
+[package]
+name = "delima_pw_buffer_ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "Minimal SPA pw_buffer writer for delima-gtk-unity (unsafe FFI lives only here)"
+publish = false
+
+# Excluded from the DELIMA workspace by root `[workspace].exclude`: the DELIMA
+# workspace forbids `unsafe_code`, and this crate is the single FFI boundary
+# for producer-allocated PipeWire buffers. Build/test it from this directory
+# with `cargo test --offline`; `delima-gtk-unity` consumes it as a path
+# dependency. It does not inherit the root workspace lints.
+[lib]
+name = "delima_pw_buffer_ffi"
+path = "src/lib.rs"
+
+[dependencies]
+# Versions are unified with `pipewire = "0.10"` in Cargo.lock (pipewire-sys
+# 0.10.1, libspa 0.10.1, libspa-sys 0.10.1), so `pw_buffer`/`spa_data` are
+# ABI-identical to what `delima-gtk-unity` gets through the `pipewire` crate.
+libspa = "0.10"
+libspa-sys = "0.10"
+pipewire-sys = "0.10"

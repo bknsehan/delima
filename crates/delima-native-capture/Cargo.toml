@@ -1,0 +1,20 @@
+[package]
+name = "delima-native-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_native_capture"
+path = "src/lib.rs"
+
+[dependencies]
+gbm = { version = "0.18", default-features = false }
+rustix = { version = "1.1", features = ["fs", "event"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[lints]
+workspace = true

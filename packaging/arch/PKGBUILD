@@ -1,0 +1,275 @@
+# Maintainer: DELIMA desktop <delima@example.invalid>
+#
+# AUR package: builds the tagged release tarball from GitHub.
+#
+#   cd packaging/arch && makepkg -fi
+#
+# For an uncommitted local checkout use PKGBUILD.local instead:
+#   makepkg -p PKGBUILD.local -f
+#
+pkgname=delima-desktop
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
+arch=('x86_64')
+# GCC LTO objects from libspa-sys cannot be linked by rust-lld.
+# Cargo keeps its own release ThinLTO setting.
+options=('!lto')
+url="https://github.com/bknsehan/delima"
+license=('MIT' 'Apache-2.0')
+provides=('cherry-desktop' 'org.freedesktop.secrets')
+conflicts=('cherry-desktop' 'gnome-keyring')
+replaces=('cherry-desktop')
+depends=(
+  'bash'
+  'cairo'
+  'gdk-pixbuf2'
+  'glib2'
+  'glibc'
+  'graphene'
+  'libgcc'
+  'pango'
+  'hicolor-icon-theme'
+  'inter-font'
+  'ttf-jetbrains-mono'
+  'gtk4'
+  'gtk4-layer-shell'
+  'mesa'
+  'libinput'
+  'libxkbcommon'
+  'seatd'
+  'systemd-libs'
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'gst-plugin-pipewire'
+  'ffmpeg'
+  'poppler'
+  'polkit'
+  'xdg-desktop-portal'
+)
+makedepends=('rust' 'pkgconf')
+optdepends=(
+  'xorg-xwayland: X11 application and game compatibility'
+  'greetd: display manager backend for delima-greeter'
+  'bluez: Bluetooth stack for Quick Settings and Settings Bluetooth'
+  'bluez-utils: bluetoothctl and rfkill helpers for Bluetooth management'
+  'accountsservice: AccountsService-backed account details in delima-settings'
+  'ddcutil: external monitor DDC/CI brightness control in Settings Display'
+  'waydroid: Android app integration in delima-settings'
+  'wine: Wine runtime for launching Windows applications in delima-win'
+  'winetricks: Wine prefix management in delima-win and delima-settings'
+  'protontricks: Proton prefix management in delima-win and delima-settings'
+  '7zip: archive inspection, creation, and extraction in delima-archive / delima-files'
+  'ffmpegthumbnailer: video thumbnails in delima-files'
+)
+install=delima-desktop.install
+# No system configuration file under /etc is shipped by this package.
+backup=()
+
+source=("$pkgname-$pkgver.tar.gz::https://github.com/bknsehan/delima/archive/refs/tags/v$pkgver.tar.gz"
+  'delima-session'
+  'delima-migrate-cherry'
+  'delima-files.desktop'
+  'delima-settings.desktop'
+  'delima-terminal.desktop'
+)
+sha256sums=(
+  'c47c9b3c011209d4124356d0d87f685b3bc7c56f151d98667f8f5237b4007c0f'
+  '731a010db4b6e04fe69c682bc9f37a57afc67ddccbcd07aba4a3c29265ce9107'
+  '43b8cf0bdd4de55c716720013c5e1f88f115bd01a0b42184c52cf90d601299bb'
+  '4833d2f02d9b83c2195fa06d17d3fa3e800ae3443f2347dcd24d7eccef775b3d'
+  '0d89938251d7e2ba6776653c44d5fd97fd822a6bf86c0300c7f78a0bb9f15a60'
+  '14211c2dd400791f97b7ec796c0ee4f504c6133904ada8e56408fafedc1316c9'
+)
+
+build() {
+  cd "$srcdir/delima-$pkgver"
+  export CARGO_TARGET_DIR="$srcdir/delima-target"
+  # Generated bindings (smithay's `gl_bindings.rs`) embed the absolute build
+  # directory; remap it so the shipped binaries carry no `$srcdir` path.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir/delima-$pkgver=/usr/src/delima --remap-path-prefix=$srcdir=/usr/src/delima"
+  # `--locked` keeps Cargo.lock authoritative; `--release` matches the profile
+  # the package ships. `--workspace` is needed because `-p delima-shell
+  # --features layer-shell` below resolves a different feature set; passing
+  # both in one invocation is impossible, so the bins are built explicitly.
+  cargo build --release --locked --offline \
+    --bin delima-compositor \
+    --bin delima-capture \
+    --bin delima-files \
+    --bin delima-settings \
+    --bin delima-system-monitor \
+    --bin delima-viewer \
+    --bin delima-notes \
+    --bin delima-archive \
+    --bin delima-terminal \
+    --bin delima-paint \
+    --bin delima-reader \
+    --bin delima-calc \
+    --bin delima-media \
+    --bin delima-calendar \
+    --bin delima-crash-reporter \
+    --bin delima-win \
+    --bin delima-gtk-unity \
+    --bin delima-polkit-agent \
+    --bin delima-xembed-sni \
+    --bin xdg-desktop-portal-delima \
+    --bin delima-keyring \
+    --bin delima-keyringd \
+    --bin delima-keyring-prompt
+  # The shell and greeter ship with native layer-shell mounting; the feature is
+  # not on by default because the system library is optional for nested runs.
+  cargo build --release --locked --offline -p delima-shell --features layer-shell --bin delima-shell
+  cargo build --release --locked --offline -p delima-greeter --features layer-shell --bin delima-greeter --bin delima-lock
+  # PAM module (cdylib) built from the workspace member with the FFI boundary.
+  cargo build --release --locked --offline -p pam_delima_keyring
+}
+
+check() {
+  cd "$srcdir/delima-$pkgver"
+  export CARGO_TARGET_DIR="$srcdir/delima-target"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir/delima-$pkgver=/usr/src/delima --remap-path-prefix=$srcdir=/usr/src/delima"
+  # No display is needed: the GTK tests create their own GDK surfaces, and
+  # cues are muted so no audio backend is probed. The shell and greeter are
+  # re-tested with layer-shell enabled because that feature is not default.
+  DELIMA_DISABLE_SOUNDS=1 cargo test --workspace --locked --offline --release
+  DELIMA_DISABLE_SOUNDS=1 cargo test -p delima-shell --features layer-shell --locked --offline --release
+  DELIMA_DISABLE_SOUNDS=1 cargo test -p delima-greeter --features layer-shell --locked --offline --release
+}
+
+package() {
+  local root="$srcdir/delima-$pkgver"
+  local bin="$srcdir/delima-target/release"
+  local data="$root/crates/delima-gtk-unity/data"
+  local greeter_data="$root/crates/delima-greeter/data"
+  local icons_root="$root/assets/icons/delima-icons"
+  local tupaicons_root="$root/assets/icons/tupaicons"
+  local keyring_data="$root/crates/delima-keyring/data"
+  local sounds_root="$root/assets/sounds/sleepy-fox"
+
+  install -d "$pkgdir/usr/bin"
+  for program in \
+    delima-compositor \
+    delima-shell \
+    delima-capture \
+    delima-greeter \
+    delima-settings \
+    delima-files \
+    delima-system-monitor \
+    delima-viewer \
+    delima-notes \
+    delima-archive \
+    delima-terminal \
+    delima-paint \
+    delima-reader \
+    delima-calc \
+    delima-media \
+    delima-calendar \
+    delima-crash-reporter \
+    delima-win \
+    delima-lock \
+    delima-gtk-unity \
+    delima-polkit-agent \
+    delima-xembed-sni \
+    delima-keyring \
+    delima-keyringd \
+    delima-keyring-prompt \
+    delima-session
+  do
+    if [[ "$program" == delima-session ]]; then
+      install -Dm755 "$srcdir/delima-session" "$pkgdir/usr/bin/delima-session"
+    else
+      install -Dm755 "$bin/$program" "$pkgdir/usr/bin/$program"
+    fi
+    ln -s "$program" "$pkgdir/usr/bin/cherry-${program#delima-}"
+  done
+  install -Dm755 "$srcdir/delima-migrate-cherry" "$pkgdir/usr/lib/delima/migrate-cherry"
+
+  # DELIMA Keyring: Secret Service daemon, prompt, PAM module and activation data.
+  install -Dm755 "$bin/libpam_delima_keyring.so" \
+    "$pkgdir/usr/lib/security/pam_delima_keyring.so"
+  install -Dm644 "$keyring_data/delima-keyringd.service" \
+    "$pkgdir/usr/lib/systemd/user/delima-keyringd.service"
+  install -Dm644 "$keyring_data/org.freedesktop.secrets.service" \
+    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.secrets.service"
+  install -Dm644 "$keyring_data/delima-keyring.portal" \
+    "$pkgdir/usr/share/xdg-desktop-portal/portals/delima-keyring.portal"
+  install -Dm644 "$keyring_data/pam-delima-keyring.conf" \
+    "$pkgdir/usr/share/doc/$pkgname/pam-delima-keyring.conf"
+
+  # Wayland session & greetd greeter session entrypoints.
+  install -Dm755 "$greeter_data/delima-greeter-session" "$pkgdir/usr/bin/delima-greeter-session"
+  ln -s delima-greeter-session "$pkgdir/usr/bin/cherry-greeter-session"
+  install -Dm644 "$greeter_data/delima.desktop" "$pkgdir/usr/share/wayland-sessions/delima.desktop"
+  install -Dm644 "$greeter_data/greetd-delima.toml" "$pkgdir/usr/share/doc/$pkgname/greetd-delima.toml"
+
+  # Portal backend lives in /usr/lib on Arch (not /usr/libexec).
+  install -Dm755 "$bin/xdg-desktop-portal-delima" "$pkgdir/usr/lib/xdg-desktop-portal-delima"
+  install -Dm644 "$data/xdg-desktop-portal-delima.service" \
+    "$pkgdir/usr/lib/systemd/user/xdg-desktop-portal-delima.service"
+  install -Dm644 "$data/org.freedesktop.impl.portal.desktop.delima.service" \
+    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.delima.service"
+  install -Dm644 "$data/delima.portal" \
+    "$pkgdir/usr/share/xdg-desktop-portal/portals/delima.portal"
+  install -Dm644 "$data/delima-portals.conf" \
+    "$pkgdir/usr/share/xdg-desktop-portal/delima-portals.conf"
+
+  install -Dm644 "$srcdir/delima-files.desktop" "$pkgdir/usr/share/applications/delima-files.desktop"
+  install -Dm644 "$srcdir/delima-settings.desktop" "$pkgdir/usr/share/applications/delima-settings.desktop"
+  install -Dm644 "$srcdir/delima-terminal.desktop" "$pkgdir/usr/share/applications/delima-terminal.desktop"
+  install -Dm644 "$root/crates/delima-system-monitor/delima-system-monitor.desktop" \
+    "$pkgdir/usr/share/applications/delima-system-monitor.desktop"
+  install -Dm644 "$root/crates/delima-viewer/delima-viewer.desktop" \
+    "$pkgdir/usr/share/applications/delima-viewer.desktop"
+  install -Dm644 "$root/crates/delima-notes/delima-notes.desktop" \
+    "$pkgdir/usr/share/applications/delima-notes.desktop"
+  install -Dm644 "$root/crates/delima-archive/delima-archive.desktop" \
+    "$pkgdir/usr/share/applications/delima-archive.desktop"
+  install -Dm644 "$root/crates/delima-shell/delima-capture.desktop" \
+    "$pkgdir/usr/share/applications/delima-capture.desktop"
+  install -Dm644 "$root/crates/delima-paint/delima-paint.desktop" \
+    "$pkgdir/usr/share/applications/delima-paint.desktop"
+  install -Dm644 "$root/crates/delima-reader/delima-reader.desktop" \
+    "$pkgdir/usr/share/applications/delima-reader.desktop"
+  install -Dm644 "$root/crates/delima-calc/delima-calc.desktop" \
+    "$pkgdir/usr/share/applications/delima-calc.desktop"
+  install -Dm644 "$root/crates/delima-media/delima-media.desktop" \
+    "$pkgdir/usr/share/applications/delima-media.desktop"
+  install -Dm644 "$root/crates/delima-calendar/data/delima-calendar.desktop" \
+    "$pkgdir/usr/share/applications/delima-calendar.desktop"
+  install -Dm644 "$root/crates/delima-crash-reporter/data/delima-crash-reporter.desktop" \
+    "$pkgdir/usr/share/applications/delima-crash-reporter.desktop"
+  install -Dm644 "$root/crates/delima-win/data/delima-win.desktop" \
+    "$pkgdir/usr/share/applications/delima-win.desktop"
+  # Shared MIME definition for .delimapaint projects. Paint lists image/png as
+  # an Open With handler only; the default PNG application and user MIME
+  # preferences (mimeapps.list) are never modified by the package.
+  install -Dm644 "$root/crates/delima-paint/delima-paint-mime.xml" \
+    "$pkgdir/usr/share/mime/packages/delima-paint.xml"
+
+  # Bundled Tupaicons theme; keep relative symlinks intact.
+  install -d "$pkgdir/usr/share/icons/tupaicons"
+  cp -a "$tupaicons_root/." "$pkgdir/usr/share/icons/tupaicons/"
+
+  # DELIMA custom first-tier SVG application icons (both delima-icons theme and hicolor fallback).
+  install -Dm644 "$icons_root/index.theme" "$pkgdir/usr/share/icons/delima-icons/index.theme"
+  install -d "$pkgdir/usr/share/icons/delima-icons/scalable/apps"
+  install -d "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -m644 "$icons_root"/scalable/apps/*.svg "$pkgdir/usr/share/icons/delima-icons/scalable/apps/"
+  install -m644 "$icons_root"/scalable/apps/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  ln -s delima-icons "$pkgdir/usr/share/icons/cherry-icons"
+  local icon name
+  for icon in "$icons_root"/scalable/apps/delima-*.svg; do
+    name="${icon##*/}"
+    ln -s "$name" "$pkgdir/usr/share/icons/delima-icons/scalable/apps/cherry-${name#delima-}"
+    ln -s "$name" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cherry-${name#delima-}"
+  done
+
+  # Vendored Sleepy Fox sound theme.
+  install -Dm644 "$sounds_root/index.theme" "$pkgdir/usr/share/sounds/sleepy-fox/index.theme"
+  install -d "$pkgdir/usr/share/sounds/sleepy-fox/stereo"
+  install -m644 "$sounds_root"/stereo/*.ogg "$pkgdir/usr/share/sounds/sleepy-fox/stereo/"
+
+  install -Dm644 "$root/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 "$root/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}

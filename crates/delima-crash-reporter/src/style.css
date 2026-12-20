@@ -1,0 +1,112 @@
+/* delima-crash-reporter stylesheet, built on Tupai `@cr_*` tokens so light/dark,
+ * accent and surface-mode changes repaint the viewer without a second palette. */
+
+.crash-main {
+  background-color: @cr_content;
+}
+
+.crash-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.crash-caption {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.crash-summary-card {
+  padding: 10px 12px;
+}
+
+.crash-summary-key {
+  font-size: 11px;
+  font-weight: 600;
+  color: @cr_text_muted;
+}
+
+.crash-summary-value {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 12px;
+  color: @cr_text;
+}
+
+.crash-report-scroll {
+  background-color: @cr_surface;
+  border: 1px solid @cr_border;
+  border-radius: 6px;
+}
+
+.crash-report-view {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 12px;
+  color: @cr_text;
+  background-color: transparent;
+}
+
+.crash-report-view text {
+  background-color: transparent;
+}
+
+.crash-status {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.crash-status-error {
+  color: @cr_destructive;
+  font-weight: 600;
+}
+
+.crash-privacy {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.crash-search {
+  min-height: 26px;
+}
+
+.crash-list {
+  background-color: transparent;
+}
+
+.crash-list row {
+  border-radius: 5px;
+  padding: 0;
+}
+
+.crash-list row:hover {
+  background-color: @cr_hover;
+}
+
+.crash-list row:selected {
+  background-color: @cr_active;
+}
+
+.crash-row-app {
+  font-size: 12px;
+  font-weight: 600;
+  color: @cr_text;
+}
+
+.crash-row-signal {
+  font-size: 10px;
+  font-weight: 700;
+  color: @cr_destructive;
+  background-color: alpha(@cr_destructive, 0.12);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.crash-row-meta {
+  font-size: 10px;
+  color: @cr_text_muted;
+}
+
+.crash-row-pid {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 10px;
+  color: @cr_text_muted;
+}

@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="delima-terminal-canvas" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2b2f37"/>
+      <stop offset="60%" stop-color="#22252c"/>
+      <stop offset="100%" stop-color="#1a1c22"/>
+    </linearGradient>
+    <linearGradient id="delima-terminal-tab1" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e40af"/>
+      <stop offset="100%" stop-color="#17328a"/>
+    </linearGradient>
+    <linearGradient id="delima-terminal-tab2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="delima-terminal-tab3" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="delima-terminal-white" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <linearGradient id="delima-terminal-slate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+    <clipPath id="delima-terminal-win-clip"><rect x="12" y="24" width="104" height="80" rx="10"/></clipPath>
+    <clipPath id="delima-terminal-botarm-clip"><rect x="26.5" y="72.2" width="29" height="11.6" rx="3.8" transform="rotate(-43 41 78)"/></clipPath>
+  </defs>
+  <g id="delima-terminal-icon">
+    <!-- 2.5D Extruded Window Base (reads crisply on both #111317 dark and #f4f5f7 light) -->
+    <rect x="14.5" y="26.8" width="104" height="80" rx="10" fill="#0e1118" stroke="#475569" stroke-width="0.9"/>
+    <rect x="13.2" y="25.4" width="104" height="80" rx="10" fill="#171b24"/>
+
+    <!-- Main Landscape Terminal Window -->
+    <g clip-path="url(#delima-terminal-win-clip)">
+      <!-- Dark Matte Charcoal Terminal Canvas -->
+      <rect x="12" y="24" width="104" height="80" fill="url(#delima-terminal-canvas)"/>
+
+      <!-- 3-Segment Stepped Cobalt-Blue Tab/Header Band (matching terminal3.png + terminal2.png) -->
+      <rect x="12" y="24" width="35" height="15.5" fill="url(#delima-terminal-tab1)"/>
+      <rect x="47" y="24" width="34" height="15.5" fill="url(#delima-terminal-tab2)"/>
+      <rect x="81" y="24" width="35" height="15.5" fill="url(#delima-terminal-tab3)"/>
+      <!-- Subtle top rim highlight & bottom header seam -->
+      <line x1="12" y1="25" x2="116" y2="25" stroke="#93c5fd" stroke-width="1.4" stroke-opacity="0.45"/>
+      <line x1="12" y1="39.5" x2="116" y2="39.5" stroke="#111318" stroke-width="1.6"/>
+      <line x1="12" y1="40.8" x2="116" y2="40.8" stroke="#ffffff" stroke-width="0.8" stroke-opacity="0.1"/>
+    </g>
+
+    <!-- Crisp Outer Contrast Rim -->
+    <rect x="12" y="24" width="104" height="80" rx="10" fill="none" stroke="#475569" stroke-width="1.2"/>
+
+    <!-- Crisp Two-Tone Overlapping >_ Prompt Glyph -->
+    <!-- Canvas cast shadow -->
+    <g transform="translate(2, 2.5)" opacity="0.52">
+      <rect x="26.5" y="72.2" width="29" height="11.6" rx="3.8" transform="rotate(-43 41 78)" fill="#090b0f"/>
+      <rect x="26.5" y="54.2" width="29" height="11.6" rx="3.8" transform="rotate(43 41 60)" fill="#090b0f"/>
+      <rect x="61" y="80" width="33" height="11" rx="3.5" fill="#090b0f"/>
+    </g>
+
+    <!-- Bottom leg of > in cool light-slate -->
+    <rect x="26.5" y="72.2" width="29" height="11.6" rx="3.8" transform="rotate(-43 41 78)" fill="url(#delima-terminal-slate)"/>
+
+    <!-- Clipped cast shadow where top arm crosses bottom arm -->
+    <g clip-path="url(#delima-terminal-botarm-clip)">
+      <g transform="translate(1.5, 2.2)">
+        <rect x="26.5" y="54.2" width="29" height="11.6" rx="3.8" transform="rotate(43 41 60)" fill="#111318" fill-opacity="0.42"/>
+      </g>
+    </g>
+
+    <!-- Top leg of > overlapping in bright porcelain-white -->
+    <rect x="26.5" y="54.2" width="29" height="11.6" rx="3.8" transform="rotate(43 41 60)" fill="url(#delima-terminal-white)"/>
+
+    <!-- Thick crisp porcelain-white underscore _ -->
+    <rect x="61" y="80" width="33" height="11" rx="3.5" fill="url(#delima-terminal-white)"/>
+  </g>
+</svg>

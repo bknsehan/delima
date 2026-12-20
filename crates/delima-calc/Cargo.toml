@@ -1,0 +1,23 @@
+[package]
+name = "delima-calc"
+description = "DELIMA calculator (tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_calc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-calc"
+path = "src/main.rs"
+
+[dependencies]
+tupai = { path = "../tupai" }
+gtk.workspace = true
+
+[lints]
+workspace = true

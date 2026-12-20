@@ -1,0 +1,927 @@
+//! Shared Quick Settings & audio/brightness state, independent of GTK.
+//!
+//! Synchronizes the bottom panel speaker indicator, Quick Popover, Drawer
+//! Quick Settings pane, and volume OSD without ownership cycles.
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+use delima_system::bluetooth::BluetoothDevice;
+use delima_system::network::NetworkDeviceStatus;
+
+/// System power profile.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PowerMode {
+    PowerSaver,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl PowerMode {
+    pub const ALL: [PowerMode; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Power Saver",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
+    #[must_use]
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-profile-power-saver-symbolic",
+            Self::Balanced => "power-profile-balanced-symbolic",
+            Self::Performance => "power-profile-performance-symbolic",
+        }
+    }
+}
+
+struct QuickInner {
+    volume: Cell<f64>,
+    muted: Cell<bool>,
+    brightness: Cell<f64>,
+    /// `false` on an AC-only desktop with no panel backlight.
+    brightness_available: Cell<bool>,
+    wifi: Cell<bool>,
+    wifi_network: RefCell<String>,
+    dnd: Cell<bool>,
+    night_light: Cell<bool>,
+    audio_output: Cell<usize>,
+    audio_input: Cell<usize>,
+    power_mode: Cell<PowerMode>,
+    /// Real output devices reported by the host, when it has any.
+    audio_outputs: RefCell<Vec<AudioDeviceRow>>,
+    /// Real input devices reported by the host, when it has any.
+    audio_inputs: RefCell<Vec<AudioDeviceRow>>,
+    /// Real scanned networks, when the host has any.
+    wifi_networks: RefCell<Vec<WifiRow>>,
+    /// Real interface statuses reported by `nmcli device show`, when available.
+    network_devices: RefCell<Vec<NetworkDeviceStatus>>,
+    /// Whether BlueZ reports a Bluetooth adapter on this host.
+    bt_available: Cell<bool>,
+    /// Whether the primary Bluetooth adapter is powered.
+    bt_powered: Cell<bool>,
+    /// Paired/connected Bluetooth devices reported by BlueZ.
+    bt_devices: RefCell<Vec<BluetoothQuickDevice>>,
+    /// MPRIS2 playback state of the followed player.
+    media: RefCell<MediaState>,
+    notifying: Cell<bool>,
+    pending_notify: Cell<bool>,
+    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+}
+
+/// One audio device the host reported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioDeviceRow {
+    /// Backend id used to make the device the default (`wpctl`/`pactl`).
+    pub id: String,
+    /// Human-facing device name.
+    pub name: String,
+}
+
+/// One row of the Wi-Fi page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WifiRow {
+    /// Network name.
+    pub ssid: String,
+    /// Signal strength `0..=100`.
+    pub signal: u8,
+    /// Whether the network needs a key.
+    pub secured: bool,
+    /// Security label (`WPA2`, `WPA2 WPA3`, `Open`, ...).
+    pub security: String,
+    /// Frequency band (`2.4 GHz`, `5 GHz`, `6 GHz`), empty when unknown.
+    pub band: String,
+    /// Whether this is the active connection.
+    pub connected: bool,
+}
+
+impl WifiRow {
+    /// Converts a detailed `nmcli` scan entry into a tray row.
+    #[must_use]
+    pub fn from_detail(detail: &delima_system::network::WifiNetworkDetail) -> Self {
+        let band = match detail.band_label() {
+            "Unknown" => String::new(),
+            label => label.to_string(),
+        };
+        Self {
+            ssid: detail.ssid.clone(),
+            signal: detail.signal,
+            secured: detail.secured,
+            security: detail.security_label().to_string(),
+            band,
+            connected: detail.connected,
+        }
+    }
+}
+
+/// One paired/connected device row on the Bluetooth tray page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BluetoothQuickDevice {
+    /// D-Bus object path used for `Device1.Connect` / `Disconnect`.
+    pub path: String,
+    /// Device MAC address.
+    pub address: String,
+    /// Human label (alias, name, or address).
+    pub name: String,
+    /// Whether the device is currently connected.
+    pub connected: bool,
+    /// Whether the device is paired.
+    pub paired: bool,
+    /// Battery percentage reported through `org.bluez.Battery1`.
+    pub battery_percentage: Option<u8>,
+    /// Symbolic category icon (`audio-headset-symbolic`, `input-mouse-symbolic`, ...).
+    pub icon: String,
+}
+
+impl BluetoothQuickDevice {
+    /// Converts a BlueZ device record into a tray row.
+    #[must_use]
+    pub fn from_device(device: &BluetoothDevice) -> Self {
+        Self {
+            path: device.path.clone(),
+            address: device.address.clone(),
+            name: device.display_name().to_string(),
+            connected: device.connected,
+            paired: device.paired,
+            battery_percentage: device.battery_percentage,
+            icon: device.category_icon().to_string(),
+        }
+    }
+}
+
+/// What the Side Panel media widget shows.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MediaState {
+    /// Player short name (`spotify`, `firefox`), empty when none is running.
+    pub player: String,
+    /// Track title.
+    pub title: String,
+    /// Secondary line (artist, album, or the player name).
+    pub subtitle: String,
+    /// Whether audio is currently advancing.
+    pub playing: bool,
+}
+
+impl MediaState {
+    /// Whether a real track is presentable.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        !self.player.is_empty() && !self.title.is_empty()
+    }
+
+    /// Title for the widget, or its resting label.
+    #[must_use]
+    pub fn title_or_idle(&self) -> &str {
+        if self.active() {
+            &self.title
+        } else {
+            "Media Playback"
+        }
+    }
+
+    /// Secondary line for the widget, or its resting label.
+    #[must_use]
+    pub fn subtitle_or_idle(&self) -> &str {
+        if self.active() {
+            &self.subtitle
+        } else {
+            "No active player"
+        }
+    }
+
+    /// Transport icon matching the playback state.
+    #[must_use]
+    pub fn icon_name(&self) -> &'static str {
+        if self.playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        }
+    }
+}
+
+/// Shared runtime controls (volume, brightness, quick toggles).
+#[derive(Clone)]
+pub struct QuickState {
+    inner: Rc<QuickInner>,
+}
+
+impl Default for QuickState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickState {
+    /// Creates the state with sensible desktop defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Rc::new(QuickInner {
+                volume: Cell::new(72.0),
+                muted: Cell::new(false),
+                brightness: Cell::new(85.0),
+                brightness_available: Cell::new(true),
+                wifi: Cell::new(true),
+                wifi_network: RefCell::new("Delima-5G".to_string()),
+                dnd: Cell::new(false),
+                night_light: Cell::new(false),
+                audio_output: Cell::new(0),
+                audio_input: Cell::new(0),
+                power_mode: Cell::new(PowerMode::Balanced),
+                audio_outputs: RefCell::new(Vec::new()),
+                audio_inputs: RefCell::new(Vec::new()),
+                wifi_networks: RefCell::new(Vec::new()),
+                network_devices: RefCell::new(Vec::new()),
+                bt_available: Cell::new(false),
+                bt_powered: Cell::new(false),
+                bt_devices: RefCell::new(Vec::new()),
+                media: RefCell::new(MediaState::default()),
+                notifying: Cell::new(false),
+                pending_notify: Cell::new(false),
+                listeners: RefCell::new(Vec::new()),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        self.inner.volume.get()
+    }
+
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.inner.muted.get()
+    }
+
+    #[must_use]
+    pub fn volume_percent(&self) -> u8 {
+        if self.is_muted() {
+            return 0;
+        }
+        self.inner.volume.get().round().clamp(0.0, 100.0) as u8
+    }
+
+    #[must_use]
+    pub fn brightness(&self) -> f64 {
+        self.inner.brightness.get()
+    }
+
+    /// Whether this machine has a panel backlight to adjust.
+    #[must_use]
+    pub fn brightness_available(&self) -> bool {
+        self.inner.brightness_available.get()
+    }
+
+    /// Records whether a panel backlight exists, hiding the slider when not.
+    ///
+    /// Called once from the backlight probe. A desktop with only external
+    /// monitors has nothing to dim, so the control must not pretend otherwise.
+    pub fn set_brightness_available(&self, available: bool) {
+        if self.inner.brightness_available.replace(available) == available {
+            return;
+        }
+        self.notify();
+    }
+
+    /// Real output devices the host reported, if any.
+    #[must_use]
+    pub fn audio_outputs(&self) -> Vec<AudioDeviceRow> {
+        self.inner.audio_outputs.borrow().clone()
+    }
+
+    /// Real input devices the host reported, if any.
+    #[must_use]
+    pub fn audio_inputs(&self) -> Vec<AudioDeviceRow> {
+        self.inner.audio_inputs.borrow().clone()
+    }
+
+    /// Replaces the device lists from a host probe.
+    pub fn set_audio_devices(&self, outputs: Vec<AudioDeviceRow>, inputs: Vec<AudioDeviceRow>) {
+        let unchanged = {
+            let mut out = self.inner.audio_outputs.borrow_mut();
+            let mut inp = self.inner.audio_inputs.borrow_mut();
+            let same = *out == outputs && *inp == inputs;
+            if !same {
+                *out = outputs;
+                *inp = inputs;
+            }
+            same
+        };
+        if !unchanged {
+            self.notify();
+        }
+    }
+
+    /// Real scanned networks, or an empty list when the host has none.
+    #[must_use]
+    pub fn wifi_networks(&self) -> Vec<WifiRow> {
+        self.inner.wifi_networks.borrow().clone()
+    }
+
+    /// Replaces the scanned network list.
+    pub fn set_wifi_networks(&self, networks: Vec<WifiRow>) {
+        if *self.inner.wifi_networks.borrow() == networks {
+            return;
+        }
+        *self.inner.wifi_networks.borrow_mut() = networks;
+        self.notify();
+    }
+
+    /// Network interface statuses reported by the host, if any.
+    #[must_use]
+    pub fn network_devices(&self) -> Vec<NetworkDeviceStatus> {
+        self.inner.network_devices.borrow().clone()
+    }
+
+    /// Replaces the network interface list.
+    pub fn set_network_devices(&self, devices: Vec<NetworkDeviceStatus>) {
+        if *self.inner.network_devices.borrow() == devices {
+            return;
+        }
+        *self.inner.network_devices.borrow_mut() = devices;
+        self.notify();
+    }
+
+    /// Whether BlueZ reports a Bluetooth adapter.
+    #[must_use]
+    pub fn bt_available(&self) -> bool {
+        self.inner.bt_available.get()
+    }
+
+    /// Whether the primary Bluetooth adapter is powered.
+    #[must_use]
+    pub fn bt_powered(&self) -> bool {
+        self.inner.bt_powered.get()
+    }
+
+    /// Paired/connected Bluetooth devices reported by BlueZ.
+    #[must_use]
+    pub fn bt_devices(&self) -> Vec<BluetoothQuickDevice> {
+        self.inner.bt_devices.borrow().clone()
+    }
+
+    /// Replaces the Bluetooth snapshot, notifying only on a real change.
+    ///
+    /// An absent adapter always clears power and devices so a mock run or a
+    /// machine without BlueZ hardware never looks Bluetooth-capable.
+    pub fn set_bluetooth_state(
+        &self,
+        available: bool,
+        powered: bool,
+        devices: Vec<BluetoothQuickDevice>,
+    ) -> bool {
+        let powered = available && powered;
+        let devices = if available { devices } else { Vec::new() };
+        let unchanged = {
+            let current = self.inner.bt_devices.borrow();
+            self.inner.bt_available.get() == available
+                && self.inner.bt_powered.get() == powered
+                && *current == devices
+        };
+        if unchanged {
+            return false;
+        }
+        self.inner.bt_available.set(available);
+        self.inner.bt_powered.set(powered);
+        *self.inner.bt_devices.borrow_mut() = devices;
+        self.notify();
+        true
+    }
+
+    /// Updates only the adapter power shown by the UI.
+    ///
+    /// Ignored when no adapter exists; the D-Bus backend confirms the real
+    /// state with a following [`Self::set_bluetooth_state`].
+    pub fn set_bluetooth_powered(&self, enabled: bool) -> bool {
+        if !self.bt_available() || self.inner.bt_powered.replace(enabled) == enabled {
+            return false;
+        }
+        self.notify();
+        true
+    }
+
+    /// The current media state.
+    #[must_use]
+    pub fn media(&self) -> MediaState {
+        self.inner.media.borrow().clone()
+    }
+
+    /// Replaces the media state from an MPRIS update.
+    pub fn set_media(&self, media: MediaState) {
+        if *self.inner.media.borrow() == media {
+            return;
+        }
+        *self.inner.media.borrow_mut() = media;
+        self.notify();
+    }
+
+    /// Adopts a host volume without echoing it back as a write.
+    ///
+    /// A probe result must not re-trigger the command that produced it, so this
+    /// bypasses the "volume changed" notification path used by user input.
+    pub fn adopt_host_volume(&self, percent: f64) {
+        let clamped = percent.clamp(0.0, 100.0);
+        if (self.inner.volume.get() - clamped).abs() < f64::EPSILON {
+            return;
+        }
+        self.inner.volume.set(clamped);
+        self.notify();
+    }
+
+    /// Adopts a host mute state without echoing it back.
+    pub fn adopt_host_mute(&self, muted: bool) {
+        if self.inner.muted.replace(muted) == muted {
+            return;
+        }
+        self.notify();
+    }
+
+    #[must_use]
+    pub fn wifi(&self) -> bool {
+        self.inner.wifi.get()
+    }
+
+    #[must_use]
+    pub fn wifi_network(&self) -> String {
+        self.inner.wifi_network.borrow().clone()
+    }
+
+    #[must_use]
+    pub fn dnd(&self) -> bool {
+        self.inner.dnd.get()
+    }
+
+    #[must_use]
+    pub fn night_light(&self) -> bool {
+        self.inner.night_light.get()
+    }
+
+    #[must_use]
+    pub fn audio_output(&self) -> usize {
+        self.inner.audio_output.get()
+    }
+
+    #[must_use]
+    pub fn audio_input(&self) -> usize {
+        self.inner.audio_input.get()
+    }
+
+    #[must_use]
+    pub fn power_mode(&self) -> PowerMode {
+        self.inner.power_mode.get()
+    }
+
+    /// Sets volume (clamped `0.0..=100.0`) and notifies listeners on change.
+    pub fn set_volume(&self, value: f64) -> bool {
+        let clamped = value.clamp(0.0, 100.0);
+        if (self.inner.volume.get() - clamped).abs() < f64::EPSILON {
+            return false;
+        }
+        self.inner.volume.set(clamped);
+        if clamped > 0.0 && self.inner.muted.get() {
+            self.inner.muted.set(false);
+        }
+        self.notify();
+        true
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if self.inner.muted.replace(muted) == muted {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn toggle_muted(&self) {
+        self.set_muted(!self.is_muted());
+    }
+
+    /// Adjusts volume by `delta` and returns the new percentage.
+    pub fn step_volume(&self, delta: f64) -> Option<u8> {
+        let next = (self.inner.volume.get() + delta).clamp(0.0, 100.0);
+        if self.set_volume(next) {
+            Some(self.volume_percent())
+        } else {
+            None
+        }
+    }
+
+    /// Icon name matching the current volume level.
+    #[must_use]
+    pub fn volume_icon(&self) -> &'static str {
+        if self.is_muted() {
+            "audio-volume-muted-symbolic"
+        } else {
+            volume_icon_for(self.volume_percent())
+        }
+    }
+
+    /// Sets brightness (clamped `0.0..=100.0`) and notifies listeners on change.
+    pub fn set_brightness(&self, value: f64) {
+        let clamped = value.clamp(0.0, 100.0);
+        if (self.inner.brightness.get() - clamped).abs() < f64::EPSILON {
+            return;
+        }
+        self.inner.brightness.set(clamped);
+        self.notify();
+    }
+
+    pub fn set_wifi(&self, enabled: bool) {
+        if self.inner.wifi.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn set_wifi_network(&self, ssid: impl Into<String>) {
+        let ssid = ssid.into();
+        if *self.inner.wifi_network.borrow() == ssid {
+            return;
+        }
+        *self.inner.wifi_network.borrow_mut() = ssid;
+        self.notify();
+    }
+
+    pub fn set_dnd(&self, enabled: bool) {
+        if self.inner.dnd.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn set_night_light(&self, enabled: bool) {
+        if self.inner.night_light.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn set_audio_output(&self, index: usize) {
+        if self.inner.audio_output.replace(index) == index {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn set_audio_input(&self, index: usize) {
+        if self.inner.audio_input.replace(index) == index {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn set_power_mode(&self, mode: PowerMode) {
+        if self.inner.power_mode.replace(mode) == mode {
+            return;
+        }
+        self.notify();
+    }
+
+    pub fn connect_changed(&self, listener: impl Fn() + 'static) {
+        self.inner.listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    #[must_use]
+    pub fn downgrade(&self) -> WeakQuickState {
+        WeakQuickState(Rc::downgrade(&self.inner))
+    }
+
+    fn notify(&self) {
+        if self.inner.notifying.get() {
+            self.inner.pending_notify.set(true);
+            return;
+        }
+        self.inner.notifying.set(true);
+        loop {
+            self.inner.pending_notify.set(false);
+            let listeners = self.inner.listeners.borrow().clone();
+            for listener in listeners {
+                listener();
+            }
+            if !self.inner.pending_notify.get() {
+                break;
+            }
+        }
+        self.inner.notifying.set(false);
+    }
+}
+
+/// Non-owning handle for listeners.
+#[derive(Clone)]
+pub struct WeakQuickState(Weak<QuickInner>);
+
+impl WeakQuickState {
+    #[must_use]
+    pub fn upgrade(&self) -> Option<QuickState> {
+        self.0.upgrade().map(|inner| QuickState { inner })
+    }
+}
+
+/// Whether the machine has a real system battery (laptop/handheld), as opposed
+/// to an AC-only desktop. Peripheral device batteries (mice, keyboards) do
+/// not count.
+/// Whether the machine has a real system battery, probing `root`.
+#[must_use]
+pub fn has_hardware_battery_at(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        std::fs::read_to_string(path.join("type"))
+            .map(|kind| kind.trim() == "Battery")
+            .unwrap_or(false)
+            && std::fs::read_to_string(path.join("scope"))
+                .map(|scope| !scope.trim().eq_ignore_ascii_case("Device"))
+                .unwrap_or(true)
+    })
+}
+
+/// Whether the machine has a real system battery (laptop/handheld), as opposed
+/// to an AC-only desktop. Peripheral device batteries (mice, keyboards) do
+/// not count. Probes the default sysfs path.
+#[must_use]
+pub fn has_hardware_battery() -> bool {
+    has_hardware_battery_at(std::path::Path::new("/sys/class/power_supply"))
+}
+
+/// Maps a `0..=100` percentage to a symbolic speaker icon name.
+#[must_use]
+pub fn volume_icon_for(percent: u8) -> &'static str {
+    match percent {
+        0 => "audio-volume-muted-symbolic",
+        1..=33 => "audio-volume-low-symbolic",
+        34..=66 => "audio-volume-medium-symbolic",
+        _ => "audio-volume-high-symbolic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("delima-quick-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn supply(root: &std::path::Path, name: &str, files: &[(&str, &str)]) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, contents) in files {
+            std::fs::write(dir.join(file), contents).unwrap();
+        }
+    }
+
+    #[test]
+    fn battery_probe_ignores_ac_only_desktops_and_peripherals() {
+        let root = scratch("ac-only");
+        supply(&root, "AC", &[("type", "Mains\n")]);
+        assert!(!has_hardware_battery_at(&root));
+
+        supply(
+            &root,
+            "hidpp_battery_0",
+            &[("type", "Battery\n"), ("scope", "Device\n")],
+        );
+        assert!(!has_hardware_battery_at(&root));
+
+        supply(
+            &root,
+            "BAT0",
+            &[("type", "Battery\n"), ("scope", "System\n")],
+        );
+        assert!(has_hardware_battery_at(&root));
+
+        assert!(!has_hardware_battery_at(&root.join("missing")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn volume_clamps_and_steps() {
+        let state = QuickState::new();
+        assert_eq!(state.volume_percent(), 72);
+
+        assert_eq!(state.step_volume(5.0), Some(77));
+        assert_eq!(state.step_volume(50.0), Some(100));
+        // Already at max: no-op.
+        assert_eq!(state.step_volume(5.0), None);
+
+        assert_eq!(state.step_volume(-120.0), Some(0));
+        assert_eq!(state.step_volume(-5.0), None);
+    }
+
+    #[test]
+    fn volume_icon_tracks_thresholds() {
+        assert_eq!(volume_icon_for(0), "audio-volume-muted-symbolic");
+        assert_eq!(volume_icon_for(1), "audio-volume-low-symbolic");
+        assert_eq!(volume_icon_for(33), "audio-volume-low-symbolic");
+        assert_eq!(volume_icon_for(34), "audio-volume-medium-symbolic");
+        assert_eq!(volume_icon_for(66), "audio-volume-medium-symbolic");
+        assert_eq!(volume_icon_for(67), "audio-volume-high-symbolic");
+        assert_eq!(volume_icon_for(100), "audio-volume-high-symbolic");
+    }
+
+    #[test]
+    fn notifies_only_on_actual_changes() {
+        let state = QuickState::new();
+        let hits = Rc::new(Cell::new(0));
+        let hits_clone = hits.clone();
+        state.connect_changed(move || hits_clone.set(hits_clone.get() + 1));
+
+        state.set_wifi(true);
+        assert_eq!(hits.get(), 0);
+        state.set_wifi(false);
+        assert_eq!(hits.get(), 1);
+        state.set_dnd(true);
+        assert_eq!(hits.get(), 2);
+        state.set_brightness(40.0);
+        assert_eq!(hits.get(), 3);
+    }
+
+    #[test]
+    fn brightness_availability_tracks_the_probe_and_notifies_once() {
+        let state = QuickState::new();
+        assert!(state.brightness_available(), "the default assumes a panel");
+        let hits = Rc::new(Cell::new(0));
+        let counter = hits.clone();
+        state.connect_changed(move || counter.set(counter.get() + 1));
+
+        state.set_brightness_available(false);
+        assert!(!state.brightness_available());
+        assert_eq!(hits.get(), 1);
+        state.set_brightness_available(false);
+        assert_eq!(hits.get(), 1, "an unchanged probe result is silent");
+    }
+
+    #[test]
+    fn host_volume_is_adopted_without_a_write_echo() {
+        let state = QuickState::new();
+        let hits = Rc::new(Cell::new(0));
+        let counter = hits.clone();
+        state.connect_changed(move || counter.set(counter.get() + 1));
+
+        state.adopt_host_volume(41.0);
+        assert_eq!(state.volume_percent(), 41);
+        assert_eq!(hits.get(), 1);
+        state.adopt_host_volume(41.0);
+        assert_eq!(hits.get(), 1, "the same probe value is silent");
+
+        state.adopt_host_mute(true);
+        assert!(state.is_muted());
+        assert_eq!(hits.get(), 2);
+        state.adopt_host_mute(true);
+        assert_eq!(hits.get(), 2);
+    }
+
+    #[test]
+    fn media_state_reports_an_idle_widget_without_a_player() {
+        let state = QuickState::new();
+        let idle = state.media();
+        assert!(!idle.active());
+        assert_eq!(idle.title_or_idle(), "Media Playback");
+        assert_eq!(idle.subtitle_or_idle(), "No active player");
+        assert_eq!(idle.icon_name(), "media-playback-start-symbolic");
+
+        state.set_media(MediaState {
+            player: "spotify".into(),
+            title: "Midnight City".into(),
+            subtitle: "M83".into(),
+            playing: true,
+        });
+        let playing = state.media();
+        assert!(playing.active());
+        assert_eq!(playing.title_or_idle(), "Midnight City");
+        assert_eq!(playing.subtitle_or_idle(), "M83");
+        assert_eq!(playing.icon_name(), "media-playback-pause-symbolic");
+    }
+
+    #[test]
+    fn device_and_network_lists_replace_atomically() {
+        let state = QuickState::new();
+        assert!(state.audio_outputs().is_empty());
+        state.set_audio_devices(
+            vec![AudioDeviceRow {
+                id: "42".into(),
+                name: "Speakers".into(),
+            }],
+            vec![AudioDeviceRow {
+                id: "50".into(),
+                name: "Microphone".into(),
+            }],
+        );
+        assert_eq!(state.audio_outputs()[0].name, "Speakers");
+        assert_eq!(state.audio_inputs()[0].id, "50");
+
+        state.set_wifi_networks(vec![WifiRow {
+            ssid: "Lab".into(),
+            signal: 90,
+            secured: true,
+            security: "WPA2".into(),
+            band: "5 GHz".into(),
+            connected: true,
+        }]);
+        assert_eq!(state.wifi_networks().len(), 1);
+        assert_eq!(state.wifi_networks()[0].ssid, "Lab");
+        assert_eq!(state.wifi_networks()[0].band, "5 GHz");
+
+        state.set_network_devices(delima_system::network::mock_device_statuses());
+        assert_eq!(state.network_devices().len(), 2);
+    }
+
+    #[test]
+    fn bluetooth_state_starts_absent_and_notifies_only_on_real_changes() {
+        let state = QuickState::new();
+        assert!(!state.bt_available());
+        assert!(!state.bt_powered());
+        assert!(state.bt_devices().is_empty());
+
+        let hits = Rc::new(Cell::new(0));
+        let counter = hits.clone();
+        state.connect_changed(move || counter.set(counter.get() + 1));
+
+        let device = BluetoothQuickDevice {
+            path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(),
+            address: "AA:BB:CC:DD:EE:FF".into(),
+            name: "Headphones".into(),
+            connected: true,
+            paired: true,
+            battery_percentage: Some(78),
+            icon: "audio-headset-symbolic".into(),
+        };
+
+        assert!(state.set_bluetooth_state(true, true, vec![device.clone()]));
+        assert_eq!(hits.get(), 1);
+        assert!(state.bt_available());
+        assert!(state.bt_powered());
+        assert_eq!(state.bt_devices(), vec![device.clone()]);
+
+        // Same snapshot is silent.
+        assert!(!state.set_bluetooth_state(true, true, vec![device.clone()]));
+        assert_eq!(hits.get(), 1);
+
+        // Power toggle updates once and is silent when already there.
+        assert!(state.set_bluetooth_powered(false));
+        assert!(!state.bt_powered());
+        assert_eq!(hits.get(), 2);
+        assert!(!state.set_bluetooth_powered(false));
+        assert_eq!(hits.get(), 2);
+
+        // Removing the adapter clears power and devices even if a stale
+        // snapshot still claims them.
+        assert!(state.set_bluetooth_state(false, true, vec![device.clone()]));
+        assert_eq!(hits.get(), 3);
+        assert!(!state.bt_available());
+        assert!(!state.bt_powered());
+        assert!(state.bt_devices().is_empty());
+
+        // An unavailable adapter cannot be powered on from the UI.
+        assert!(!state.set_bluetooth_powered(true));
+        assert!(!state.bt_powered());
+        assert_eq!(hits.get(), 3);
+    }
+
+    #[test]
+    fn bluetooth_device_rows_map_bluez_fields() {
+        let snapshot = delima_system::bluetooth::mock_snapshot();
+        let devices: Vec<BluetoothQuickDevice> = snapshot
+            .paired_devices()
+            .into_iter()
+            .map(BluetoothQuickDevice::from_device)
+            .collect();
+        assert!(!devices.is_empty());
+        assert!(devices[0].paired);
+        assert!(devices.iter().all(|device| !device.path.is_empty()));
+        assert!(devices.iter().all(|device| !device.icon.is_empty()));
+    }
+
+    #[test]
+    fn reentrant_and_rapid_toggles_never_panic_or_loop() {
+        let state = QuickState::new();
+        let state_copy = state.clone();
+        let calls = Rc::new(Cell::new(0));
+        let calls_copy = calls.clone();
+        state.connect_changed(move || {
+            calls_copy.set(calls_copy.get() + 1);
+            // Re-entrant write inside a listener must not panic on RefCell.
+            if calls_copy.get() == 1 {
+                state_copy.set_muted(true);
+            }
+        });
+        for i in 0..20 {
+            state.set_wifi(i % 2 == 0);
+        }
+        assert!(calls.get() >= 20);
+        assert!(state.is_muted());
+    }
+}

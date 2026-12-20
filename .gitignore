@@ -1,0 +1,8 @@
+target/
+*.log
+*.tmp
+*.pkg.tar.zst
+*.tar.gz
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/out-*/

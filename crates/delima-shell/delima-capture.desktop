@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Capture
+Comment=Record the screen or take screenshots
+Exec=delima-capture
+Icon=delima-capture
+Terminal=false
+Categories=AudioVideo;Recorder;Utility;
+StartupNotify=true
+StartupWMClass=io.delima.DelimaCapture

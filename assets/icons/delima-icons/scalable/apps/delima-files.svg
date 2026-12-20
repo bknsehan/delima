@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<defs>
+<linearGradient id="tupaicons-files-back" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#1e3a8a"/><stop offset="1" stop-color="#172554"/></linearGradient>
+<linearGradient id="tupaicons-files-paper" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e2e8f0"/></linearGradient>
+<clipPath id="tupaicons-files-clip-1"><rect x="20" y="36" width="85" height="57" rx="3"/></clipPath>
+<linearGradient id="tupaicons-files-flap" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+</defs>
+<path d="M11 97V28Q11 19 20 19H45L57 30H105Q114 30 114 39V97Q114 106 105 106H20Q11 106 11 97Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<path d="M11 97V28Q11 19 20 19H45L57 30H105Q114 30 114 39V97Q114 106 105 106H20Q11 106 11 97Z" fill="#171b24" transform="translate(1.3 1.4)"/>
+<path d="M11 97V28Q11 19 20 19H45L57 30H105Q114 30 114 39V97Q114 106 105 106H20Q11 106 11 97Z" fill="url(#tupaicons-files-back)" stroke="#4167ac" stroke-width="1.2"/>
+<path d="M13 29Q13 21 21 21H44L56 32H104" fill="none" stroke="#93c5fd" stroke-width="1.3" stroke-opacity="0.4"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="20" y="36" width="85" height="57" rx="3" fill="#090b0f"/>
+</g>
+<rect x="20" y="36" width="85" height="57" rx="3" fill="url(#tupaicons-files-paper)"/>
+<g clip-path="url(#tupaicons-files-clip-1)">
+<path d="M10 46H37L40 52H115L112 97Q111 106 103 106H21Q12 106 12 97Z" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
+<path d="M10 43H37V47H10Z" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
+</g>
+<path d="M10 46H37L40 52H115L112 97Q111 106 103 106H21Q12 106 12 97Z" fill="url(#tupaicons-files-flap)" stroke="#244ca4" stroke-width="1.2"/>
+<path d="M10 46H37L40 52H115" fill="none" stroke="#111318" stroke-width="1.6" stroke-opacity="1"/>
+<path d="M12 48H36L39 54H113" fill="none" stroke="#bfdbfe" stroke-width="1.3" stroke-opacity="0.4"/>
+</svg>

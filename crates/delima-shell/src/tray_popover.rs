@@ -1,0 +1,1925 @@
+//! Reusable per-item tray popover (`delima-tray-popover`).
+//!
+//! One lightweight `GtkStack`-backed container switches cleanly between focused
+//! pages for Clock (`Calendar`), Wi-Fi (`Wifi`), Bluetooth (`Bluetooth`),
+//! Speaker (`Audio`), Power (`Power`), and Clipboard History (`Clipboard`)
+//! without tearing down or recreating the layer surface.
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+
+use tupai::TupaiSwitch;
+use gtk::prelude::*;
+use gtk::{
+    Align, Box as GtkBox, Button, Grid, Image, Label, Orientation, ProgressBar, Scale, Stack,
+    StackTransitionType,
+};
+
+use delima_system::network::{DeviceKind, NetworkDeviceStatus};
+use delima_system::sound::SoundEvent;
+
+use crate::backends::runtime::Runtime;
+use crate::clipboard::{self, ClipboardStore};
+use crate::quick_state::{BluetoothQuickDevice, PowerMode, QuickState, WifiRow};
+use crate::shell_state::TrayPage;
+use crate::shell_ui::{glass_box, icon_button, label};
+
+/// Receives a cue request from a control the user just touched.
+pub(crate) type CueSlot = Rc<dyn Fn(SoundEvent)>;
+/// Opens `delima-settings`, optionally deep-linking directly to a `--page`.
+pub(crate) type SettingsSlot = Rc<dyn Fn(Option<&str>)>;
+
+const PAGE_CALENDAR: &str = "calendar";
+const PAGE_WIFI: &str = "wifi";
+const PAGE_BLUETOOTH: &str = "bluetooth";
+const PAGE_AUDIO: &str = "audio";
+const PAGE_POWER: &str = "power";
+const PAGE_CLIPBOARD: &str = "clipboard";
+
+/// Placeholder shown on a live host while a fresh Wi-Fi scan is running.
+const WIFI_SCANNING: &str = "Scanning for Wi-Fi networks...";
+/// Placeholder shown on a live host when the scan found nothing.
+const WIFI_EMPTY: &str = "No Wi-Fi networks found";
+
+/// Detected system battery readout from `/sys/class/power_supply`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatteryInfo {
+    /// Charge level `0..=100`.
+    pub capacity: u8,
+    /// Kernel status (`Charging`, `Discharging`, `Full`, `Not charging`, ...).
+    pub status: String,
+    /// Optional charge-control threshold percentage (`charge_control_end_threshold`).
+    pub charge_limit: Option<u8>,
+}
+
+/// Slot holding the clipboard list renderer, so a row's own button can rebuild
+/// the list it lives in.
+type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Reusable compact tray popover switching pages via a single `GtkStack`.
+pub struct TrayPopover {
+    root: GtkBox,
+    stack: Stack,
+    power_refresh: Rc<dyn Fn()>,
+    bluetooth_refresh: Rc<dyn Fn()>,
+    wifi_refresh: Rc<dyn Fn()>,
+    calendar_refresh: Rc<dyn Fn()>,
+    /// Starts/stops the Calendar page's one-second clock.
+    ///
+    /// The timer only exists while the Calendar page is the visible one: a
+    /// hidden popover costs zero wakeups.
+    calendar_clock: Rc<CalendarClock>,
+    /// Re-renders the clipboard list from the model.
+    clipboard_refresh: Rc<dyn Fn()>,
+    /// Clipboard rows, so the picker can take keyboard focus and move the
+    /// selection with Up/Down and activate with Enter.
+    clipboard_list: gtk::ListBox,
+}
+
+impl TrayPopover {
+    /// Builds the popover and its dedicated pages.
+    ///
+    /// `on_copy` receives the text of a chosen history entry; the shell sends it
+    /// to the compositor, which then serves it to every client. `on_cue` plays a
+    /// sound cue for a volume step, so the tray slider and the panel scroll
+    /// sound alike.
+    pub fn new(
+        quick: QuickState,
+        runtime: Rc<Runtime>,
+        clipboard: Rc<RefCell<ClipboardStore>>,
+        on_copy: impl Fn(&str) + 'static,
+        on_open_settings: impl Fn(Option<&str>) + 'static,
+        on_cue: CueSlot,
+    ) -> Self {
+        let root = glass_box(Orientation::Vertical, 0, "tupai-quick-popover");
+        root.set_hexpand(false);
+        root.set_vexpand(false);
+        root.set_valign(Align::Start);
+
+        let stack = Stack::new();
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
+        stack.set_vexpand(false);
+        stack.set_valign(Align::Start);
+        stack.set_transition_type(StackTransitionType::None);
+
+        let on_settings: SettingsSlot = Rc::new(on_open_settings);
+        let (calendar_page, calendar_refresh, calendar_clock) = build_calendar_page();
+        let (bluetooth_page, bluetooth_refresh) =
+            build_bluetooth_page(quick.clone(), runtime.clone(), on_settings.clone());
+        let (wifi_page, wifi_refresh) =
+            build_wifi_page(quick.clone(), runtime.clone(), on_settings.clone());
+        let audio_page = build_audio_page(quick.clone(), runtime.clone(), on_settings, on_cue);
+        let (power_page, power_refresh) = build_power_page(quick, runtime);
+        let (clipboard_page, clipboard_refresh, clipboard_list) =
+            build_clipboard_page(clipboard.clone(), on_copy);
+
+        stack.add_named(&calendar_page, Some(PAGE_CALENDAR));
+        stack.add_named(&wifi_page, Some(PAGE_WIFI));
+        stack.add_named(&bluetooth_page, Some(PAGE_BLUETOOTH));
+        stack.add_named(&audio_page, Some(PAGE_AUDIO));
+        stack.add_named(&power_page, Some(PAGE_POWER));
+        stack.add_named(&clipboard_page, Some(PAGE_CLIPBOARD));
+        stack.set_visible_child_name(PAGE_WIFI);
+
+        root.append(&stack);
+
+        Self {
+            root,
+            stack,
+            power_refresh,
+            bluetooth_refresh,
+            wifi_refresh,
+            calendar_refresh,
+            calendar_clock,
+            clipboard_refresh,
+            clipboard_list,
+        }
+    }
+
+    /// Gives the Clipboard list the keyboard focus.
+    ///
+    /// Called whenever the page is shown, in both the preview and the native
+    /// mount, so `Escape`/Up/Down/Enter work without a first click.
+    pub fn focus_clipboard(&self) {
+        self.clipboard_list.grab_focus();
+        if self.clipboard_list.selected_row().is_none()
+            && let Some(first) = self.clipboard_list.row_at_index(0)
+        {
+            self.clipboard_list.select_row(Some(&first));
+        }
+    }
+
+    /// Re-renders the Clipboard page from the model.
+    ///
+    /// Called after a copy lands in the history, so an open picker shows the new
+    /// entry immediately instead of only after a page switch.
+    pub fn refresh_clipboard(&self) {
+        (self.clipboard_refresh)();
+    }
+
+    pub fn widget(&self) -> &GtkBox {
+        &self.root
+    }
+
+    /// Switches the active page before sizing/displaying the popover.
+    pub fn set_page(&self, page: TrayPage) {
+        let name = match page {
+            TrayPage::Calendar => {
+                (self.calendar_refresh)();
+                PAGE_CALENDAR
+            }
+            TrayPage::Wifi => {
+                (self.wifi_refresh)();
+                PAGE_WIFI
+            }
+            TrayPage::Bluetooth => {
+                (self.bluetooth_refresh)();
+                PAGE_BLUETOOTH
+            }
+            TrayPage::Audio => PAGE_AUDIO,
+            TrayPage::Power => {
+                (self.power_refresh)();
+                PAGE_POWER
+            }
+            TrayPage::Clipboard => {
+                (self.clipboard_refresh)();
+                PAGE_CLIPBOARD
+            }
+        };
+        // The live clock runs only while its own page is up.
+        if name == PAGE_CALENDAR {
+            self.calendar_clock.start();
+        } else {
+            self.calendar_clock.stop();
+        }
+        if self.stack.visible_child_name().as_deref() != Some(name) {
+            self.stack.set_visible_child_name(name);
+        }
+        self.root.queue_resize();
+    }
+
+    /// Stops the Calendar clock when the whole popover closes.
+    ///
+    /// Called on every close path (Escape, scrim click, page switch away), so a
+    /// hidden Calendar page never keeps a one-second timer alive.
+    pub fn suspend(&self) {
+        self.calendar_clock.stop();
+    }
+
+    /// Switches the Calendar clock between 12-hour (`false`) and 24-hour (`true`)
+    /// formatting live.
+    pub fn set_clock_24h(&self, use_24h: bool) {
+        self.calendar_clock.set_24h(use_24h);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calendar Page
+// ---------------------------------------------------------------------------
+
+fn today_ymd() -> (i32, i32, i32) {
+    if let Ok(now) = gtk::glib::DateTime::now_local() {
+        return (now.year(), now.month(), now.day_of_month());
+    }
+    (2026, 12, 10)
+}
+
+/// Formats the Calendar page's live clock lines for one moment in 24-hour mode.
+///
+/// Returns `(time, date)` with seconds and a full readable date. Pure so the
+/// format is unit-tested without a display; the caller only formats `now`.
+#[cfg(test)]
+#[must_use]
+pub fn clock_lines(dt: &gtk::glib::DateTime) -> (String, String) {
+    clock_lines_for(dt, true)
+}
+
+/// Formats the Calendar page's live clock lines for one moment in either
+/// 12-hour (`%l:%M:%S %p`) or 24-hour (`%H:%M:%S`) mode.
+#[must_use]
+pub fn clock_lines_for(dt: &gtk::glib::DateTime, use_24h: bool) -> (String, String) {
+    let fmt = if use_24h { "%H:%M:%S" } else { "%l:%M:%S %p" };
+    let time = dt
+        .format(fmt)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "--:--:--".to_string());
+    // The day is appended by hand: `%e` pads single-digit days, and GLib pads
+    // with U+2007 FIGURE SPACE, which leaves an invisible ragged gap.
+    let date = dt
+        .format("%A, %B")
+        .map(|text| format!("{text} {}, {}", dt.day_of_month(), dt.year()))
+        .unwrap_or_else(|_| "---".to_string());
+    (time, date)
+}
+
+/// The Calendar page's live time, refreshed once a second while visible.
+///
+/// The timer is created on [`Self::start`] and removed on [`Self::stop`], so a
+/// closed popover or another tray page leaves no one-second source running.
+pub struct CalendarClock {
+    time: Label,
+    date: Label,
+    use_24h: Cell<bool>,
+    timer: RefCell<Option<gtk::glib::SourceId>>,
+}
+
+impl CalendarClock {
+    fn new(time: Label, date: Label) -> Rc<Self> {
+        let clock = Rc::new(Self {
+            time,
+            date,
+            use_24h: Cell::new(false),
+            timer: RefCell::new(None),
+        });
+        clock.refresh();
+        clock
+    }
+
+    /// Switches between 12-hour (`false`) and 24-hour (`true`) formatting live.
+    pub fn set_24h(&self, use_24h: bool) {
+        if self.use_24h.replace(use_24h) == use_24h {
+            return;
+        }
+        self.refresh();
+    }
+
+    /// Paints the current time and date once.
+    fn refresh(&self) {
+        let Ok(now) = gtk::glib::DateTime::now_local() else {
+            self.time.set_label("--:--:--");
+            self.date.set_label("---");
+            return;
+        };
+        let (time, date) = clock_lines_for(&now, self.use_24h.get());
+        self.time.set_label(&time);
+        self.date.set_label(&date);
+    }
+
+    /// True while the one-second timer is installed.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.timer.borrow().is_some()
+    }
+
+    /// Starts ticking (idempotent: a second start adds no source).
+    pub fn start(self: &Rc<Self>) {
+        if self.running() {
+            self.refresh();
+            return;
+        }
+        self.refresh();
+        let weak = Rc::downgrade(self);
+        let id = gtk::glib::timeout_add_seconds_local(1, move || {
+            let Some(clock) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            clock.refresh();
+            gtk::glib::ControlFlow::Continue
+        });
+        *self.timer.borrow_mut() = Some(id);
+    }
+
+    /// Stops ticking; the label keeps its last value.
+    pub fn stop(&self) {
+        if let Some(source) = self.timer.borrow_mut().take() {
+            source.remove();
+        }
+    }
+}
+
+impl Drop for CalendarClock {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn build_calendar_page() -> (GtkBox, Rc<dyn Fn()>, Rc<CalendarClock>) {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_size_request(280, -1);
+
+    // Live clock header: seconds-resolution time over a full readable date.
+    let clock_box = GtkBox::new(Orientation::Vertical, 0);
+    clock_box.add_css_class("tupai-calendar-clock");
+    let time_label = Label::new(None);
+    time_label.add_css_class("tupai-calendar-time");
+    time_label.set_halign(Align::Start);
+    time_label.set_xalign(0.0);
+    let date_label = Label::new(None);
+    date_label.add_css_class("tupai-calendar-date");
+    date_label.set_halign(Align::Start);
+    date_label.set_xalign(0.0);
+    clock_box.append(&time_label);
+    clock_box.append(&date_label);
+    page.append(&clock_box);
+    let clock = CalendarClock::new(time_label, date_label);
+
+    let (init_year, init_month, _) = today_ymd();
+    let viewed = Rc::new(Cell::new((init_year, init_month)));
+
+    let header = GtkBox::new(Orientation::Horizontal, 6);
+    let month_label = label("", Some("tupai-card-title"));
+    month_label.set_hexpand(true);
+
+    let today_btn = Button::with_label("Today");
+    today_btn.add_css_class("tupai-flat");
+    today_btn.add_css_class("tupai-calendar-today-btn");
+
+    let prev = icon_button("go-previous-symbolic", "Previous month");
+    prev.add_css_class("tupai-flat");
+    let next = icon_button("go-next-symbolic", "Next month");
+    next.add_css_class("tupai-flat");
+
+    header.append(&month_label);
+    header.append(&today_btn);
+    header.append(&prev);
+    header.append(&next);
+
+    let grid = Grid::new();
+    grid.add_css_class("tupai-calendar-grid");
+    grid.set_column_spacing(4);
+    grid.set_row_spacing(4);
+    grid.set_column_homogeneous(true);
+
+    for (col, day_name) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        .iter()
+        .enumerate()
+    {
+        let wd = label(day_name, Some("tupai-caption"));
+        wd.add_css_class("tupai-calendar-weekday");
+        wd.set_halign(Align::Center);
+        grid.attach(&wd, col as i32, 0, 1, 1);
+    }
+
+    let mut cells: Vec<Label> = Vec::with_capacity(42);
+    for idx in 0..42 {
+        let cell = Label::new(None);
+        cell.add_css_class("tupai-calendar-day");
+        cell.set_halign(Align::Center);
+        cell.set_valign(Align::Center);
+        cell.set_size_request(32, 28);
+        let row = (idx / 7) + 1;
+        let col = idx % 7;
+        grid.attach(&cell, col, row, 1, 1);
+        cells.push(cell);
+    }
+
+    let render: Rc<dyn Fn()> = {
+        let viewed = viewed.clone();
+        let month_label = month_label.clone();
+        let today_btn = today_btn.clone();
+        let cells = cells.clone();
+        Rc::new(move || {
+            let (year, month) = viewed.get();
+            let (cur_y, cur_m, cur_d) = today_ymd();
+            month_label.set_label(&format!("{} {year}", month_name(month)));
+            today_btn.set_sensitive(year != cur_y || month != cur_m);
+
+            let lead = first_weekday_mon0(year, month);
+            let dim = days_in_month(year, month);
+            let (py, pm) = shift_month(year, month, -1);
+            let prev_dim = days_in_month(py, pm);
+
+            for (idx, cell) in cells.iter().enumerate() {
+                cell.remove_css_class("tupai-calendar-today");
+                cell.remove_css_class("tupai-calendar-muted");
+
+                let pos = idx as i32;
+                if pos < lead {
+                    let day = prev_dim - lead + pos + 1;
+                    cell.set_label(&day.to_string());
+                    cell.add_css_class("tupai-calendar-muted");
+                } else if pos < lead + dim {
+                    let day = pos - lead + 1;
+                    cell.set_label(&day.to_string());
+                    if year == cur_y && month == cur_m && day == cur_d {
+                        cell.add_css_class("tupai-calendar-today");
+                    }
+                } else {
+                    let day = pos - (lead + dim) + 1;
+                    cell.set_label(&day.to_string());
+                    cell.add_css_class("tupai-calendar-muted");
+                }
+            }
+        })
+    };
+
+    render();
+
+    {
+        let viewed = viewed.clone();
+        let render = render.clone();
+        prev.connect_clicked(move |_| {
+            let (y, m) = viewed.get();
+            viewed.set(shift_month(y, m, -1));
+            render();
+        });
+    }
+    {
+        let viewed = viewed.clone();
+        let render = render.clone();
+        next.connect_clicked(move |_| {
+            let (y, m) = viewed.get();
+            viewed.set(shift_month(y, m, 1));
+            render();
+        });
+    }
+    {
+        let viewed = viewed.clone();
+        let render = render.clone();
+        today_btn.connect_clicked(move |_| {
+            let (y, m, _) = today_ymd();
+            viewed.set((y, m));
+            render();
+        });
+    }
+
+    let refresh: Rc<dyn Fn()> = {
+        Rc::new(move || {
+            let (y, m, _) = today_ymd();
+            viewed.set((y, m));
+            render();
+        })
+    };
+
+    page.append(&header);
+    page.append(&grid);
+    (page, refresh, clock)
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi Page
+// ---------------------------------------------------------------------------
+
+fn build_wifi_page(
+    quick: QuickState,
+    runtime: Rc<Runtime>,
+    on_open_settings: SettingsSlot,
+) -> (GtkBox, Rc<dyn Fn()>) {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_size_request(330, -1);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    header.append(&Image::from_icon_name("network-wireless-symbolic"));
+    let title = label("Network", Some("tupai-card-title"));
+    title.set_hexpand(true);
+    let refresh_btn = icon_button("view-refresh-symbolic", "Refresh Wi-Fi networks");
+    refresh_btn.add_css_class("tupai-flat");
+    let switch = TupaiSwitch::with_active(quick.wifi());
+    header.append(&title);
+    header.append(&refresh_btn);
+    header.append(switch.widget());
+
+    let status = label("", Some("tupai-caption"));
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+    let list = GtkBox::new(Orientation::Vertical, 4);
+    list.add_css_class("tupai-quick-section");
+
+    // Rows are rebuilt from the model, so a rescan that adds or drops a
+    // network never leaves a stale entry behind.
+
+    let settings_btn = Button::with_label("Wi-Fi Settings");
+    settings_btn.add_css_class("tupai-flat");
+    settings_btn.set_halign(Align::Start);
+    settings_btn.connect_clicked(move |_| on_open_settings(Some("network")));
+
+    let syncing = Rc::new(Cell::new(false));
+    let scanning = Rc::new(Cell::new(false));
+    {
+        let quick = quick.clone();
+        let syncing = syncing.clone();
+        let runtime = runtime.clone();
+        switch.connect_toggled(move |enabled| {
+            if !syncing.get() {
+                quick.set_wifi(enabled);
+                runtime.set_wifi(enabled);
+            }
+        });
+    }
+
+    let render_rows = {
+        let list = list.clone();
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        move |rows: &[WifiRow], placeholder: Option<&str>| {
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
+            }
+            if let Some(text) = placeholder {
+                let empty = label(text, Some("tupai-caption"));
+                empty.set_halign(Align::Center);
+                empty.set_margin_top(4);
+                empty.set_margin_bottom(4);
+                list.append(&empty);
+                return;
+            }
+            for row in rows {
+                let row_btn = Button::new();
+                row_btn.add_css_class("tupai-tray-list-row");
+                let row_box = GtkBox::new(Orientation::Horizontal, 6);
+                row_box.append(&Image::from_icon_name(delima_system::network::signal_icon(
+                    row.signal,
+                )));
+                let name = label(&row.ssid, None);
+                name.set_hexpand(true);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                row_box.append(&name);
+                if !row.band.is_empty() {
+                    let band_badge = label(&row.band, Some("tupai-tray-badge"));
+                    band_badge.set_valign(Align::Center);
+                    row_box.append(&band_badge);
+                }
+                if !row.security.is_empty() {
+                    let sec_badge = label(&row.security, Some("tupai-tray-badge"));
+                    sec_badge.set_valign(Align::Center);
+                    row_box.append(&sec_badge);
+                }
+                let lock = Image::from_icon_name("network-wireless-encrypted-symbolic");
+                lock.add_css_class("tupai-dim");
+                lock.set_visible(row.secured);
+                let check = Image::from_icon_name("object-select-symbolic");
+                check.add_css_class("tupai-tray-check");
+                check.set_visible(row.connected);
+                row_box.append(&lock);
+                row_box.append(&check);
+                row_btn.set_child(Some(&row_box));
+                if row.connected {
+                    row_btn.add_css_class("tupai-tray-row-active");
+                }
+
+                let quick = quick.clone();
+                let runtime = runtime.clone();
+                let ssid = row.ssid.clone();
+                row_btn.connect_clicked(move |_| {
+                    quick.set_wifi(true);
+                    quick.set_wifi_network(ssid.clone());
+                    runtime.set_wifi(true);
+                    runtime.connect_wifi(&ssid);
+                });
+                list.append(&row_btn);
+            }
+        }
+    };
+
+    // Seed from the state the shell already has: the host's scan when it
+    // produced one, the clearly-mocked list only in mock/tool-less runs, or a
+    // clear scanning/empty state on a live host with no results yet.
+    let live_seed = crate::backends::network::available();
+    let scanned = quick.wifi_networks();
+    let seeded: Vec<WifiRow> = if scanned.is_empty() && !live_seed {
+        fallback_rows()
+    } else {
+        scanned
+    };
+    let seeded_placeholder = if seeded.is_empty() && live_seed {
+        Some(if scanning.get() {
+            WIFI_SCANNING
+        } else {
+            WIFI_EMPTY
+        })
+    } else {
+        None
+    };
+    render_rows(&seeded, seeded_placeholder);
+
+    let sync_ui: Rc<dyn Fn(&QuickState)> = {
+        let status = status.clone();
+        let list = list.clone();
+        let switch = switch.clone();
+        let scanning = scanning.clone();
+        let render_rows = render_rows.clone();
+        let rendered: Rc<RefCell<(Vec<WifiRow>, Option<&'static str>)>> =
+            Rc::new(RefCell::new((seeded, seeded_placeholder)));
+        Rc::new(move |quick: &QuickState| {
+            let enabled = quick.wifi();
+            syncing.set(true);
+            switch.set_active(enabled);
+            syncing.set(false);
+            list.set_visible(enabled);
+
+            let live_backend = crate::backends::network::available();
+            let scanned = quick.wifi_networks();
+            let rows = if scanned.is_empty() && !live_backend {
+                fallback_rows()
+            } else {
+                scanned
+            };
+            let placeholder = if rows.is_empty() && live_backend {
+                Some(if scanning.get() {
+                    WIFI_SCANNING
+                } else {
+                    WIFI_EMPTY
+                })
+            } else {
+                None
+            };
+            let devices = {
+                let host = quick.network_devices();
+                if host.is_empty() && !live_backend {
+                    crate::backends::network::fallback_device_statuses()
+                } else {
+                    host
+                }
+            };
+            let summary = network_connection_summary(
+                enabled,
+                &quick.wifi_network(),
+                &devices,
+                &rows,
+                live_backend,
+            );
+            status.set_label(&summary);
+
+            // Rebuild when any row detail or the scanning placeholder changes.
+            let mut rendered = rendered.borrow_mut();
+            if rendered.0 != rows || rendered.1 != placeholder {
+                rendered.0 = rows.clone();
+                rendered.1 = placeholder;
+                render_rows(&rows, placeholder);
+            }
+        })
+    };
+    sync_ui(&quick);
+    {
+        let weak = quick.downgrade();
+        let sync_ui = sync_ui.clone();
+        quick.connect_changed(move || {
+            if let Some(quick) = weak.upgrade() {
+                sync_ui(&quick);
+            }
+        });
+    }
+
+    let wifi_refresh: Rc<dyn Fn()> = {
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        let scanning = scanning.clone();
+        let sync_ui = sync_ui.clone();
+        Rc::new(move || {
+            scanning.set(true);
+            sync_ui(&quick);
+            let scanning_done = scanning.clone();
+            let sync_done = sync_ui.clone();
+            let quick_done = quick.clone();
+            runtime.refresh_wifi(move || {
+                scanning_done.set(false);
+                sync_done(&quick_done);
+            });
+        })
+    };
+    {
+        let wifi_refresh = wifi_refresh.clone();
+        refresh_btn.connect_clicked(move |_| wifi_refresh());
+    }
+
+    page.append(&header);
+    page.append(&status);
+    page.append(&list);
+    page.append(&settings_btn);
+    (page, wifi_refresh)
+}
+
+/// Formats active interface connection info (kind, interface, IPv4, band) for
+/// the Network tray subtitle.
+#[must_use]
+pub fn network_connection_summary(
+    wifi_enabled: bool,
+    active_ssid: &str,
+    devices: &[NetworkDeviceStatus],
+    networks: &[WifiRow],
+    live_backend: bool,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let connected_devices: Vec<&NetworkDeviceStatus> = devices
+        .iter()
+        .filter(|dev| {
+            dev.connected() && matches!(dev.kind, DeviceKind::Ethernet | DeviceKind::Wifi)
+        })
+        .collect();
+
+    for dev in &connected_devices {
+        match dev.kind {
+            DeviceKind::Ethernet => {
+                let mut parts = vec![format!("Ethernet ({})", dev.device)];
+                if dev.has_address() {
+                    parts.push(dev.ipv4.clone());
+                } else if !dev.connection.is_empty() {
+                    parts.push(dev.connection.clone());
+                }
+                lines.push(parts.join(" · "));
+            }
+            DeviceKind::Wifi => {
+                if !wifi_enabled {
+                    continue;
+                }
+                let ssid = if !dev.connection.is_empty() {
+                    dev.connection.as_str()
+                } else {
+                    active_ssid
+                };
+                let band = networks
+                    .iter()
+                    .find(|row| (row.connected || row.ssid == ssid) && !row.band.is_empty())
+                    .map(|row| row.band.as_str());
+                let mut parts = vec![format!("Wi-Fi ({})", dev.device)];
+                if !ssid.is_empty() {
+                    parts.push(ssid.to_string());
+                }
+                if let Some(band) = band {
+                    parts.push(band.to_string());
+                }
+                if dev.has_address() {
+                    parts.push(dev.ipv4.clone());
+                }
+                lines.push(parts.join(" · "));
+            }
+            DeviceKind::Other => {}
+        }
+    }
+
+    if !wifi_enabled {
+        lines.push("Wi-Fi is turned off".to_string());
+    } else if !connected_devices
+        .iter()
+        .any(|dev| dev.kind == DeviceKind::Wifi)
+    {
+        let active_row = networks.iter().find(|row| row.connected);
+        if let Some(row) = active_row {
+            let mut parts = vec!["Wi-Fi".to_string(), row.ssid.clone()];
+            if !row.band.is_empty() {
+                parts.push(row.band.clone());
+            }
+            lines.push(parts.join(" · "));
+        } else if connected_devices.is_empty() {
+            if active_ssid.is_empty() {
+                lines.push("Wi-Fi enabled · Not connected".to_string());
+            } else {
+                lines.push(format!("Wi-Fi · {active_ssid}"));
+            }
+        }
+    }
+
+    if !live_backend {
+        lines.push("nmcli unavailable · showing sample network data".to_string());
+    }
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Bluetooth Page
+// ---------------------------------------------------------------------------
+
+/// Formats the Bluetooth page subtitle from the shared QuickState.
+#[must_use]
+pub fn bluetooth_status_summary(
+    available: bool,
+    powered: bool,
+    devices: &[BluetoothQuickDevice],
+    live_backend: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if !available {
+        lines.push(if live_backend {
+            "No Bluetooth adapter found.".to_string()
+        } else {
+            "Bluetooth is unavailable in this run.".to_string()
+        });
+    } else if !powered {
+        lines.push("Bluetooth is off.".to_string());
+    } else {
+        let connected: Vec<&str> = devices
+            .iter()
+            .filter(|device| device.connected)
+            .map(|device| device.name.as_str())
+            .collect();
+        if !connected.is_empty() {
+            lines.push(format!("Connected · {}", connected.join(", ")));
+        } else if devices.is_empty() {
+            lines.push("Bluetooth is on · No paired devices.".to_string());
+        } else {
+            lines.push("Bluetooth is on · Nothing connected.".to_string());
+        }
+    }
+    if !live_backend {
+        lines.push("Bluetooth status is UI-only in this run.".to_string());
+    }
+    lines.join("\n")
+}
+
+fn build_bluetooth_page(
+    quick: QuickState,
+    runtime: Rc<Runtime>,
+    on_open_settings: SettingsSlot,
+) -> (GtkBox, Rc<dyn Fn()>) {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_size_request(320, -1);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let header_icon = Image::from_icon_name("bluetooth-disabled-symbolic");
+    let title = label("Bluetooth", Some("tupai-card-title"));
+    title.set_hexpand(true);
+    let switch = TupaiSwitch::with_active(quick.bt_powered());
+    header.append(&header_icon);
+    header.append(&title);
+    header.append(switch.widget());
+
+    let status = label("", Some("tupai-caption"));
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+
+    let list = GtkBox::new(Orientation::Vertical, 4);
+    list.add_css_class("tupai-quick-section");
+
+    let syncing = Rc::new(Cell::new(false));
+    {
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        let syncing = syncing.clone();
+        switch.connect_toggled(move |enabled| {
+            if syncing.get() {
+                return;
+            }
+            if quick.set_bluetooth_powered(enabled) {
+                runtime.set_bluetooth_powered(enabled);
+            }
+        });
+    }
+
+    let render_rows = {
+        let list = list.clone();
+        let runtime = runtime.clone();
+        move |rows: &[BluetoothQuickDevice], powered: bool| {
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
+            }
+            if rows.is_empty() {
+                let empty = label("No paired devices.", Some("tupai-dim"));
+                empty.set_halign(Align::Center);
+                list.append(&empty);
+                return;
+            }
+            for row in rows {
+                let row_btn = Button::new();
+                row_btn.add_css_class("tupai-tray-list-row");
+                row_btn.set_sensitive(powered);
+                let row_box = GtkBox::new(Orientation::Horizontal, 6);
+                row_box.append(&Image::from_icon_name(&row.icon));
+                let name = label(&row.name, None);
+                name.set_hexpand(true);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                row_box.append(&name);
+                if let Some(percent) = row.battery_percentage {
+                    let battery = label(&format!("{percent}%"), Some("tupai-tray-badge"));
+                    battery.set_valign(Align::Center);
+                    row_box.append(&battery);
+                }
+                let action = label(
+                    if row.connected {
+                        "Disconnect"
+                    } else {
+                        "Connect"
+                    },
+                    Some("tupai-tray-badge"),
+                );
+                action.set_valign(Align::Center);
+                row_box.append(&action);
+                if row.connected {
+                    row_btn.add_css_class("tupai-tray-row-active");
+                }
+                row_btn.set_child(Some(&row_box));
+                let runtime = runtime.clone();
+                let path = row.path.clone();
+                let connect = !row.connected;
+                row_btn.connect_clicked(move |_| {
+                    runtime.set_bluetooth_device(&path, connect);
+                });
+                list.append(&row_btn);
+            }
+        }
+    };
+
+    let last_state = Rc::new(RefCell::new((
+        quick.bt_powered(),
+        quick.bt_devices(),
+    )));
+    {
+        let state = last_state.borrow();
+        render_rows(&state.1, state.0);
+    }
+
+    let sync_ui = {
+        let header_icon = header_icon.clone();
+        let status = status.clone();
+        let switch = switch.clone();
+        let render_rows = render_rows.clone();
+        let last_state = last_state.clone();
+        move |quick: &QuickState| {
+            let available = quick.bt_available();
+            let powered = quick.bt_powered();
+            let devices = quick.bt_devices();
+
+            syncing.set(true);
+            switch.set_active(powered);
+            syncing.set(false);
+            switch.widget().set_sensitive(available);
+            header_icon.set_icon_name(Some(if powered {
+                "bluetooth-active-symbolic"
+            } else {
+                "bluetooth-disabled-symbolic"
+            }));
+            status.set_label(&bluetooth_status_summary(
+                available,
+                powered,
+                &devices,
+                crate::backends::bluetooth::available(),
+            ));
+
+            let mut state = last_state.borrow_mut();
+            if state.0 != powered || state.1 != devices {
+                state.0 = powered;
+                state.1 = devices.clone();
+                render_rows(&devices, powered);
+            }
+        }
+    };
+    sync_ui(&quick);
+    {
+        let weak = quick.downgrade();
+        quick.connect_changed(move || {
+            if let Some(quick) = weak.upgrade() {
+                sync_ui(&quick);
+            }
+        });
+    }
+
+    let settings_btn = Button::with_label("Bluetooth Settings…");
+    settings_btn.add_css_class("tupai-flat");
+    settings_btn.set_halign(Align::Start);
+    settings_btn.connect_clicked(move |_| on_open_settings(Some("bluetooth")));
+
+    let refresh: Rc<dyn Fn()> = {
+        let runtime = runtime.clone();
+        Rc::new(move || runtime.refresh_bluetooth())
+    };
+
+    page.append(&header);
+    page.append(&status);
+    page.append(&list);
+    page.append(&settings_btn);
+    (page, refresh)
+}
+
+/// Device rows for the audio page: the host's sinks/sources, or the mock fixtures.
+fn audio_rows(quick: &QuickState, outputs: bool) -> Vec<crate::quick_state::AudioDeviceRow> {
+    let host = if outputs {
+        quick.audio_outputs()
+    } else {
+        quick.audio_inputs()
+    };
+    if !host.is_empty() {
+        return host;
+    }
+    if outputs {
+        delima_system::audio::mock_sink_details()
+            .into_iter()
+            .map(|sink| crate::quick_state::AudioDeviceRow {
+                id: sink.id,
+                name: sink.name,
+            })
+            .collect()
+    } else {
+        delima_system::audio::mock_source_details()
+            .into_iter()
+            .filter(delima_system::audio::AudioSource::is_hardware)
+            .map(|source| crate::quick_state::AudioDeviceRow {
+                id: source.id,
+                name: source.name,
+            })
+            .collect()
+    }
+}
+
+/// The rows shown before a scan lands, or on a host without `nmcli`.
+fn fallback_rows() -> Vec<WifiRow> {
+    crate::backends::network::fallback_wifi_details()
+        .iter()
+        .map(WifiRow::from_detail)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Audio Page
+// ---------------------------------------------------------------------------
+
+fn build_audio_page(
+    quick: QuickState,
+    runtime: Rc<Runtime>,
+    on_open_settings: SettingsSlot,
+    on_cue: CueSlot,
+) -> GtkBox {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_size_request(320, -1);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title = label("Audio", Some("tupai-card-title"));
+    title.set_hexpand(true);
+    let pct = label("", Some("tupai-caption"));
+    pct.set_width_chars(5);
+    pct.set_xalign(1.0);
+    header.append(&title);
+    header.append(&pct);
+
+    let slider_row = GtkBox::new(Orientation::Horizontal, 8);
+    slider_row.add_css_class("tupai-quick-section");
+    let mute_icon = Image::from_icon_name(quick.volume_icon());
+    let mute_btn = Button::new();
+    mute_btn.add_css_class("tupai-flat");
+    mute_btn.set_child(Some(&mute_icon));
+    mute_btn.set_tooltip_text(Some("Toggle mute"));
+
+    let scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
+    scale.set_value(quick.volume());
+    scale.set_hexpand(true);
+    scale.set_draw_value(false);
+    scale.set_valign(Align::Center);
+    scale.update_property(&[gtk::accessible::Property::Label("Volume")]);
+
+    slider_row.append(&mute_btn);
+    slider_row.append(&scale);
+
+    let devices = GtkBox::new(Orientation::Vertical, 4);
+    devices.add_css_class("tupai-quick-section");
+
+    let out_header = label("Output Device", Some("tupai-caption"));
+    out_header.set_halign(Align::Start);
+    devices.append(&out_header);
+    if !crate::backends::audio::available() {
+        devices.append(&label(
+            "wpctl/pactl unavailable · showing sample devices",
+            Some("tupai-caption"),
+        ));
+    }
+
+    // Device rows are rebuilt from the model: a host probe can replace them at
+    // any time, and a stale placeholder row would lie about the machine.
+    let out_box = GtkBox::new(Orientation::Vertical, 4);
+    let in_box = GtkBox::new(Orientation::Vertical, 4);
+    devices.append(&out_box);
+    let in_header = label("Input Device", Some("tupai-caption"));
+    in_header.set_halign(Align::Start);
+    in_header.set_margin_top(4);
+    devices.append(&in_header);
+    devices.append(&in_box);
+
+    let render_outputs = {
+        let out_box = out_box.clone();
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        move |rows: &[crate::quick_state::AudioDeviceRow]| {
+            while let Some(child) = out_box.first_child() {
+                out_box.remove(&child);
+            }
+            let selected = quick.audio_output();
+            for (idx, device) in rows.iter().enumerate() {
+                let row = Button::new();
+                row.add_css_class("tupai-tray-list-row");
+                let inner = GtkBox::new(Orientation::Horizontal, 8);
+                let check = Image::from_icon_name("object-select-symbolic");
+                check.add_css_class("tupai-tray-check");
+                check.set_visible(idx == selected);
+                if idx == selected {
+                    row.add_css_class("tupai-tray-row-active");
+                }
+                inner.append(&Image::from_icon_name("audio-speakers-symbolic"));
+                let lbl = label(&device.name, None);
+                lbl.set_hexpand(true);
+                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                inner.append(&lbl);
+                inner.append(&check);
+                row.set_child(Some(&inner));
+
+                let quick = quick.clone();
+                let runtime = runtime.clone();
+                let id = device.id.clone();
+                row.connect_clicked(move |_| {
+                    quick.set_audio_output(idx);
+                    runtime.set_default_sink(&id);
+                });
+                out_box.append(&row);
+            }
+        }
+    };
+    let render_inputs = {
+        let in_box = in_box.clone();
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        move |rows: &[crate::quick_state::AudioDeviceRow]| {
+            while let Some(child) = in_box.first_child() {
+                in_box.remove(&child);
+            }
+            let selected = quick.audio_input();
+            for (idx, device) in rows.iter().enumerate() {
+                let row = Button::new();
+                row.add_css_class("tupai-tray-list-row");
+                let inner = GtkBox::new(Orientation::Horizontal, 8);
+                let check = Image::from_icon_name("object-select-symbolic");
+                check.add_css_class("tupai-tray-check");
+                check.set_visible(idx == selected);
+                if idx == selected {
+                    row.add_css_class("tupai-tray-row-active");
+                }
+                inner.append(&Image::from_icon_name("audio-input-microphone-symbolic"));
+                let lbl = label(&device.name, None);
+                lbl.set_hexpand(true);
+                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                inner.append(&lbl);
+                inner.append(&check);
+                row.set_child(Some(&inner));
+                let quick = quick.clone();
+                let runtime = runtime.clone();
+                let id = device.id.clone();
+                row.connect_clicked(move |_| {
+                    quick.set_audio_input(idx);
+                    runtime.set_default_source(&id);
+                });
+                in_box.append(&row);
+            }
+        }
+    };
+
+    // Seed with the host's devices, or the placeholder list on a mocked host.
+    let outputs = audio_rows(&quick, true);
+    let inputs = audio_rows(&quick, false);
+    render_outputs(&outputs);
+    render_inputs(&inputs);
+
+    let syncing = Rc::new(Cell::new(false));
+    {
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        let on_cue = on_cue.clone();
+        mute_btn.connect_clicked(move |_| {
+            quick.toggle_muted();
+            runtime.toggle_mute(quick.is_muted());
+            on_cue(SoundEvent::AudioVolumeChange);
+        });
+    }
+    {
+        let quick = quick.clone();
+        let syncing = syncing.clone();
+        let runtime = runtime.clone();
+        let on_cue = on_cue.clone();
+        scale.connect_value_changed(move |s| {
+            if !syncing.get() && quick.set_volume(s.value()) {
+                runtime.set_volume(quick.volume_percent());
+                on_cue(SoundEvent::AudioVolumeChange);
+            }
+        });
+    }
+
+    let last_outputs = Rc::new(RefCell::new(outputs));
+    let last_inputs = Rc::new(RefCell::new(inputs));
+    let sync_ui = {
+        let pct = pct.clone();
+        let mute_icon = mute_icon.clone();
+        let mute_btn = mute_btn.clone();
+        let scale = scale.clone();
+        let render_outputs = render_outputs.clone();
+        let render_inputs = render_inputs.clone();
+        let last_outputs = last_outputs.clone();
+        let last_inputs = last_inputs.clone();
+        move |quick: &QuickState| {
+            syncing.set(true);
+            let muted = quick.is_muted();
+            if muted {
+                pct.set_label("Muted");
+                mute_btn.add_css_class("tupai-audio-mute-active");
+            } else {
+                pct.set_label(&format!("{}%", quick.volume_percent()));
+                mute_btn.remove_css_class("tupai-audio-mute-active");
+            }
+            mute_icon.set_icon_name(Some(quick.volume_icon()));
+            if (scale.value() - quick.volume()).abs() >= 0.5 {
+                scale.set_value(quick.volume());
+            }
+            // Selection can move without the device set changing (a click in
+            // another surface), so re-render whenever either differs.
+            let outputs = audio_rows(quick, true);
+            let inputs = audio_rows(quick, false);
+            if *last_outputs.borrow() != outputs {
+                *last_outputs.borrow_mut() = outputs.clone();
+                render_outputs(&outputs);
+            }
+            if *last_inputs.borrow() != inputs {
+                *last_inputs.borrow_mut() = inputs.clone();
+                render_inputs(&inputs);
+            }
+            syncing.set(false);
+        }
+    };
+    sync_ui(&quick);
+    {
+        let weak = quick.downgrade();
+        quick.connect_changed(move || {
+            if let Some(quick) = weak.upgrade() {
+                sync_ui(&quick);
+            }
+        });
+    }
+
+    let settings_btn = Button::with_label("Audio Settings");
+    settings_btn.add_css_class("tupai-flat");
+    settings_btn.set_halign(Align::Start);
+    settings_btn.connect_clicked(move |_| on_open_settings(Some("audio")));
+
+    page.append(&header);
+    page.append(&slider_row);
+    page.append(&devices);
+    page.append(&settings_btn);
+    page
+}
+
+// ---------------------------------------------------------------------------
+// Power Page
+// ---------------------------------------------------------------------------
+
+fn build_power_page(quick: QuickState, runtime: Rc<Runtime>) -> (GtkBox, Rc<dyn Fn()>) {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_valign(Align::Start);
+    page.set_vexpand(false);
+    page.set_size_request(300, -1);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let header_icon = Image::from_icon_name(quick.power_mode().icon_name());
+    let title = label("Power", Some("tupai-card-title"));
+    title.set_hexpand(true);
+    let ac_caption = label("AC Power", Some("tupai-caption"));
+    header.append(&header_icon);
+    header.append(&title);
+    header.append(&ac_caption);
+
+    // Battery card (shown ONLY on hardware with an actual system battery).
+    let battery_box = GtkBox::new(Orientation::Vertical, 6);
+    battery_box.add_css_class("tupai-quick-section");
+    let battery_row = GtkBox::new(Orientation::Horizontal, 8);
+    let battery_icon = Image::from_icon_name("battery-good-symbolic");
+    let battery_status = label("", None);
+    battery_status.set_hexpand(true);
+    let battery_pct = label("", Some("tupai-card-title"));
+    battery_row.append(&battery_icon);
+    battery_row.append(&battery_status);
+    battery_row.append(&battery_pct);
+    let battery_bar = ProgressBar::new();
+    battery_bar.add_css_class("tupai-osd-bar");
+    let battery_limit = label("", Some("tupai-caption"));
+    battery_box.append(&battery_row);
+    battery_box.append(&battery_bar);
+    battery_box.append(&battery_limit);
+
+    // Power Mode selector (Power Saver / Balanced / Performance).
+    let mode_label = label("Power Mode", Some("tupai-caption"));
+    let modes_box = GtkBox::new(Orientation::Horizontal, 4);
+    modes_box.add_css_class("tupai-segmented");
+    modes_box.set_homogeneous(true);
+
+    let mut mode_buttons: Vec<(PowerMode, Button)> = Vec::new();
+    for mode in PowerMode::ALL {
+        let btn = Button::with_label(mode.label());
+        btn.add_css_class("tupai-segment");
+        let quick = quick.clone();
+        let runtime = runtime.clone();
+        btn.connect_clicked(move |_| {
+            quick.set_power_mode(mode);
+            runtime.set_power_mode(mode);
+        });
+        modes_box.append(&btn);
+        mode_buttons.push((mode, btn));
+    }
+
+    // A daemon that is absent (or a mocked run) keeps the selection UI-only, so
+    // say so instead of implying the machine changed.
+    let capability = label("", Some("tupai-caption"));
+    capability.set_halign(Align::Start);
+    if !crate::backends::power::available() {
+        capability.set_label("Power profiles are a UI-only preference on this machine.");
+    } else {
+        let buttons = mode_buttons.clone();
+        runtime.probe_profiles(move |offered| {
+            for (mode, btn) in &buttons {
+                let name = crate::backends::power::profile_for_mode(*mode);
+                btn.set_sensitive(offered.iter().any(|profile| profile == name));
+            }
+        });
+    }
+
+    let sync_modes = {
+        let header_icon = header_icon;
+        let mode_buttons = mode_buttons;
+        move |quick: &QuickState| {
+            let current = quick.power_mode();
+            header_icon.set_icon_name(Some(current.icon_name()));
+            for (mode, btn) in &mode_buttons {
+                if *mode == current {
+                    btn.add_css_class("tupai-segment-active");
+                } else {
+                    btn.remove_css_class("tupai-segment-active");
+                }
+            }
+        }
+    };
+    sync_modes(&quick);
+    {
+        let weak = quick.downgrade();
+        quick.connect_changed(move || {
+            if let Some(quick) = weak.upgrade() {
+                sync_modes(&quick);
+            }
+        });
+    }
+
+    let refresh_battery: Rc<dyn Fn()> = {
+        let ac_caption = ac_caption.clone();
+        let battery_box = battery_box.clone();
+        let battery_icon = battery_icon.clone();
+        let battery_status = battery_status.clone();
+        let battery_pct = battery_pct.clone();
+        let battery_bar = battery_bar.clone();
+        let battery_limit = battery_limit.clone();
+        Rc::new(move || {
+            if let Some(info) = detect_sysfs_battery(Path::new("/sys/class/power_supply")) {
+                ac_caption.set_visible(false);
+                battery_box.set_visible(true);
+                battery_icon.set_icon_name(Some(battery_icon_name(info.capacity, &info.status)));
+                battery_status.set_label(&info.status);
+                battery_pct.set_label(&format!("{}%", info.capacity));
+                battery_bar.set_fraction(f64::from(info.capacity) / 100.0);
+                if let Some(limit) = info.charge_limit {
+                    battery_limit.set_visible(true);
+                    battery_limit.set_label(&format!("Charge threshold: {limit}%"));
+                } else {
+                    battery_limit.set_visible(false);
+                }
+            } else {
+                ac_caption.set_visible(true);
+                battery_box.set_visible(false);
+            }
+        })
+    };
+    refresh_battery();
+
+    page.append(&header);
+    page.append(&battery_box);
+    page.append(&mode_label);
+    page.append(&modes_box);
+    page.append(&capability);
+    (page, refresh_battery)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard History Page
+// ---------------------------------------------------------------------------
+
+/// Builds the Clipboard History list and its refresh hook.
+///
+/// Rows are `GtkListBoxRow`s, so Up/Down move the selection and Enter activates
+/// it without key handling of our own. Pin and delete are separate buttons whose
+/// clicks never reach the row, so tidying the list can never paste.
+fn build_clipboard_page(
+    store: Rc<RefCell<ClipboardStore>>,
+    on_copy: impl Fn(&str) + 'static,
+) -> (GtkBox, Rc<dyn Fn()>, gtk::ListBox) {
+    let page = GtkBox::new(Orientation::Vertical, 10);
+    page.add_css_class("tupai-tray-page");
+    page.set_size_request(340, -1);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    header.append(&Image::from_icon_name("edit-paste-symbolic"));
+    let title = label("Clipboard", Some("tupai-card-title"));
+    title.set_hexpand(true);
+    let clear = Button::with_label("Clear");
+    clear.add_css_class("tupai-flat");
+    clear.set_tooltip_text(Some("Clear unpinned entries"));
+    header.append(&title);
+    header.append(&clear);
+
+    let list = gtk::ListBox::new();
+    list.add_css_class("tupai-clipboard-list");
+    list.set_selection_mode(gtk::SelectionMode::Single);
+    list.set_activate_on_single_click(false);
+
+    let empty = label("Nothing copied yet", Some("tupai-caption"));
+    empty.add_css_class("tupai-clipboard-empty");
+    empty.set_halign(Align::Center);
+    empty.set_margin_top(12);
+    empty.set_margin_bottom(12);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(400);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_child(Some(&list));
+
+    page.append(&header);
+    page.append(&empty);
+    page.append(&scroller);
+
+    let on_copy: Rc<dyn Fn(&str)> = Rc::new(on_copy);
+    // Rows call back into the renderer after a pin/delete, so the renderer has
+    // to exist before them; the slot keeps that reference indirect.
+    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+
+    let refresh: Rc<dyn Fn()> = {
+        let list = list.clone();
+        let empty = empty.clone();
+        let clear = clear.clone();
+        let store = store.clone();
+        let on_copy = on_copy.clone();
+        let refresh_slot = refresh_slot.clone();
+        Rc::new(move || {
+            let (entries, unpinned, is_empty) = {
+                let store = store.borrow();
+                (
+                    store.entries().to_vec(),
+                    store.unpinned_len(),
+                    store.is_empty(),
+                )
+            };
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
+            }
+            empty.set_visible(is_empty);
+            clear.set_sensitive(unpinned > 0);
+            for entry in &entries {
+                list.append(&build_clipboard_row(
+                    entry,
+                    &store,
+                    &list,
+                    &on_copy,
+                    &refresh_slot,
+                ));
+            }
+        })
+    };
+    *refresh_slot.borrow_mut() = Some(refresh.clone());
+
+    // Enter (or a double click) on the selected row sends its text.
+    {
+        let store = store.clone();
+        let on_copy = on_copy.clone();
+        list.connect_row_activated(move |_, row| {
+            let text = store
+                .borrow()
+                .entries()
+                .get(row.index() as usize)
+                .map(|entry| entry.text.clone());
+            if let Some(text) = text {
+                on_copy(&text);
+            }
+        });
+    }
+    {
+        let store = store.clone();
+        let refresh = refresh.clone();
+        clear.connect_clicked(move |_| {
+            store.borrow_mut().clear_unpinned();
+            refresh();
+        });
+    }
+
+    (page, refresh, list)
+}
+
+/// One clipboard history row: preview, pin toggle, delete.
+fn build_clipboard_row(
+    entry: &clipboard::ClipboardEntry,
+    store: &Rc<RefCell<ClipboardStore>>,
+    list: &gtk::ListBox,
+    on_copy: &Rc<dyn Fn(&str)>,
+    refresh: &RefreshSlot,
+) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("tupai-clipboard-row");
+    let content = GtkBox::new(Orientation::Horizontal, 8);
+    content.set_margin_top(2);
+    content.set_margin_bottom(2);
+
+    let labels = GtkBox::new(Orientation::Vertical, 2);
+    labels.set_hexpand(true);
+    let preview_label = label(&clipboard::preview(&entry.text), None);
+    preview_label.add_css_class("tupai-clipboard-preview");
+    preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let meta = label(
+        &format!(
+            "{} {} · {} chars",
+            entry.text.lines().count().max(1),
+            if entry.text.lines().count() == 1 {
+                "line"
+            } else {
+                "lines"
+            },
+            entry.text.chars().count()
+        ),
+        Some("tupai-caption"),
+    );
+    labels.append(&preview_label);
+    labels.append(&meta);
+
+    let pin = icon_button(
+        if entry.pinned {
+            "starred-symbolic"
+        } else {
+            "non-starred-symbolic"
+        },
+        if entry.pinned { "Unpin" } else { "Pin" },
+    );
+    pin.add_css_class("tupai-flat");
+    if entry.pinned {
+        pin.add_css_class("tupai-clipboard-pinned");
+    }
+    {
+        let store = store.clone();
+        let id = entry.id;
+        let refresh = refresh.clone();
+        pin.connect_clicked(move |_| {
+            store.borrow_mut().toggle_pin(id);
+            if let Some(refresh) = refresh.borrow().as_ref() {
+                refresh();
+            }
+        });
+    }
+
+    let delete = icon_button("user-trash-symbolic", "Delete");
+    delete.add_css_class("tupai-flat");
+    {
+        let store = store.clone();
+        let id = entry.id;
+        let refresh = refresh.clone();
+        delete.connect_clicked(move |_| {
+            store.borrow_mut().remove(id);
+            if let Some(refresh) = refresh.borrow().as_ref() {
+                refresh();
+            }
+        });
+    }
+
+    // A single click on the entry means "paste this": the popover closes as
+    // the text goes out, so a second click on the same row is not expected.
+    {
+        let on_copy = on_copy.clone();
+        let text = entry.text.clone();
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Bubble);
+        let labels_weak = labels.downgrade();
+        click.connect_released(move |_, _, _, _| {
+            // Only a click on the text area pastes; the buttons handle their
+            // own presses and never bubble up to a copy.
+            if labels_weak.upgrade().is_some() {
+                on_copy(&text);
+            }
+        });
+        labels.add_controller(click);
+    }
+
+    content.append(&labels);
+    content.append(&pin);
+    content.append(&delete);
+    row.set_child(Some(&content));
+    let _ = list;
+    row
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers (Calendar math & sysfs battery detection)
+// ---------------------------------------------------------------------------
+
+fn month_name(month: i32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+/// Leap year in the Gregorian calendar.
+#[must_use]
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Number of days in `month` (`1..=12`) for `year`.
+#[must_use]
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Weekday index (`0 = Monday .. 6 = Sunday`) of the 1st of `(year, month)`.
+#[must_use]
+pub fn first_weekday_mon0(year: i32, month: i32) -> i32 {
+    // Sakamoto's algorithm yields 0 = Sunday .. 6 = Saturday.
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = year;
+    if month < 3 {
+        y -= 1;
+    }
+    let m = month.clamp(1, 12) as usize - 1;
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + OFFSETS[m] + 1).rem_euclid(7);
+    (sun0 + 6).rem_euclid(7)
+}
+
+/// Shifts `(year, month)` by `delta` months (`+1` / `-1`).
+#[must_use]
+pub fn shift_month(year: i32, month: i32, delta: i32) -> (i32, i32) {
+    let total = year * 12 + (month - 1) + delta;
+    let next_year = total.div_euclid(12);
+    let next_month = total.rem_euclid(12) + 1;
+    (next_year, next_month)
+}
+
+fn battery_icon_name(capacity: u8, status: &str) -> &'static str {
+    if status.eq_ignore_ascii_case("Charging") {
+        return "battery-good-charging-symbolic";
+    }
+    match capacity {
+        0..=15 => "battery-caution-symbolic",
+        16..=40 => "battery-low-symbolic",
+        41..=80 => "battery-good-symbolic",
+        _ => "battery-full-symbolic",
+    }
+}
+
+/// Detects a system battery from `/sys/class/power_supply` (or a test fixture).
+///
+/// Returns `None` on AC-only desktop PCs (no fake battery UI).
+#[must_use]
+pub fn detect_sysfs_battery(power_supply_dir: &Path) -> Option<BatteryInfo> {
+    let entries = std::fs::read_dir(power_supply_dir).ok()?;
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        // Skip peripheral device batteries (mice, keyboards, controllers).
+        if let Ok(scope) = std::fs::read_to_string(path.join("scope"))
+            && scope.trim().eq_ignore_ascii_case("Device")
+        {
+            continue;
+        }
+        let Ok(cap_text) = std::fs::read_to_string(path.join("capacity")) else {
+            continue;
+        };
+        let Ok(capacity) = cap_text.trim().parse::<u8>() else {
+            continue;
+        };
+        let status = std::fs::read_to_string(path.join("status"))
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let charge_limit = std::fs::read_to_string(path.join("charge_control_end_threshold"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u8>().ok())
+            .map(|pct| pct.min(100));
+        return Some(BatteryInfo {
+            capacity: capacity.min(100),
+            status,
+            charge_limit,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one-second source exists only between `start` and `stop`.
+    ///
+    /// A Calendar page that keeps ticking while hidden would wake the process
+    /// every second for a label nobody can see.
+    #[gtk::test]
+    fn calendar_clock_timer_runs_only_while_started() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let time = Label::new(None);
+        let date = Label::new(None);
+        let clock = CalendarClock::new(time.clone(), date.clone());
+
+        // Constructing paints the labels (12h by default) but starts no timer.
+        assert!(!clock.running());
+        let expected = clock_lines_for(&gtk::glib::DateTime::now_local().unwrap(), false);
+        assert_eq!(time.label().as_str(), expected.0);
+        assert_eq!(date.label().as_str(), expected.1);
+        assert_eq!(time.label().as_str().matches(':').count(), 2);
+
+        // Switching to 24h updates the label immediately without waiting a tick.
+        clock.set_24h(true);
+        let expected_24 = clock_lines_for(&gtk::glib::DateTime::now_local().unwrap(), true);
+        assert_eq!(time.label().as_str(), expected_24.0);
+
+        clock.start();
+        assert!(clock.running());
+        // Idempotent: a repeated page switch adds no second source.
+        clock.start();
+        assert!(clock.running());
+
+        clock.stop();
+        assert!(!clock.running());
+        // Stopping twice is a no-op, not a double `SourceId::remove`.
+        clock.stop();
+        assert!(!clock.running());
+    }
+
+    #[test]
+    fn calendar_clock_lines_show_seconds_and_a_full_date() {
+        // Sunday, December 13, 2026, 18:39:42 UTC.
+        let dt =
+            gtk::glib::DateTime::from_utc(2026, 12, 13, 18, 39, 42.0).expect("valid fixed instant");
+        let (time, date) = clock_lines(&dt);
+        assert_eq!(time, "18:39:42");
+        assert_eq!(date, "Sunday, December 13, 2026");
+
+        let (time_12, date_12) = clock_lines_for(&dt, false);
+        assert_eq!(time_12, "6:39:42 PM");
+        assert_eq!(date_12, "Sunday, December 13, 2026");
+
+        // A single-digit day must not keep the `%e` padding space.
+        let dt = gtk::glib::DateTime::from_utc(2026, 12, 3, 6, 5, 9.0).expect("valid instant");
+        let (time, date) = clock_lines(&dt);
+        assert_eq!(time, "06:05:09");
+        assert_eq!(date, "Thursday, December 3, 2026");
+
+        let (time_12, _) = clock_lines_for(&dt, false);
+        assert_eq!(time_12, "6:05:09 AM");
+    }
+
+    #[test]
+    fn network_summary_surfaces_interface_ipv4_and_band() {
+        let devices = delima_system::network::mock_device_statuses();
+        let networks: Vec<WifiRow> = delima_system::network::mock_wifi_details()
+            .iter()
+            .map(WifiRow::from_detail)
+            .collect();
+        let summary = network_connection_summary(true, "DELIMA Lab", &devices, &networks, true);
+        assert!(summary.contains("Ethernet (enp3s0) · 192.168.1.20/24"));
+        assert!(summary.contains("Wi-Fi (wlan0) · DELIMA Lab · 5 GHz · 192.168.1.42/24"));
+        assert!(!summary.contains("nmcli unavailable"));
+
+        let offline_wifi = network_connection_summary(false, "", &devices, &networks, false);
+        assert!(offline_wifi.contains("Ethernet (enp3s0) · 192.168.1.20/24"));
+        assert!(offline_wifi.contains("Wi-Fi is turned off"));
+        assert!(offline_wifi.contains("nmcli unavailable"));
+    }
+
+    #[test]
+    fn bluetooth_summary_reflects_adapter_power_and_connected_devices() {
+        let headset = BluetoothQuickDevice {
+            path: "/org/bluez/hci0/dev_AA".into(),
+            address: "AA:BB:CC:DD:EE:FF".into(),
+            name: "Headphones".into(),
+            connected: true,
+            paired: true,
+            battery_percentage: Some(78),
+            icon: "audio-headset-symbolic".into(),
+        };
+
+        let absent = bluetooth_status_summary(false, false, &[], true);
+        assert!(absent.contains("No Bluetooth adapter found"));
+
+        let off = bluetooth_status_summary(true, false, &[headset.clone()], true);
+        assert!(off.contains("Bluetooth is off"));
+
+        let connected = bluetooth_status_summary(true, true, &[headset.clone()], true);
+        assert!(connected.contains("Connected · Headphones"));
+
+        let idle = bluetooth_status_summary(true, true, &[], true);
+        assert!(idle.contains("No paired devices"));
+
+        let mocked = bluetooth_status_summary(false, false, &[], false);
+        assert!(mocked.contains("unavailable in this run"));
+        assert!(mocked.contains("UI-only"));
+    }
+
+    #[test]
+    fn calendar_math_matches_known_dates_and_leap_years() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+
+        // Dec 1, 2026 is Tuesday (index 1 in Mon=0..Sun=6).
+        assert_eq!(first_weekday_mon0(2026, 12), 1);
+        // Jan 1, 2026 is Thursday (index 3).
+        assert_eq!(first_weekday_mon0(2026, 1), 3);
+
+        assert_eq!(shift_month(2026, 12, 1), (2027, 1));
+        assert_eq!(shift_month(2026, 1, -1), (2025, 12));
+    }
+
+    #[test]
+    fn sysfs_battery_detection_handles_ac_desktop_and_laptop_battery() {
+        let base = std::env::temp_dir().join(format!("delima-battery-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("AC")).unwrap();
+        std::fs::write(base.join("AC/type"), "Mains\n").unwrap();
+        assert_eq!(detect_sysfs_battery(&base), None);
+
+        // Peripheral mouse battery must not trigger system battery UI.
+        std::fs::create_dir_all(base.join("hidpp_battery_0")).unwrap();
+        std::fs::write(base.join("hidpp_battery_0/type"), "Battery\n").unwrap();
+        std::fs::write(base.join("hidpp_battery_0/scope"), "Device\n").unwrap();
+        std::fs::write(base.join("hidpp_battery_0/capacity"), "45\n").unwrap();
+        assert_eq!(detect_sysfs_battery(&base), None);
+
+        // Real laptop battery with charge threshold.
+        std::fs::create_dir_all(base.join("BAT0")).unwrap();
+        std::fs::write(base.join("BAT0/type"), "Battery\n").unwrap();
+        std::fs::write(base.join("BAT0/scope"), "System\n").unwrap();
+        std::fs::write(base.join("BAT0/capacity"), "78\n").unwrap();
+        std::fs::write(base.join("BAT0/status"), "Discharging\n").unwrap();
+        std::fs::write(base.join("BAT0/charge_control_end_threshold"), "80\n").unwrap();
+        assert_eq!(
+            detect_sysfs_battery(&base),
+            Some(BatteryInfo {
+                capacity: 78,
+                status: "Discharging".into(),
+                charge_limit: Some(80),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

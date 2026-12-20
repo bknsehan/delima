@@ -1,0 +1,23 @@
+[package]
+name = "delima-gtk-unity"
+description = "External GTK3/GTK4/Libadwaita theme sync and XDG desktop portal settings backend for DELIMA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tupai = { path = "../tupai" }
+delima_pw_buffer_ffi = { path = "pw-buffer-ffi" }
+delima-native-capture = { path = "../delima-native-capture" }
+gbm = { version = "0.18", default-features = false }
+gtk.workspace = true
+libspa-sys = "0.10"
+pipewire = "0.10"
+rustix = { version = "1.1", features = ["fs"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[lints]
+workspace = true

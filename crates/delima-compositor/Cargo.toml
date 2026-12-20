@@ -1,0 +1,56 @@
+[package]
+name = "delima-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+delima-ipc = { path = "../delima-ipc" }
+smithay = { version = "0.7", default-features = false, features = [
+  "backend_drm",
+  "backend_gbm",
+  "backend_egl",
+  "backend_libinput",
+  "backend_session_libseat",
+  "backend_udev",
+  "use_system_lib",
+  "backend_winit",
+  "desktop",
+  "renderer_gl",
+  "wayland_frontend",
+  "xwayland",
+] }
+# The nested host window is created explicitly so it carries a title and a
+# Wayland app id; `smithay::backend::winit` does not re-export the attribute
+# types. Features mirror smithay's own winit dependency, so this adds no
+# second copy to the graph.
+winit = { version = "0.30", default-features = false, features = [
+  "wayland",
+  "wayland-dlopen",
+  "x11",
+  "rwh_06",
+] }
+# Retained because `Cargo.lock` is pinned; the blur protocol server that used
+# this dependency has been removed.
+wayland-protocols-plasma = { version = "0.3", features = ["server"] }
+xcursor = "0.3"
+fontdue = "0.9"
+# Signal handling for the bare-metal backend: `calloop`'s own `signals` source
+# needs a feature this build does not enable, so the SIGINT/SIGTERM handler is
+# installed directly. Already in the graph via smithay/wayland, so this adds no
+# new crate.
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# `ext-image-capture-source-v1` / `ext-image-copy-capture-v1` server bindings.
+# The client feature is pulled in by the dev-dependency below; `Cargo.lock`
+# already pins 0.32.13.
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
+
+[dev-dependencies]
+# In-process Wayland client used by the thumbnail-selection test: it maps real
+# toplevels on two workspaces, which a unit test cannot fabricate otherwise.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=Write plain-text and Markdown notes
+Exec=delima-notes %U
+Icon=delima-notes
+StartupWMClass=delima-notes
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;
+StartupNotify=true

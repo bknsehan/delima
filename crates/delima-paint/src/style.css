@@ -1,0 +1,171 @@
+/* DELIMA Paint stylesheet, built on Tupai `@cr_*` tokens. */
+
+.paint-root {
+  background-color: @cr_content;
+}
+
+.paint-header-button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+
+.paint-options-bar {
+  background-color: @cr_surface;
+  border-bottom: 1px solid @cr_border;
+}
+
+.paint-options-scroll {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.paint-options-scroll > viewport {
+  background-color: transparent;
+}
+
+.paint-options-content {
+  padding: 8px 10px;
+}
+
+.paint-options-title {
+  font-weight: bold;
+  padding-right: 4px;
+}
+
+.paint-option-label {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.paint-option-value {
+  font-family: monospace;
+  font-size: 12px;
+  color: @cr_text;
+  min-width: 30px;
+}
+
+.paint-option-separator {
+  min-width: 1px;
+  background-color: @cr_border;
+  margin: 4px 2px;
+}
+
+.paint-canvas-area {
+  background-color: @cr_bg;
+}
+
+.paint-canvas-viewport {
+  background-color: @cr_bg;
+}
+
+.paint-statusbar {
+  min-height: 30px;
+  padding: 4px 10px;
+  background-color: @cr_surface;
+  border-top: 1px solid @cr_border;
+}
+
+.paint-status-label {
+  font-size: 12px;
+}
+
+button.paint-zoom-button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text_muted;
+  box-shadow: none;
+}
+
+button.paint-zoom-button:hover {
+  background-image: none;
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+button.paint-zoom-button:focus-visible,
+button.paint-layer-select:focus-visible,
+button.paint-layer-icon-button:focus-visible {
+  outline: 2px solid alpha(@cr_accent, 0.58);
+  outline-offset: 1px;
+}
+
+/* Layer rows in the inspector. */
+.paint-layer-row {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-color: transparent;
+}
+
+.paint-layer-row.tupai-selected {
+  background-color: alpha(@cr_accent, 0.16);
+  border-color: alpha(@cr_accent, 0.42);
+}
+
+button.paint-layer-select {
+  min-height: 28px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text;
+  box-shadow: none;
+}
+
+button.paint-layer-select:hover {
+  background-image: none;
+  background-color: @cr_hover;
+}
+
+button.paint-layer-select:active {
+  background-image: none;
+  background-color: @cr_active;
+}
+
+button.paint-layer-select:disabled {
+  color: @cr_text_muted;
+}
+
+button.paint-layer-icon-button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text_muted;
+  box-shadow: none;
+}
+
+button.paint-layer-icon-button:hover {
+  background-image: none;
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.paint-menu-label {
+  font-size: 12px;
+}
+
+.paint-menu-accel {
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.paint-dialog-message {
+  font-size: 13px;
+  color: @cr_text;
+}
+
+.paint-dialog-error {
+  color: @cr_error;
+}

@@ -1,0 +1,94 @@
+#!/bin/sh
+# Import an existing CHERRY session once, as the logged-in user.
+set -eu
+[ -n "${HOME:-}" ] || exit 0
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+config="$config_home/delima"
+marker="$config/.cherry-imported"
+[ ! -e "$marker" ] || exit 0
+temporary=
+trap '[ -z "$temporary" ] || rm -f -- "$temporary"' EXIT
+
+# Rewrite only whole, known desktop IDs. File paths and third-party launchers
+# are user data and can contain the word cherry for unrelated reasons.
+rewrite_desktop_ids() {
+    awk '
+        /^[[:space:]]*[#;\[]/ { print; next }
+        {
+            rest = $0
+            line = ""
+            while (match(rest, /[^[:space:];=]+/)) {
+                token = substr(rest, RSTART, RLENGTH)
+                line = line substr(rest, 1, RSTART - 1)
+                if (token ~ /^cherry-(archive|capture|files|greeter|notes|settings|system-monitor|terminal|viewer)(\.desktop)?$/)
+                    sub(/^cherry-/, "delima-", token)
+                line = line token
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+            print line rest
+        }
+    ' "$1"
+}
+
+copy_config_file() {
+    source="$1"
+    destination="$2"
+    name=${source##*/}
+    [ ! -e "$destination" ] && [ ! -L "$destination" ] || return 0
+    temporary=$(mktemp "$config/.import.XXXXXX")
+    case "$name" in
+        default-apps.conf|launcher.conf|pins.conf)
+            rewrite_desktop_ids "$source" > "$temporary"
+            ;;
+        greeter.conf)
+            sed -E 's/^([[:space:]]*default[-_]session[[:space:]]*=[[:space:]]*)cherry(\.desktop)?([[:space:]]*)$/\1delima\2\3/I' \
+                "$source" > "$temporary"
+            ;;
+        *)
+            cat -- "$source" > "$temporary"
+            ;;
+    esac
+    # The hard link publishes without overwriting a setting saved concurrently.
+    if ! ln -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        [ -e "$destination" ] && return 0
+        return 1
+    fi
+    rm -f -- "$temporary"
+}
+
+copy_missing_tree() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    [ ! -L "$2" ] || return 0
+    mkdir -p -- "$2"
+    cp -a --update=none -- "$1/." "$2/"
+}
+
+migrate_system_preferences() {
+    file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    temporary=$(mktemp "$config_home/.delima-migrate.XXXXXX")
+    rewrite_desktop_ids "$file" > "$temporary"
+    if cmp -s -- "$file" "$temporary"; then
+        rm -f -- "$temporary"
+        return 0
+    fi
+    cp -p --update=none -- "$file" "$file.pre-delima"
+    chmod --reference="$file" -- "$temporary"
+    mv -f -- "$temporary" "$file"
+}
+
+mkdir -p -- "$config"
+for source in "$config_home/cherry/"*; do
+    [ -f "$source" ] && [ ! -L "$source" ] || continue
+    copy_config_file "$source" "$config/${source##*/}"
+done
+
+copy_missing_tree "$config_home/cherry-notes" "$config_home/delima-notes"
+copy_missing_tree "$state_home/cherry-notes" "$state_home/delima-notes"
+copy_missing_tree "$state_home/cherry-archive" "$state_home/delima-archive"
+
+migrate_system_preferences "$config_home/mimeapps.list"
+migrate_system_preferences "$config_home/xdg-terminals.list"
+touch -- "$marker"

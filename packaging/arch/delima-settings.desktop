@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Configure the desktop
+Exec=delima-settings
+Icon=delima-settings
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupWMClass=delima-settings
+Keywords=preferences;configuration;appearance;

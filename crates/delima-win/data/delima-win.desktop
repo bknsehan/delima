@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Windows Apps
+Comment=Run Windows applications with Wine or Proton in isolated prefixes
+Exec=delima-win %f
+Icon=delima-win
+Terminal=false
+Categories=System;Utility;GTK;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;
+StartupNotify=true

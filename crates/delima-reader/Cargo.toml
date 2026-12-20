@@ -1,0 +1,23 @@
+[package]
+name = "delima-reader"
+description = "DELIMA document reader (tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "delima_reader"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delima-reader"
+path = "src/main.rs"
+
+[dependencies]
+tupai = { path = "../tupai" }
+gtk.workspace = true
+
+[lints]
+workspace = true

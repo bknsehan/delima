@@ -1,0 +1,19 @@
+[package]
+name = "delima-settings"
+description = "DELIMA settings application (tupai)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tupai = { path = "../tupai" }
+delima-greeter = { path = "../delima-greeter" }
+delima-gtk-unity = { path = "../delima-gtk-unity" }
+delima-ipc = { path = "../delima-ipc" }
+delima-system = { path = "../delima-system" }
+gtk.workspace = true
+
+[lints]
+workspace = true

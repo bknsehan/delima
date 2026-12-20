@@ -1,0 +1,21 @@
+[package]
+name = "delima-xembed-sni"
+description = "XEmbed to StatusNotifierItem bridge for legacy X11 tray applications"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# GTK is used headlessly through gio/glib only: exporting `gio::DBusConnection`
+# objects needs a GLib main context, not a GDK display, and `gtk::init()` is
+# never called.
+gtk.workspace = true
+x11rb = { version = "0.13", features = ["composite", "damage", "xfixes", "xtest"] }
+# Already in the workspace graph (delima-terminal). The X11 reader thread
+# forwards events to the GLib main context without polling.
+async-channel = "2"
+
+[lints]
+workspace = true

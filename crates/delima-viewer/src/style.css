@@ -1,0 +1,156 @@
+/* delima-viewer stylesheet.
+ *
+ * Built from Tupai `@cr_*` tokens so light/dark, accent and surface-mode
+ * changes repaint the chrome without a second palette.
+ */
+
+.viewer-tool {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  border-radius: 5px;
+}
+
+.viewer-drag-handle {
+  min-width: 0;
+  min-height: 20px;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.viewer-drag-handle:hover {
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+}
+
+.viewer-tool-separator {
+  min-width: 1px;
+  margin: 6px 3px;
+  background-color: @cr_border;
+}
+
+.viewer-zoom-slider {
+  margin: 0 2px;
+}
+
+.viewer-empty-icon {
+  color: @cr_text_muted;
+}
+
+.viewer-empty-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: @cr_text;
+}
+
+.viewer-empty-subtitle {
+  font-size: 13px;
+  color: @cr_text_muted;
+}
+
+.viewer-status {
+  padding: 6px 12px;
+  background-color: @cr_surface;
+  border-top: 1px solid @cr_border;
+}
+
+.viewer-status-filename {
+  color: @cr_text;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.viewer-status-item {
+  color: @cr_text_muted;
+  font-size: 12px;
+}
+
+.viewer-status-active {
+  color: @cr_accent;
+  font-weight: 600;
+}
+
+.viewer-tool-active {
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+}
+
+.viewer-info {
+  background-color: @cr_surface;
+  border-left: 1px solid @cr_border;
+  padding: 12px;
+}
+
+.viewer-info-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: @cr_text;
+  padding-bottom: 2px;
+}
+
+.viewer-info-rows {
+  padding-right: 4px;
+}
+
+.viewer-info-section {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: @cr_text_muted;
+}
+
+.viewer-info-row {
+  padding-top: 1px;
+}
+
+.viewer-info-key {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.viewer-info-value {
+  font-size: 12px;
+  color: @cr_text;
+}
+
+.viewer-filmstrip {
+  background-color: @cr_surface;
+  border-top: 1px solid @cr_border;
+}
+
+.viewer-filmstrip-track {
+  background-color: transparent;
+}
+
+.viewer-thumb {
+  min-width: 68px;
+  min-height: 52px;
+  padding: 2px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background-color: @cr_chrome;
+}
+
+.viewer-thumb:hover {
+  border-color: @cr_border;
+}
+
+.viewer-thumb-active {
+  border-color: @cr_accent;
+  background-color: @cr_accent_soft;
+}
+
+.viewer-toast {
+  margin: 14px;
+  padding: 8px 14px;
+  background-color: @cr_chrome;
+  border: 1px solid @cr_border_strong;
+  border-radius: 6px;
+}
+
+.viewer-toast-label {
+  font-size: 12px;
+  color: @cr_text;
+}
