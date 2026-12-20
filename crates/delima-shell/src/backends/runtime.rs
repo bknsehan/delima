@@ -45,6 +45,8 @@ pub struct Runtime {
     bluetooth_signals: Rc<RefCell<Option<bluetooth::SignalSubscription>>>,
     /// Coalesces BlueZ signal bursts into a single refresh.
     bluetooth_refresh: super::Debouncer,
+    /// Coalesces a slider drag into one read-back once it settles.
+    audio_refresh: super::Debouncer,
 }
 
 impl Runtime {
@@ -70,6 +72,7 @@ impl Runtime {
             sni: RefCell::new(None),
             bluetooth_signals: Rc::new(RefCell::new(None)),
             bluetooth_refresh: super::Debouncer::new(Duration::from_millis(120)),
+            audio_refresh: super::Debouncer::new(Duration::from_millis(200)),
         });
         runtime.start_media();
         runtime.start_bluetooth_signals();
@@ -143,30 +146,47 @@ impl Runtime {
 
     /// Reads the host's audio volume, mute state and output devices.
     pub fn refresh_audio(&self) {
-        audio::refresh(&self.quick);
+        audio::refresh(&self.quick, &self.volume, &self.mute);
         audio::refresh_devices(&self.quick);
     }
 
     /// Applies a volume change made by any surface.
+    ///
+    /// A slider drag emits one value per pixel; the write is explicit and the
+    /// read-back is debounced, so the default sink is checked once after the
+    /// drag settles instead of spawning a probe per frame.
     pub fn set_volume(&self, percent: u8) {
-        audio::set_volume(&self.volume, percent);
+        audio::set_volume(&self.quick, &self.volume, &self.mute, percent);
+        self.queue_audio_refresh();
     }
 
-    /// Applies a mute toggle made by any surface.
-    pub fn toggle_mute(&self, muted: bool) {
-        if self.mute.take_change(muted) {
-            audio::toggle_mute();
-        }
+    /// Coalesces rapid volume changes into one read of the default sink.
+    fn queue_audio_refresh(&self) {
+        let quick = self.quick.clone();
+        let volume = self.volume.clone();
+        let mute = self.mute.clone();
+        self.audio_refresh
+            .call(move || audio::refresh(&quick, &volume, &mute));
+    }
+
+    /// Applies the desired mute state from any surface.
+    pub fn set_mute(&self, muted: bool) {
+        audio::set_mute(&self.quick, &self.volume, &self.mute, muted);
+    }
+
+    /// Applies the desired microphone mute state.
+    pub fn set_source_mute(&self, muted: bool, on_state: impl FnOnce(bool) + 'static) {
+        audio::set_source_mute(muted, on_state);
     }
 
     /// Makes an output device the host default.
     pub fn set_default_sink(&self, id: &str) {
-        audio::set_default_sink(id);
+        audio::set_default_sink(&self.quick, &self.volume, &self.mute, id);
     }
 
     /// Makes an input device the host default.
     pub fn set_default_source(&self, id: &str) {
-        audio::set_default_source(id);
+        audio::set_default_source(&self.quick, id);
     }
 
     /// Reports which profiles the daemon actually offers.
@@ -344,7 +364,7 @@ mod tests {
         // These would otherwise touch the host; under mock they must be no-ops
         // that still leave the shared state coherent.
         runtime.set_volume(30);
-        runtime.toggle_mute(true);
+        runtime.set_mute(true);
         runtime.set_wifi(false);
         runtime.set_power_mode(PowerMode::PowerSaver);
         runtime.set_brightness(20.0);

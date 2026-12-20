@@ -221,21 +221,23 @@ pub fn set_volume_command(percent: u8) -> Option<Command> {
     }
 }
 
-/// Command that toggles the default sink's mute state.
+/// Command that sets the default sink's mute state to `muted`.
+///
+/// Both `wpctl` and `pactl` accept `1`/`0`, so callers send the state they
+/// want instead of a toggle that can invert a stale read.
 #[must_use]
-pub fn toggle_mute_command() -> Option<Command> {
+pub fn set_mute_command(muted: bool) -> Option<Command> {
     if mock() {
         return None;
     }
-    match tool()? {
-        AudioTool::Wpctl => Some(Command::new(
-            "wpctl",
-            ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
-        )),
-        AudioTool::Pactl => Some(Command::new(
-            "pactl",
-            ["set-sink-mute", "@DEFAULT_SINK@", "toggle"],
-        )),
+    Some(mute_for(tool()?, muted))
+}
+
+fn mute_for(tool: AudioTool, muted: bool) -> Command {
+    let state = if muted { "1" } else { "0" };
+    match tool {
+        AudioTool::Wpctl => Command::new("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", state]),
+        AudioTool::Pactl => Command::new("pactl", ["set-sink-mute", "@DEFAULT_SINK@", state]),
     }
 }
 
@@ -436,21 +438,20 @@ fn source_volume_for(tool: AudioTool, percent: u8) -> Command {
     }
 }
 
-/// Command that toggles the default source's mute state.
+/// Command that sets the default source's mute state to `muted`.
 #[must_use]
-pub fn toggle_source_mute_command() -> Option<Command> {
+pub fn set_source_mute_command(muted: bool) -> Option<Command> {
     if mock() {
         return None;
     }
-    Some(source_mute_for(tool()?))
+    Some(source_mute_for(tool()?, muted))
 }
 
-fn source_mute_for(tool: AudioTool) -> Command {
+fn source_mute_for(tool: AudioTool, muted: bool) -> Command {
+    let state = if muted { "1" } else { "0" };
     match tool {
-        AudioTool::Wpctl => Command::new("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]),
-        AudioTool::Pactl => {
-            Command::new("pactl", ["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
-        }
+        AudioTool::Wpctl => Command::new("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", state]),
+        AudioTool::Pactl => Command::new("pactl", ["set-source-mute", "@DEFAULT_SOURCE@", state]),
     }
 }
 
@@ -746,10 +747,10 @@ mod tests {
         // contract: an unset mock yields no command for a missing tool.
         if mock() {
             assert_eq!(set_volume_command(50), None);
-            assert_eq!(toggle_mute_command(), None);
+            assert_eq!(set_mute_command(true), None);
             assert_eq!(read_volume_command(), None);
             assert_eq!(set_source_volume_command(50), None);
-            assert_eq!(toggle_source_mute_command(), None);
+            assert_eq!(set_source_mute_command(true), None);
             assert_eq!(read_source_volume_command(), None);
             assert_eq!(test_audio_command(), None);
         }
@@ -869,14 +870,41 @@ PipeWire 'pipewire-0' [1.0.5, user@host, cookie:1234]
     }
 
     #[test]
-    fn source_commands_use_the_default_source_marker() {
+    fn mute_commands_carry_the_desired_state() {
         assert_eq!(
-            source_mute_for(AudioTool::Wpctl).display(),
-            "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
+            mute_for(AudioTool::Wpctl, true).display(),
+            "wpctl set-mute @DEFAULT_AUDIO_SINK@ 1"
         );
         assert_eq!(
-            source_mute_for(AudioTool::Pactl).display(),
-            "pactl set-source-mute @DEFAULT_SOURCE@ toggle"
+            mute_for(AudioTool::Wpctl, false).display(),
+            "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0"
+        );
+        assert_eq!(
+            mute_for(AudioTool::Pactl, true).display(),
+            "pactl set-sink-mute @DEFAULT_SINK@ 1"
+        );
+        assert_eq!(
+            mute_for(AudioTool::Pactl, false).display(),
+            "pactl set-sink-mute @DEFAULT_SINK@ 0"
+        );
+        assert!(
+            !mute_for(AudioTool::Wpctl, true)
+                .args
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "toggle"),
+            "an explicit state never asks the host to invert what it has"
+        );
+    }
+
+    #[test]
+    fn source_commands_use_the_default_source_marker() {
+        assert_eq!(
+            source_mute_for(AudioTool::Wpctl, true).display(),
+            "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1"
+        );
+        assert_eq!(
+            source_mute_for(AudioTool::Pactl, false).display(),
+            "pactl set-source-mute @DEFAULT_SOURCE@ 0"
         );
         assert_eq!(
             source_default_for(AudioTool::Wpctl, "50").display(),

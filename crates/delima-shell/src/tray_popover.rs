@@ -64,6 +64,9 @@ pub struct TrayPopover {
     power_refresh: Rc<dyn Fn()>,
     bluetooth_refresh: Rc<dyn Fn()>,
     wifi_refresh: Rc<dyn Fn()>,
+    /// Re-reads the default sink's state before the Audio page is shown, so
+    /// opening it never acts on a stale mute flag.
+    audio_refresh: Rc<dyn Fn()>,
     calendar_refresh: Rc<dyn Fn()>,
     /// Starts/stops the Calendar page's one-second clock.
     ///
@@ -110,7 +113,8 @@ impl TrayPopover {
             build_bluetooth_page(quick.clone(), runtime.clone(), on_settings.clone());
         let (wifi_page, wifi_refresh) =
             build_wifi_page(quick.clone(), runtime.clone(), on_settings.clone());
-        let audio_page = build_audio_page(quick.clone(), runtime.clone(), on_settings, on_cue);
+        let (audio_page, audio_refresh) =
+            build_audio_page(quick.clone(), runtime.clone(), on_settings, on_cue);
         let (power_page, power_refresh) = build_power_page(quick, runtime);
         let (clipboard_page, clipboard_refresh, clipboard_list) =
             build_clipboard_page(clipboard.clone(), on_copy);
@@ -131,6 +135,7 @@ impl TrayPopover {
             power_refresh,
             bluetooth_refresh,
             wifi_refresh,
+            audio_refresh,
             calendar_refresh,
             calendar_clock,
             clipboard_refresh,
@@ -178,7 +183,10 @@ impl TrayPopover {
                 (self.bluetooth_refresh)();
                 PAGE_BLUETOOTH
             }
-            TrayPage::Audio => PAGE_AUDIO,
+            TrayPage::Audio => {
+                (self.audio_refresh)();
+                PAGE_AUDIO
+            }
             TrayPage::Power => {
                 (self.power_refresh)();
                 PAGE_POWER
@@ -1061,7 +1069,7 @@ fn build_audio_page(
     runtime: Rc<Runtime>,
     on_open_settings: SettingsSlot,
     on_cue: CueSlot,
-) -> GtkBox {
+) -> (GtkBox, Rc<dyn Fn()>) {
     let page = GtkBox::new(Orientation::Vertical, 10);
     page.add_css_class("tupai-tray-page");
     page.set_size_request(320, -1);
@@ -1070,7 +1078,7 @@ fn build_audio_page(
     let title = label("Audio", Some("tupai-card-title"));
     title.set_hexpand(true);
     let pct = label("", Some("tupai-caption"));
-    pct.set_width_chars(5);
+    pct.set_width_chars(10);
     pct.set_xalign(1.0);
     header.append(&title);
     header.append(&pct);
@@ -1081,7 +1089,8 @@ fn build_audio_page(
     let mute_btn = Button::new();
     mute_btn.add_css_class("tupai-flat");
     mute_btn.set_child(Some(&mute_icon));
-    mute_btn.set_tooltip_text(Some("Toggle mute"));
+    mute_btn.set_tooltip_text(Some("Mute output"));
+    mute_btn.update_property(&[gtk::accessible::Property::Label("Mute output")]);
 
     let scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     scale.set_value(quick.volume());
@@ -1205,8 +1214,11 @@ fn build_audio_page(
         let runtime = runtime.clone();
         let on_cue = on_cue.clone();
         mute_btn.connect_clicked(move |_| {
-            quick.toggle_muted();
-            runtime.toggle_mute(quick.is_muted());
+            // Send the state the person asked for, not a "toggle" the host
+            // could invert against a stale read. Volume is left untouched.
+            let muted = !quick.is_muted();
+            quick.set_muted(muted);
+            runtime.set_mute(muted);
             on_cue(SoundEvent::AudioVolumeChange);
         });
     }
@@ -1238,11 +1250,15 @@ fn build_audio_page(
             syncing.set(true);
             let muted = quick.is_muted();
             if muted {
-                pct.set_label("Muted");
+                pct.set_label(&format!("Muted {}%", quick.volume_percent()));
                 mute_btn.add_css_class("tupai-audio-mute-active");
+                mute_btn.set_tooltip_text(Some("Unmute output"));
+                mute_btn.update_property(&[gtk::accessible::Property::Label("Unmute output")]);
             } else {
                 pct.set_label(&format!("{}%", quick.volume_percent()));
                 mute_btn.remove_css_class("tupai-audio-mute-active");
+                mute_btn.set_tooltip_text(Some("Mute output"));
+                mute_btn.update_property(&[gtk::accessible::Property::Label("Mute output")]);
             }
             mute_icon.set_icon_name(Some(quick.volume_icon()));
             if (scale.value() - quick.volume()).abs() >= 0.5 {
@@ -1282,7 +1298,11 @@ fn build_audio_page(
     page.append(&slider_row);
     page.append(&devices);
     page.append(&settings_btn);
-    page
+    let refresh: Rc<dyn Fn()> = {
+        let runtime = runtime.clone();
+        Rc::new(move || runtime.refresh_audio())
+    };
+    (page, refresh)
 }
 
 // ---------------------------------------------------------------------------

@@ -6,69 +6,220 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{LastValue, run_command, run_quiet};
+use super::{LastValue, run_command};
 use crate::quick_state::{AudioDeviceRow, QuickState};
-use delima_system::audio;
+use delima_system::audio::{self, AudioTool};
 
-/// Reads the host volume and pushes it into the shared state.
+/// Reads the default sink's volume and mute and adopts both into `quick`.
 ///
-/// A host with no `wpctl`/`pactl`, or a mocked run, leaves the state alone: the
-/// UI then keeps whatever value it already shows instead of pretending the
-/// system answered.
-pub fn refresh(quick: &QuickState) {
-    let Some(command) = audio::read_volume_command() else {
+/// `wpctl get-volume` reports mute in the same line; `pactl get-sink-volume`
+/// never does, so PulseAudio needs a second read. A failed read leaves the
+/// last known value alone instead of inventing "unmuted".
+pub fn refresh(quick: &QuickState, volume: &Rc<LastValue<u8>>, mute: &Rc<LastValue<bool>>) {
+    match audio::tool() {
+        Some(AudioTool::Wpctl) => {
+            let Some(command) = audio::read_volume_command() else {
+                return;
+            };
+            let quick = quick.clone();
+            let volume = volume.clone();
+            let mute = mute.clone();
+            run_command(&command, move |result| {
+                let Ok(text) = result else {
+                    return;
+                };
+                let Some(state) = audio::parse_wpctl_volume(&text) else {
+                    return;
+                };
+                adopt(&quick, &volume, &mute, state.percent(), state.muted);
+            });
+        }
+        Some(AudioTool::Pactl) => {
+            if let Some(command) = audio::read_volume_command() {
+                let quick = quick.clone();
+                let volume = volume.clone();
+                run_command(&command, move |result| {
+                    let Ok(text) = result else {
+                        return;
+                    };
+                    let Some(state) = audio::parse_pactl_volume(&text) else {
+                        return;
+                    };
+                    let percent = state.percent();
+                    quick.adopt_host_volume(f64::from(percent));
+                    volume.adopt(percent);
+                });
+            }
+            if let Some(command) = audio::read_mute_command() {
+                let quick = quick.clone();
+                let mute = mute.clone();
+                run_command(&command, move |result| {
+                    let Ok(text) = result else {
+                        return;
+                    };
+                    let Some(muted) = audio::parse_pactl_mute(&text) else {
+                        return;
+                    };
+                    quick.adopt_host_mute(muted);
+                    mute.adopt(muted);
+                });
+            }
+        }
+        None => {}
+    }
+}
+
+/// Adopts one host reading and records it as the baseline for the next write.
+fn adopt(
+    quick: &QuickState,
+    volume: &LastValue<u8>,
+    mute: &LastValue<bool>,
+    percent: u8,
+    muted: bool,
+) {
+    quick.adopt_host_volume(f64::from(percent));
+    quick.adopt_host_mute(muted);
+    volume.adopt(percent);
+    mute.adopt(muted);
+}
+
+/// Writes `percent` to the host when it differs from the last write.
+///
+/// This never touches mute: both backends keep the mute flag while a muted
+/// sink changes level, and the UI mirrors that instead of unmuting by itself.
+pub fn set_volume(
+    quick: &QuickState,
+    last: &Rc<LastValue<u8>>,
+    mute: &Rc<LastValue<bool>>,
+    percent: u8,
+) {
+    if !last.take_change(percent) {
+        return;
+    }
+    let Some(command) = audio::set_volume_command(percent) else {
+        return;
+    };
+    let quick = quick.clone();
+    let last = last.clone();
+    let mute = mute.clone();
+    run_command(&command, move |result| {
+        if let Err(message) = result {
+            eprintln!("delima-shell: audio volume write failed: {message}");
+            // The sink did not take the value; show what it actually has.
+            refresh(&quick, &last, &mute);
+        }
+    });
+}
+
+/// Sets the default sink's mute state explicitly, then re-reads the host.
+///
+/// The follow-up read also covers a failed write: the UI snaps back to the
+/// device's real state instead of keeping an optimistic value.
+pub fn set_mute(
+    quick: &QuickState,
+    volume: &Rc<LastValue<u8>>,
+    mute: &Rc<LastValue<bool>>,
+    muted: bool,
+) {
+    if !mute.take_change(muted) {
+        return;
+    }
+    let Some(command) = audio::set_mute_command(muted) else {
+        return;
+    };
+    let quick = quick.clone();
+    let volume = volume.clone();
+    let mute = mute.clone();
+    run_command(&command, move |result| {
+        if let Err(message) = result {
+            eprintln!("delima-shell: audio mute write failed: {message}");
+        }
+        refresh(&quick, &volume, &mute);
+    });
+}
+
+/// Sets the default source (microphone) mute state explicitly.
+///
+/// The microphone is a separate sink from the output: this never touches the
+/// speaker's mute flag, and the callback receives the host's real state so a
+/// failed write cannot desynchronise the mic indicator.
+pub fn set_source_mute(muted: bool, on_state: impl FnOnce(bool) + 'static) {
+    let Some(command) = audio::set_source_mute_command(muted) else {
+        return;
+    };
+    run_command(&command, move |result| {
+        if let Err(message) = result {
+            eprintln!("delima-shell: microphone mute write failed: {message}");
+        }
+        refresh_source_mute(on_state);
+    });
+}
+
+/// Reads the default source's mute state.
+pub fn refresh_source_mute(on_state: impl FnOnce(bool) + 'static) {
+    match audio::tool() {
+        Some(AudioTool::Wpctl) => {
+            let Some(command) = audio::read_source_volume_command() else {
+                return;
+            };
+            run_command(&command, move |result| {
+                if let Ok(text) = result
+                    && let Some(state) = audio::parse_wpctl_volume(&text)
+                {
+                    on_state(state.muted);
+                }
+            });
+        }
+        Some(AudioTool::Pactl) => {
+            let Some(command) = audio::read_source_mute_command() else {
+                return;
+            };
+            run_command(&command, move |result| {
+                if let Ok(text) = result
+                    && let Some(muted) = audio::parse_pactl_mute(&text)
+                {
+                    on_state(muted);
+                }
+            });
+        }
+        None => {}
+    }
+}
+
+/// Makes `id` the default sink, then re-reads the device list and its state.
+pub fn set_default_sink(
+    quick: &QuickState,
+    volume: &Rc<LastValue<u8>>,
+    mute: &Rc<LastValue<bool>>,
+    id: &str,
+) {
+    let Some(command) = audio::set_default_sink_command(id) else {
+        return;
+    };
+    let quick = quick.clone();
+    let volume = volume.clone();
+    let mute = mute.clone();
+    run_command(&command, move |result| {
+        if let Err(message) = result {
+            eprintln!("delima-shell: default output write failed: {message}");
+        }
+        refresh_devices(&quick);
+        refresh(&quick, &volume, &mute);
+    });
+}
+
+/// Makes `id` the default input source, then re-reads the device list.
+pub fn set_default_source(quick: &QuickState, id: &str) {
+    let Some(command) = audio::set_default_source_command(id) else {
         return;
     };
     let quick = quick.clone();
     run_command(&command, move |result| {
-        let Ok(text) = result else {
-            return;
-        };
-        let Some(volume) = audio::parse_wpctl_volume(&text) else {
-            return;
-        };
-        // Adopt the host value without echoing it straight back as a write.
-        quick.adopt_host_volume(f64::from(volume.percent()));
-        quick.adopt_host_mute(volume.muted);
+        if let Err(message) = result {
+            eprintln!("delima-shell: default input write failed: {message}");
+        }
+        refresh_devices(&quick);
     });
-}
-
-/// Writes `percent` to the host when it differs from the last write.
-pub fn set_volume(last: &LastValue<u8>, percent: u8) {
-    if !last.take_change(percent) {
-        return;
-    }
-    if let Some(command) = audio::set_volume_command(percent) {
-        run_quiet(&command);
-    }
-}
-
-/// Toggles the host mute state.
-pub fn toggle_mute() {
-    if let Some(command) = audio::toggle_mute_command() {
-        run_quiet(&command);
-    }
-}
-
-/// Toggles the default source (microphone) mute state.
-pub fn toggle_source_mute() {
-    if let Some(command) = audio::toggle_source_mute_command() {
-        run_quiet(&command);
-    }
-}
-
-/// Makes `id` the default sink.
-pub fn set_default_sink(id: &str) {
-    if let Some(command) = audio::set_default_sink_command(id) {
-        run_quiet(&command);
-    }
-}
-
-/// Makes `id` the default input source.
-pub fn set_default_source(id: &str) {
-    if let Some(command) = audio::set_default_source_command(id) {
-        run_quiet(&command);
-    }
 }
 
 /// Parses output sinks into tray rows plus the default index when known.

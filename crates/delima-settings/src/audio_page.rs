@@ -214,6 +214,8 @@ impl OutputCard {
         let applied = Rc::clone(&self.applied);
         let status = self.status.clone();
         let backend = self.backend.clone();
+        let page = self.clone();
+        let mute = self.mute.clone();
         self.volume.connect_value_changed(move |scale| {
             if syncing.get() || !backend.live() {
                 return;
@@ -227,13 +229,30 @@ impl OutputCard {
             match audio::set_volume_command(percent) {
                 Some(command) => {
                     let status = status.clone();
+                    let page = page.clone();
+                    let mute = mute.clone();
+                    let applied = applied.clone();
                     gtk::glib::spawn_future_local(async move {
                         match run_quiet(command).await {
                             Ok(()) => {
-                                status.set_label(&format!("Output volume set to {percent}%."))
+                                let suffix = if mute.is_active() {
+                                    " (still muted)"
+                                } else {
+                                    ""
+                                };
+                                status.set_label(&format!(
+                                    "Output volume set to {percent}%{suffix}."
+                                ));
+                                // Only the latest slider value may adopt a
+                                // read; an earlier completion must not yank
+                                // the slider back while a drag is in flight.
+                                if applied.get() == Some(percent) {
+                                    page.refresh_volume().await;
+                                }
                             }
                             Err(message) => {
-                                status.set_label(&format!("Could not set volume: {message}"))
+                                status.set_label(&format!("Could not set volume: {message}"));
+                                page.refresh_volume().await;
                             }
                         }
                     });
@@ -243,20 +262,22 @@ impl OutputCard {
         });
     }
 
-    /// Switch → host mute toggle.
+    /// Switch → explicit host mute state, then a read-back.
     fn connect_mute(&self) {
         let syncing = Rc::clone(&self.syncing);
         let status = self.status.clone();
         let backend = self.backend.clone();
+        let page = self.clone();
         self.mute.connect_toggled(move |muted| {
             if syncing.get() || !backend.live() {
                 return;
             }
-            let Some(command) = audio::toggle_mute_command() else {
+            let Some(command) = audio::set_mute_command(muted) else {
                 status.set_label("Mute needs a running PipeWire or PulseAudio session.");
                 return;
             };
             let status = status.clone();
+            let page = page.clone();
             gtk::glib::spawn_future_local(async move {
                 match run_quiet(command).await {
                     Ok(()) => status.set_label(if muted {
@@ -266,6 +287,8 @@ impl OutputCard {
                     }),
                     Err(message) => status.set_label(&format!("Could not change mute: {message}")),
                 }
+                // The device is the only truth, including after a failure.
+                page.refresh_volume().await;
             });
         });
     }
@@ -409,7 +432,10 @@ impl OutputCard {
                             page.refresh();
                         }
                         Err(message) => {
-                            status.set_label(&format!("Could not switch output: {message}"))
+                            status.set_label(&format!("Could not switch output: {message}"));
+                            // A failed switch may still have moved the
+                            // default; show the device the host actually uses.
+                            page.refresh();
                         }
                     }
                 });
@@ -542,6 +568,8 @@ impl InputCard {
         let applied = Rc::clone(&self.applied);
         let status = self.status.clone();
         let backend = self.backend.clone();
+        let page = self.clone();
+        let mute = self.mute.clone();
         self.volume.connect_value_changed(move |scale| {
             if syncing.get() || !backend.live() {
                 return;
@@ -553,13 +581,27 @@ impl InputCard {
             match audio::set_source_volume_command(percent) {
                 Some(command) => {
                     let status = status.clone();
+                    let page = page.clone();
+                    let mute = mute.clone();
+                    let applied = applied.clone();
                     gtk::glib::spawn_future_local(async move {
                         match run_quiet(command).await {
                             Ok(()) => {
-                                status.set_label(&format!("Microphone volume set to {percent}%."))
+                                let suffix = if mute.is_active() {
+                                    " (still muted)"
+                                } else {
+                                    ""
+                                };
+                                status.set_label(&format!(
+                                    "Microphone volume set to {percent}%{suffix}."
+                                ));
+                                if applied.get() == Some(percent) {
+                                    page.refresh_volume().await;
+                                }
                             }
                             Err(message) => {
-                                status.set_label(&format!("Could not set mic volume: {message}"))
+                                status.set_label(&format!("Could not set mic volume: {message}"));
+                                page.refresh_volume().await;
                             }
                         }
                     });
@@ -569,20 +611,22 @@ impl InputCard {
         });
     }
 
-    /// Switch → host source mute toggle.
+    /// Switch → explicit host source mute state, then a read-back.
     fn connect_mute(&self) {
         let syncing = Rc::clone(&self.syncing);
         let status = self.status.clone();
         let backend = self.backend.clone();
+        let page = self.clone();
         self.mute.connect_toggled(move |muted| {
             if syncing.get() || !backend.live() {
                 return;
             }
-            let Some(command) = audio::toggle_source_mute_command() else {
+            let Some(command) = audio::set_source_mute_command(muted) else {
                 status.set_label("Mic mute needs a running PipeWire or PulseAudio session.");
                 return;
             };
             let status = status.clone();
+            let page = page.clone();
             gtk::glib::spawn_future_local(async move {
                 match run_quiet(command).await {
                     Ok(()) => status.set_label(if muted {
@@ -594,6 +638,7 @@ impl InputCard {
                         status.set_label(&format!("Could not change mic mute: {message}"))
                     }
                 }
+                page.refresh_volume().await;
             });
         });
     }
@@ -705,7 +750,8 @@ impl InputCard {
                             page.refresh();
                         }
                         Err(message) => {
-                            status.set_label(&format!("Could not switch input: {message}"))
+                            status.set_label(&format!("Could not switch input: {message}"));
+                            page.refresh();
                         }
                     }
                 });

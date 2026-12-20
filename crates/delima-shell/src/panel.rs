@@ -2209,15 +2209,24 @@ impl BottomPanel {
         }
     }
 
-    /// Updates the panel speaker icon and tooltip to match the current volume.
-    pub fn set_volume_display(&self, icon_name: &str, percent: u8) {
+    /// Updates the panel speaker icon and tooltip to match volume and mute.
+    pub fn set_volume_display(&self, icon_name: &str, percent: u8, muted: bool) {
         if let Some(icon) = self.volume_icon.borrow().as_ref() {
             icon.set_icon_name(Some(icon_name));
         }
         if let Some(button) = self.volume_button.borrow().as_ref() {
-            let tip = format!("Volume: {percent}%");
+            let tip = if muted {
+                format!("Muted · {percent}% — click for Audio, scroll to change volume")
+            } else {
+                format!("Volume: {percent}% — click for Audio, scroll to change volume")
+            };
             button.set_tooltip_text(Some(&tip));
             button.update_property(&[gtk::accessible::Property::Label(&tip)]);
+            if muted {
+                button.add_css_class("tupai-audio-mute-active");
+            } else {
+                button.remove_css_class("tupai-audio-mute-active");
+            }
         }
     }
 
@@ -3367,6 +3376,45 @@ mod tests {
 
         // The pin model drove the taskbar: one slot for the pinned app.
         assert_eq!(panel.launcher.observe_children().n_items(), 1);
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn panel_speaker_reports_mute_and_unmute_on_the_same_button() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let clicked = Rc::new(Cell::new(None));
+        let record = clicked.clone();
+        panel.set_indicators(move |page| record.set(Some(page)));
+        let volume = panel
+            .tray
+            .first_child()
+            .and_then(|child| child.next_sibling())
+            .and_then(|child| child.next_sibling())
+            .and_then(|child| child.downcast::<Button>().ok())
+            .expect("volume indicator");
+        volume.emit_clicked();
+        assert_eq!(clicked.get(), Some(TrayPage::Audio));
+
+        panel.set_volume_display("audio-volume-muted-symbolic", 55, true);
+        let tip = volume.tooltip_text().expect("muted tooltip").to_string();
+        assert!(tip.contains("Muted"), "muted tooltip: {tip}");
+        assert!(tip.contains("55%"), "the level stays visible: {tip}");
+        assert!(volume.has_css_class("tupai-audio-mute-active"));
+        let icon = volume
+            .first_child()
+            .and_then(|child| child.downcast::<Image>().ok())
+            .expect("speaker icon");
+        assert_eq!(
+            icon.icon_name().as_deref(),
+            Some("audio-volume-muted-symbolic")
+        );
+
+        panel.set_volume_display("audio-volume-high-symbolic", 55, false);
+        let tip = volume.tooltip_text().expect("unmuted tooltip").to_string();
+        assert!(tip.contains("Volume"), "unmuted tooltip: {tip}");
+        assert!(!volume.has_css_class("tupai-audio-mute-active"));
         clock.stop();
     }
 

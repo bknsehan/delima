@@ -259,11 +259,12 @@ impl QuickState {
         self.inner.muted.get()
     }
 
+    /// The sink's level as a percentage, independent of its mute flag.
+    ///
+    /// A muted sink keeps its level: writing that level back or showing it in
+    /// an OSD must not collapse it to 0%, or the next unmute would silence it.
     #[must_use]
     pub fn volume_percent(&self) -> u8 {
-        if self.is_muted() {
-            return 0;
-        }
         self.inner.volume.get().round().clamp(0.0, 100.0) as u8
     }
 
@@ -484,9 +485,6 @@ impl QuickState {
             return false;
         }
         self.inner.volume.set(clamped);
-        if clamped > 0.0 && self.inner.muted.get() {
-            self.inner.muted.set(false);
-        }
         self.notify();
         true
     }
@@ -496,10 +494,6 @@ impl QuickState {
             return;
         }
         self.notify();
-    }
-
-    pub fn toggle_muted(&self) {
-        self.set_muted(!self.is_muted());
     }
 
     /// Adjusts volume by `delta` and returns the new percentage.
@@ -719,6 +713,48 @@ mod tests {
 
         assert_eq!(state.step_volume(-120.0), Some(0));
         assert_eq!(state.step_volume(-5.0), None);
+    }
+
+    #[test]
+    fn changing_volume_while_muted_keeps_the_mute_and_the_level() {
+        let state = QuickState::new();
+        state.set_muted(true);
+        assert!(state.is_muted());
+        assert_eq!(state.volume_percent(), 72);
+
+        assert!(state.set_volume(40.0));
+        assert!(state.is_muted(), "a volume write must not unmute the sink");
+        assert_eq!(state.volume_percent(), 40);
+
+        assert_eq!(state.step_volume(5.0), Some(45));
+        assert!(state.is_muted());
+        assert_eq!(state.volume_percent(), 45);
+        assert_eq!(state.volume_icon(), "audio-volume-muted-symbolic");
+    }
+
+    #[test]
+    fn rapid_mute_toggles_end_on_the_requested_state() {
+        let state = QuickState::new();
+        for muted in [true, false, true, false, true] {
+            state.set_muted(muted);
+            assert_eq!(state.is_muted(), muted);
+            assert_eq!(
+                state.volume_percent(),
+                72,
+                "mute changes never rewrite the level"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_output_devices_keeps_the_mute_and_level() {
+        let state = QuickState::new();
+        state.set_muted(true);
+        state.set_volume(33.0);
+        state.set_audio_output(1);
+        assert_eq!(state.audio_output(), 1);
+        assert!(state.is_muted(), "a device switch is not an unmute");
+        assert_eq!(state.volume_percent(), 33);
     }
 
     #[test]

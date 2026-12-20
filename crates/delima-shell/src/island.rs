@@ -32,7 +32,7 @@ type ValueSlot = Rc<RefCell<Option<Rc<dyn Fn(u8)>>>>;
 /// Quick-control bar shown while an application is fullscreen.
 ///
 /// It carries the controls a fullscreen app would otherwise hide: the workspace
-/// set, volume (click mutes, scroll steps), Do Not Disturb, the surface mode,
+/// set, volume (click opens Audio, scroll steps), Do Not Disturb, the surface mode,
 /// Clipboard History, and the Side Panel trigger with its unread badge.
 ///
 /// Wi-Fi is deliberately absent: a fullscreen utility bar holds the controls a
@@ -68,6 +68,7 @@ pub struct FullscreenIsland {
     on_camera_seek: SeekSlot,
     on_pan_scroll: PanSlot,
     on_volume: ValueSlot,
+    on_audio_click: ClickSlot,
     on_edge_lock_click: ClickSlot,
 }
 
@@ -122,7 +123,7 @@ impl FullscreenIsland {
 
         let volume = flat_button(
             "audio-volume-high-symbolic",
-            "Mute (scroll to change volume)",
+            "Audio (scroll to change volume)",
         );
         let volume_icon = volume
             .child()
@@ -198,6 +199,7 @@ impl FullscreenIsland {
             on_camera_seek: Rc::new(RefCell::new(None)),
             on_pan_scroll: Rc::new(RefCell::new(None)),
             on_volume: Rc::new(RefCell::new(None)),
+            on_audio_click: Rc::new(RefCell::new(None)),
             on_edge_lock_click: Rc::new(RefCell::new(None)),
         };
         island.wire(&sidepanel_btn);
@@ -290,6 +292,11 @@ impl FullscreenIsland {
         *self.on_volume.borrow_mut() = Some(Rc::new(on_change));
     }
 
+    /// Called when the speaker is left-clicked; opens the Audio page.
+    pub fn set_audio_click(&self, on_click: impl Fn() + 'static) {
+        *self.on_audio_click.borrow_mut() = Some(Rc::new(on_click));
+    }
+
     /// Called when the compact edge-lock button is pressed.
     pub fn set_edge_lock_click(&self, on_click: impl Fn() + 'static) {
         *self.on_edge_lock_click.borrow_mut() = Some(Rc::new(on_click));
@@ -362,13 +369,12 @@ impl FullscreenIsland {
             });
         }
         {
-            // Click the speaker to mute; scroll over it to step the volume.
-            let quick = self.quick.clone();
-            let slot = self.on_volume.clone();
+            // Click the speaker to open Audio; scroll over it to step volume.
+            // Opening the page is a read-only action and never changes mute.
+            let slot = self.on_audio_click.clone();
             self.volume.connect_clicked(move |_| {
-                quick.toggle_muted();
                 if let Some(cb) = slot.borrow().as_ref() {
-                    cb(quick.volume_percent());
+                    cb();
                 }
             });
             let quick = self.quick.clone();
@@ -605,11 +611,16 @@ impl FullscreenIsland {
 fn sync_quick(quick: &QuickState, volume: &Button, volume_icon: &Image, dnd: &Button) {
     volume_icon.set_icon_name(Some(quick.volume_icon()));
     set_active(volume, !quick.is_muted());
-    volume.set_tooltip_text(Some(&if quick.is_muted() {
-        "Muted — scroll to change volume".to_string()
+    if quick.is_muted() {
+        volume.add_css_class("tupai-audio-mute-active");
+        volume.set_tooltip_text(Some("Muted — click for Audio, scroll to change volume"));
     } else {
-        format!("Volume {}% — scroll to change", quick.volume_percent())
-    }));
+        volume.remove_css_class("tupai-audio-mute-active");
+        volume.set_tooltip_text(Some(&format!(
+            "Audio — Volume {}%, scroll to change",
+            quick.volume_percent()
+        )));
+    }
     set_active(dnd, quick.dnd());
 }
 
@@ -1013,6 +1024,26 @@ mod tests {
         assert!(
             !found.iter().any(|tip| tip.contains("Wi-Fi")),
             "Wi-Fi belongs to the tray, not the island: {joined}"
+        );
+    }
+
+    #[gtk::test]
+    fn speaker_left_click_opens_audio_without_touching_mute() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let Some(island) = island() else {
+            return;
+        };
+        let quick = island.quick.clone();
+        let opened = Rc::new(Cell::new(0));
+        let count = opened.clone();
+        island.set_audio_click(move || count.set(count.get() + 1));
+
+        assert!(!quick.is_muted());
+        island.volume.emit_clicked();
+        assert_eq!(opened.get(), 1, "the speaker click must open Audio");
+        assert!(
+            !quick.is_muted(),
+            "opening Audio is a read-only action, never a mute toggle"
         );
     }
 

@@ -172,6 +172,23 @@ mod tests {
         assert!(tracker.take_change(12));
     }
 
+    #[test]
+    fn rapid_mute_toggles_are_not_deduped_into_one_write() {
+        let tracker = LastValue::new();
+        assert!(tracker.take_change(true));
+        assert!(tracker.take_change(false));
+        assert!(tracker.take_change(true));
+        assert!(
+            !tracker.take_change(true),
+            "a repeated desired state is still a no-op"
+        );
+        tracker.adopt(false);
+        assert!(
+            tracker.take_change(true),
+            "a host read that differs from the last write re-arms the command"
+        );
+    }
+
     #[gtk::test]
     fn debouncer_call_after_timer_fired_does_not_panic() {
         let _gtk = crate::gtk_test_lock::lock();

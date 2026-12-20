@@ -66,8 +66,9 @@ pub struct ShellView {
     toast: NotificationToast,
     osd: VolumeOsd,
     alt_tab: AltTab,
-    /// Local toggle state for the microphone-mute OSD.
-    mic_muted: Cell<bool>,
+    /// Local microphone mute state, kept in an `Rc` so a host refresh can
+    /// correct it after the hardware key fires.
+    mic_muted: Rc<Cell<bool>>,
     tray_popover: TrayPopover,
     side_panel: SidePanel,
     quick_state: QuickState,
@@ -457,7 +458,7 @@ impl ShellView {
             toast: NotificationToast::new(),
             osd: VolumeOsd::new(),
             alt_tab: AltTab::new(),
-            mic_muted: Cell::new(false),
+            mic_muted: Rc::new(Cell::new(false)),
             tray_popover,
             clipboard_store: clipboard_store.clone(),
             side_panel,
@@ -2220,12 +2221,20 @@ impl ShellView {
                         .send(delima_ipc::Command::SetCameraPos(permille));
                 }
             });
+            // The island's speaker opens the same Audio page as the panel's.
+            let audio = weak.clone();
+            self.island.set_audio_click(move || {
+                if let Some(view) = audio.upgrade() {
+                    view.apply(ShellEvent::ToggleTray(TrayPage::Audio));
+                }
+            });
             let volumes = weak.clone();
             self.island.set_volume_change(move |percent| {
                 if let Some(view) = volumes.upgrade() {
+                    // Volume and mute are separate writes: scrolling a muted
+                    // sink changes its level and leaves the mute flag alone.
                     view.runtime.set_volume(percent);
-                    view.runtime.toggle_mute(view.quick_state.is_muted());
-                    view.show_volume_osd(percent);
+                    view.show_volume_osd();
                     view.cue(SoundEvent::AudioVolumeChange);
                 }
             });
@@ -2239,7 +2248,7 @@ impl ShellView {
                     && let Some(percent) = view.quick_state.step_volume(delta)
                 {
                     view.runtime.set_volume(percent);
-                    view.show_volume_osd(percent);
+                    view.show_volume_osd();
                     view.cue(SoundEvent::AudioVolumeChange);
                 }
             });
@@ -2337,6 +2346,7 @@ impl ShellView {
         self.panel.set_volume_display(
             self.quick_state.volume_icon(),
             self.quick_state.volume_percent(),
+            self.quick_state.is_muted(),
         );
         self.panel.set_bluetooth_display(
             self.quick_state.bt_available(),
@@ -2349,6 +2359,7 @@ impl ShellView {
                     view.panel.set_volume_display(
                         view.quick_state.volume_icon(),
                         view.quick_state.volume_percent(),
+                        view.quick_state.is_muted(),
                     );
                     view.panel.set_bluetooth_display(
                         view.quick_state.bt_available(),
@@ -3182,11 +3193,23 @@ impl ShellView {
         self.cue(SoundEvent::DesktopLogin);
     }
 
-    fn show_volume_osd(&self, percent: u8) {
+    /// Shows the speaker OSD, naming mute explicitly while keeping the level.
+    fn show_volume_osd(&self) {
+        let percent = self.quick_state.volume_percent();
+        let muted = self.quick_state.is_muted();
+        let text = if muted {
+            format!("Muted · {percent}%")
+        } else {
+            format!("{percent}%")
+        };
         self.show_osd_state(
             self.quick_state.volume_icon(),
-            &format!("{percent}%"),
-            f64::from(percent) / 100.0,
+            &text,
+            if muted {
+                0.0
+            } else {
+                f64::from(percent) / 100.0
+            },
         );
     }
 
@@ -3218,15 +3241,21 @@ impl ShellView {
             HardwareAction::VolumeUp => self.change_volume(5.0),
             HardwareAction::VolumeDown => self.change_volume(-5.0),
             HardwareAction::VolumeMute => {
-                self.quick_state.toggle_muted();
-                self.runtime.toggle_mute(self.quick_state.is_muted());
-                self.show_volume_osd(self.quick_state.volume_percent());
+                let muted = !self.quick_state.is_muted();
+                self.quick_state.set_muted(muted);
+                self.runtime.set_mute(muted);
+                self.show_volume_osd();
                 self.cue(SoundEvent::AudioVolumeChange);
             }
             HardwareAction::MicMute => {
-                crate::backends::audio::toggle_source_mute();
+                // Microphone mute is its own flag and its own command; it is
+                // never folded into the speaker's mute state.
                 let muted = !self.mic_muted.get();
                 self.mic_muted.set(muted);
+                let actual = self.mic_muted.clone();
+                self.runtime.set_source_mute(muted, move |state| {
+                    actual.set(state);
+                });
                 self.show_osd_state(
                     if muted {
                         "microphone-disabled-symbolic"
@@ -3259,7 +3288,7 @@ impl ShellView {
     fn change_volume(&self, delta: f64) {
         if let Some(percent) = self.quick_state.step_volume(delta) {
             self.runtime.set_volume(percent);
-            self.show_volume_osd(percent);
+            self.show_volume_osd();
             self.cue(SoundEvent::AudioVolumeChange);
         }
     }
