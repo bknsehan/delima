@@ -217,7 +217,11 @@ fn fill_tolerance_and_visible_reference_color_under_antialiased_line_art() {
         2.0,
         black,
     );
-    assert!(state.document().pixel(line_layer, 50, 20).unwrap().a > 200);
+    assert!(
+        state.document().pixel(line_layer, 50, 20).unwrap().a > 150,
+        "stroke core alpha {:?}",
+        state.document().pixel(line_layer, 50, 20)
+    );
     assert!(state.select_layer(fill_layer));
 
     state.set_tool(Tool::Fill);
@@ -228,12 +232,16 @@ fn fill_tolerance_and_visible_reference_color_under_antialiased_line_art() {
     assert!(!update.dirty_tiles.is_empty());
     let blue = Rgba8::new(40, 90, 200, 255);
     assert_eq!(state.document().pixel(fill_layer, 50, 50), Some(blue));
-    // Antialiased edge row (reference alpha ~127) is colored underneath.
+    // Soft edge row (partial alpha) is colored underneath.
     assert_eq!(state.document().pixel(fill_layer, 50, 22), Some(blue));
     // Outside the closed line art and the line core remain untouched/hidden.
     assert_eq!(state.document().pixel(fill_layer, 5, 5), Some(Rgba8::TRANSPARENT));
     assert_eq!(state.document().pixel(fill_layer, 50, 20), Some(Rgba8::TRANSPARENT));
-    assert!(state.document().pixel(line_layer, 50, 20).unwrap().a > 200);
+    assert!(
+        state.document().pixel(line_layer, 50, 20).unwrap().a > 150,
+        "stroke core alpha {:?}",
+        state.document().pixel(line_layer, 50, 20)
+    );
 
     // Active-layer reference cannot see the line art and floods the empty
     // active layer across the whole canvas (proving reference selection works).

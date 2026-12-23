@@ -233,14 +233,10 @@ mod tests {
                 d,
                 layer,
                 StrokeMode::Paint,
-                &Brush {
-                    color: Rgba8::new(255, 0, 0, 255),
-                    radius: 4.0,
-                    spacing: 1.0,
-                },
+                &Brush::new(Rgba8::new(255, 0, 0, 255), 4.0, 1.0),
                 &[
-                    StrokeSample { x: 10.5, y: 10.5, pressure: 1.0 },
-                    StrokeSample { x: 150.5, y: 10.5, pressure: 1.0 },
+                    StrokeSample::new(10.5, 10.5, 1.0),
+                    StrokeSample::new(150.5, 10.5, 1.0),
                 ],
             )
         })
@@ -286,12 +282,8 @@ mod tests {
                 d,
                 layer,
                 StrokeMode::Paint,
-                &Brush {
-                    color: Rgba8::new(0, 0, 255, 255),
-                    radius: 2.0,
-                    spacing: 1.0,
-                },
-                &[StrokeSample { x: 20.5, y: 20.5, pressure: 1.0 }],
+                &Brush::new(Rgba8::new(0, 0, 255, 255), 2.0, 1.0),
+                &[StrokeSample::new(20.5, 20.5, 1.0)],
             )
         })
         .unwrap();
