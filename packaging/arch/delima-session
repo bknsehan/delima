@@ -11,6 +11,19 @@
 
 set -u
 
+# greetd hands us the Linux console. Its text buffer becomes visible again
+# when DRM releases the display on logout. Keep stdin and the controlling
+# VT for the seat, but send session diagnostics to the journal from startup.
+# Nested sessions on a pseudo-terminal and redirected logs stay untouched.
+if [ -t 1 ] && [ -t 2 ] && [ -S /run/systemd/journal/stdout ] &&
+    command -v systemd-cat >/dev/null 2>&1; then
+    case "$(readlink "/proc/$$/fd/1")" in
+        /dev/tty[0-9]*)
+            exec systemd-cat --identifier=delima-session -- /bin/sh "$0" "$@"
+            ;;
+    esac
+fi
+
 # The portal configuration is keyed on these: without them the GTK portal
 # answers every interface and the DELIMA settings backend never activates.
 XDG_CURRENT_DESKTOP=delima

@@ -371,8 +371,21 @@ pub fn parse_pactl_sources(text: &str) -> Vec<AudioSource> {
 /// Parses the `Sources` block of `wpctl status` into tagged source rows.
 #[must_use]
 pub fn parse_wpctl_status_sources(text: &str) -> Vec<AudioSource> {
+    // WirePlumber lists virtual microphones under Filters, alongside
+    // processing inputs which must never become selectable devices.
+    let filters = wpctl_section_rows(text, "filters").into_iter().filter_map(|line| {
+        let (id, rest) = wpctl_id_and_label(line)?;
+        if !rest.contains("[Audio/Source]") { return None; }
+        let name = rest.split('[').next()?.trim();
+        Some(WpctlDeviceDetail {
+            id: id.into(),
+            name: if name == crate::microphone::VOICE_SOURCE {"DELIMA Voice"} else {name}.into(),
+            is_default: strip_tree_glyphs(line).starts_with('*'),
+            volume: wpctl_volume_in(rest),
+        })
+    });
     parse_wpctl_status_device_details(text, "sources")
-        .into_iter()
+        .into_iter().chain(filters)
         .map(|device| AudioSource {
             monitor: is_monitor_source(&device.name),
             id: device.id,
@@ -480,6 +493,384 @@ pub fn list_sources_command() -> Option<Command> {
     match tool()? {
         AudioTool::Wpctl => Some(Command::new("wpctl", ["status"])),
         AudioTool::Pactl => Some(Command::new("pactl", ["list", "short", "sources"])),
+    }
+}
+
+/// Highest per-application stream gain the setters accept, in percent.
+///
+/// The server applies stream gain before the output gain. Never multiply the
+/// two in a write, which would attenuate the app twice when master changes.
+pub const MAX_APP_PERCENT: u8 = 100;
+
+/// One writer per app. Coalesce motion while a write is in flight, keeping
+/// the final drag position without postponing audible changes until release.
+#[derive(Default)]
+pub struct VolumeWrites(std::collections::HashMap<String, Option<u8>>);
+
+impl VolumeWrites {
+    /// True when the caller must start a writer for this key.
+    pub fn submit(&mut self, key: &str, percent: u8) -> bool {
+        self.0.insert(key.into(), Some(percent.min(MAX_APP_PERCENT))).is_none()
+    }
+
+    pub fn take(&mut self, key: &str) -> Option<u8> {
+        self.0.get_mut(key)?.take()
+    }
+
+    /// True when another value arrived during the last write.
+    pub fn pending(&mut self, key: &str) -> bool {
+        if self.0.get(key).is_some_and(Option::is_some) {
+            return true;
+        }
+        self.0.remove(key);
+        false
+    }
+
+}
+
+pub const APP_WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// One live playback stream from PipeWire or the Pulse fallback.
+///
+/// Native IDs carry a `pw:` prefix. Only Pulse indices are plain numbers.
+/// It changes when a stream restarts, so application identity is the
+/// `application.name` property, never the index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppStream {
+    /// Backend-specific stream identifier.
+    pub id: String,
+    /// `application.name`, or a node-name fallback when the client set none.
+    pub app_name: String,
+    /// `media.name`, for the per-stream secondary line.
+    pub media_name: String,
+    /// First channel's level as a `0..=100` percentage.
+    pub percent: u8,
+    /// Whether the stream is muted.
+    pub muted: bool,
+    /// Whether the stream is corked (paused, not producing audio).
+    pub corked: bool,
+}
+
+/// One application row: every stream belonging to one `application.name`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppVolume {
+    /// Display name taken from the first stream of the application.
+    pub app_name: String,
+    /// Every stream index of this application, in report order.
+    pub stream_ids: Vec<String>,
+    /// Loudest stream level, so a single quiet stream cannot hide a louder one.
+    pub percent: u8,
+    /// True only when every stream of the application is muted.
+    pub muted: bool,
+    /// Streams currently producing audio.
+    pub playing: usize,
+    /// Total streams, corked or not.
+    pub streams: usize,
+    /// Secondary line: the media name for one stream, else the stream count.
+    pub detail: String,
+}
+
+/// Parses `pactl list sink-inputs` into one entry per playback stream.
+///
+/// Blocks start with `Sink Input #<index>`; properties are indented
+/// `key = "value"` lines. A stream whose client reports no
+/// `application.name` falls back to `node.name`, then to
+/// [`UNKNOWN_APP`], so it still has a stable row to control.
+#[must_use]
+pub fn parse_pactl_streams(text: &str) -> Vec<AppStream> {
+    let mut out = Vec::new();
+    let mut pending: Option<PendingStream> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            if let Some(stream) = pending.take().and_then(PendingStream::finish) {
+                out.push(stream);
+            }
+            let id = rest.trim();
+            if !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()) {
+                pending = Some(PendingStream::new(id.to_string()));
+            }
+            continue;
+        }
+        let Some(stream) = pending.as_mut() else {
+            continue;
+        };
+        if let Some(value) = trimmed.strip_prefix("Mute:") {
+            stream.muted = value.trim() == "yes";
+        } else if let Some(value) = trimmed.strip_prefix("Corked:") {
+            stream.corked = value.trim() == "yes";
+        } else if trimmed.starts_with("Volume:") {
+            stream.percent = pactl_percent(line);
+        } else if trimmed.starts_with("application.name") {
+            stream.app_name = pactl_property_value(trimmed);
+        } else if trimmed.starts_with("media.name") {
+            stream.media_name = pactl_property_value(trimmed);
+        } else if trimmed.starts_with("node.name") && stream.node_name.is_empty() {
+            stream.node_name = pactl_property_value(trimmed);
+        }
+    }
+    if let Some(stream) = pending.and_then(PendingStream::finish) {
+        out.push(stream);
+    }
+    out
+}
+
+/// Application name used when a client reports none.
+pub const UNKNOWN_APP: &str = "Unknown application";
+
+/// One block being parsed from `pactl list sink-inputs`.
+struct PendingStream {
+    id: String,
+    app_name: String,
+    media_name: String,
+    node_name: String,
+    percent: u8,
+    muted: bool,
+    corked: bool,
+}
+
+impl PendingStream {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            app_name: String::new(),
+            media_name: String::new(),
+            node_name: String::new(),
+            percent: MAX_APP_PERCENT,
+            muted: false,
+            corked: false,
+        }
+    }
+
+    fn finish(self) -> Option<AppStream> {
+        let app_name = match (self.app_name.trim(), self.node_name.trim()) {
+            ("", "") => UNKNOWN_APP.to_string(),
+            ("", node) => node.to_string(),
+            (name, _) => name.to_string(),
+        };
+        Some(AppStream {
+            id: self.id,
+            app_name,
+            media_name: self.media_name,
+            percent: self.percent,
+            muted: self.muted,
+            corked: self.corked,
+        })
+    }
+}
+
+/// Reads the first `<n>%` value of a `pactl` line, clamped to the app range.
+fn pactl_percent(line: &str) -> u8 {
+    let Some(percent_at) = line.find('%') else {
+        return MAX_APP_PERCENT;
+    };
+    let head = line[..percent_at].trim_end();
+    let start = head
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_ascii_digit())
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    head[start..]
+        .parse::<u16>()
+        .map_or(MAX_APP_PERCENT, |value| {
+            value.min(u16::from(MAX_APP_PERCENT)) as u8
+        })
+}
+
+/// Reads `key = "value"` from a `pactl` property line.
+fn pactl_property_value(line: &str) -> String {
+    let Some((_, value)) = line.split_once('=') else {
+        return String::new();
+    };
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(value);
+    value.trim().to_string()
+}
+
+/// Groups streams by application, one row per application.
+///
+/// Two players stay two rows even when they share a media title; one player
+/// with several streams stays one row whose writes cover every stream index.
+/// The grouping key is case-insensitive and ignores the stream index, so a
+/// restarted stream lands on the same row under a new index.
+#[must_use]
+pub fn group_streams(streams: &[AppStream]) -> Vec<AppVolume> {
+    let mut groups: Vec<AppVolume> = Vec::new();
+    for stream in streams {
+        let name = if stream.app_name.trim().is_empty() {
+            UNKNOWN_APP
+        } else {
+            stream.app_name.trim()
+        };
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.app_name.eq_ignore_ascii_case(name))
+        {
+            group.stream_ids.push(stream.id.clone());
+            group.streams += 1;
+            group.playing += usize::from(!stream.corked);
+            group.percent = group.percent.max(stream.percent);
+            group.muted &= stream.muted;
+            if !stream.media_name.is_empty() {
+                group.detail = stream.media_name.clone();
+            }
+            continue;
+        }
+        groups.push(AppVolume {
+            app_name: name.to_string(),
+            stream_ids: vec![stream.id.clone()],
+            percent: stream.percent,
+            muted: stream.muted,
+            playing: usize::from(!stream.corked),
+            streams: 1,
+            detail: stream.media_name.clone(),
+        });
+    }
+    for group in &mut groups {
+        if group.streams == 1 && group.detail.is_empty() {
+            group.detail = "1 stream".to_string();
+        } else if group.streams > 1 {
+            group.detail = format!("{} streams", group.streams);
+        }
+    }
+    groups
+}
+
+/// Whether the Pulse fallback can query per-application streams.
+#[must_use]
+pub fn app_streams_available() -> bool {
+    !mock() && tool_available("pactl")
+}
+
+/// Command that lists every playback stream, or `None` when unavailable.
+#[must_use]
+pub fn list_app_streams_command() -> Option<Command> {
+    if !app_streams_available() {
+        return None;
+    }
+    Some(Command::new("pactl", ["list", "sink-inputs"]))
+}
+
+/// Command that sets one stream's volume to `percent`.
+///
+/// Only a numeric sink-input index is accepted: the id reaches `pactl` as an
+/// argument, and a name or an empty string must never become a command.
+#[must_use]
+pub fn set_app_volume_command(id: &str, percent: u8) -> Option<Command> {
+    if mock() || !valid_stream_id(id) {
+        return None;
+    }
+    let percent = percent.min(MAX_APP_PERCENT);
+    Some(Command::new(
+        "pactl",
+        [
+            "set-sink-input-volume".to_string(),
+            id.to_string(),
+            format!("{percent}%"),
+        ],
+    ))
+}
+
+/// Command that sets one stream's mute state to `muted`.
+///
+/// Sends the desired state (`1`/`0`) rather than a toggle, matching the master
+/// sink contract, so a stale read cannot invert the application's mute.
+#[must_use]
+pub fn set_app_mute_command(id: &str, muted: bool) -> Option<Command> {
+    if mock() || !valid_stream_id(id) {
+        return None;
+    }
+    Some(Command::new(
+        "pactl",
+        [
+            "set-sink-input-mute".to_string(),
+            id.to_string(),
+            if muted { "1" } else { "0" }.to_string(),
+        ],
+    ))
+}
+
+/// Whether `id` is a numeric sink-input index.
+fn valid_stream_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// The application mixer: one row per playing application.
+///
+/// This is the shared model every surface mirrors: the panel Audio popover, the
+/// fullscreen Island (which opens that same popover), and Settings → Audio.
+/// A host read replaces the whole set; a restart changes stream indices but
+/// keeps the application row, and an external mixer change is adopted because
+/// the host read is the only truth.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppMixer {
+    rows: Vec<AppVolume>,
+}
+
+impl AppMixer {
+    /// Builds an empty mixer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current application rows, in host report order.
+    #[must_use]
+    pub fn rows(&self) -> &[AppVolume] {
+        &self.rows
+    }
+
+    /// Whether any application is playing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Replaces the rows from one stream snapshot.
+    ///
+    /// Returns `true` only when something visible changed, so a poll that
+    /// reports identical data never repaints or notifies a listener.
+    pub fn replace_streams(&mut self, streams: &[AppStream]) -> bool {
+        self.replace_rows(group_streams(streams))
+    }
+
+    /// Replaces the rows with an already grouped set.
+    pub fn replace_rows(&mut self, rows: Vec<AppVolume>) -> bool {
+        if self.rows == rows {
+            return false;
+        }
+        self.rows = rows;
+        true
+    }
+
+    /// Finds one application's row by exact name.
+    #[must_use]
+    pub fn find(&self, app_name: &str) -> Option<&AppVolume> {
+        self.rows.iter().find(|row| row.app_name == app_name)
+    }
+
+    /// Finds one application's row, ignoring ASCII case.
+    #[must_use]
+    pub fn find_ignoring_case(&self, app_name: &str) -> Option<&AppVolume> {
+        self.rows
+            .iter()
+            .find(|row| row.app_name.eq_ignore_ascii_case(app_name))
+    }
+
+    /// Every stream index of one application, or an empty list when gone.
+    #[must_use]
+    pub fn stream_ids(&self, app_name: &str) -> Vec<String> {
+        self.find(app_name)
+            .map(|row| row.stream_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Drops every row when the host stops reporting streams.
+    pub fn clear(&mut self) -> bool {
+        self.replace_rows(Vec::new())
     }
 }
 
@@ -678,6 +1069,40 @@ pub fn mock_input_volume() -> WpctlVolume {
         volume: 0.80,
         muted: false,
     }
+}
+
+/// Sample application rows for a mocked or tool-less page: two applications,
+/// one of them with two streams, so grouping and multi-stream writes are
+/// visible in a mock run.
+#[must_use]
+pub fn mock_app_streams() -> Vec<AppVolume> {
+    let streams = vec![
+        AppStream {
+            id: "900".to_string(),
+            app_name: "Prism Player".to_string(),
+            media_name: "Episode 1".to_string(),
+            percent: 72,
+            muted: false,
+            corked: false,
+        },
+        AppStream {
+            id: "901".to_string(),
+            app_name: "Orbit Radio".to_string(),
+            media_name: "Live stream".to_string(),
+            percent: 45,
+            muted: false,
+            corked: false,
+        },
+        AppStream {
+            id: "902".to_string(),
+            app_name: "Orbit Radio".to_string(),
+            media_name: "Live stream".to_string(),
+            percent: 45,
+            muted: false,
+            corked: false,
+        },
+    ];
+    group_streams(&streams)
 }
 
 #[cfg(test)]
@@ -1011,5 +1436,223 @@ PipeWire 'pipewire-0' [1.0.5, user@host, cookie:1234]
         assert_eq!(mock_volume().percent(), 55);
         assert_eq!(mock_input_volume().percent(), 80);
         assert!(mock_input_volume().percent() <= MAX_SOURCE_PERCENT);
+    }
+
+    fn stream_block(id: &str, app: &str, media: &str, percent: u8, muted: bool) -> String {
+        format!(
+            "Sink Input #{id}\n\
+             \tMute: {}\n\
+             \tVolume: front-left: 65536 / {percent}% / 0.00 dB,   front-right: 65536 / {percent}% / 0.00 dB\n\
+             \tCorked: no\n\
+             \tProperties:\n\
+             \t\tapplication.name = \"{app}\"\n\
+             \t\tmedia.name = \"{media}\"\n\n",
+            if muted { "yes" } else { "no" }
+        )
+    }
+
+    #[test]
+    fn filters_offer_only_virtual_source_outputs() {
+        let text = "Audio\n ├─ Sources:\n │  64. USB mic [vol: 0.55]\n ├─ Filters:\n │  89. delima.voice.input [Stream/Input/Audio]\n │ * 90. delima.voice [Audio/Source]\n └─ Streams:";
+        let inputs = parse_wpctl_status_sources(text);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[1].name, "DELIMA Voice");
+        assert_eq!(inputs[1].id, "90");
+        assert!(inputs[1].is_default);
+    }
+
+    #[test]
+    fn rapid_drags_keep_the_latest_value_for_each_app() {
+        let mut writes = VolumeWrites::default();
+        assert!(writes.submit("game", 20));
+        assert!(!writes.submit("game", 40));
+        assert_eq!(writes.take("game"), Some(40));
+        assert!(writes.submit("call", 80));
+        assert!(!writes.submit("game", 120));
+        assert!(writes.pending("game"));
+        assert_eq!(writes.take("game"), Some(100));
+        assert!(!writes.pending("game"));
+        assert_eq!(writes.take("call"), Some(80));
+    }
+
+    #[test]
+    fn two_apps_playing_at_once_stay_two_rows() {
+        let text = format!(
+            "{}{}",
+            stream_block("1654", "Prism Player", "Episode 1", 100, false),
+            stream_block("1660", "Orbit Radio", "Live", 70, false)
+        );
+        let rows = group_streams(&parse_pactl_streams(&text));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].app_name, "Prism Player");
+        assert_eq!(rows[0].percent, 100);
+        assert_eq!(rows[0].playing, 1);
+        assert_eq!(rows[1].app_name, "Orbit Radio");
+        assert_eq!(rows[1].percent, 70);
+        assert!(!rows[0].muted && !rows[1].muted);
+    }
+
+    #[test]
+    fn one_app_with_multiple_streams_is_one_row_covering_every_index() {
+        let text = format!(
+            "{}{}{}",
+            stream_block("200", "Firefox", "YouTube tab", 80, false),
+            stream_block("201", "Firefox", "Background tab", 40, false),
+            stream_block("202", "Firefox", "Third tab", 100, true)
+        );
+        let rows = group_streams(&parse_pactl_streams(&text));
+        assert_eq!(rows.len(), 1, "streams of one app collapse to one row");
+        let firefox = &rows[0];
+        assert_eq!(firefox.stream_ids, ["200", "201", "202"]);
+        assert_eq!(firefox.streams, 3);
+        assert_eq!(firefox.playing, 3);
+        // The loudest stream is the row level; the row is only muted when
+        // every stream is muted.
+        assert_eq!(firefox.percent, 100);
+        assert!(!firefox.muted);
+        assert_eq!(firefox.detail, "3 streams");
+    }
+
+    #[test]
+    fn a_restarted_stream_keeps_the_same_application_row() {
+        let before = group_streams(&parse_pactl_streams(&stream_block(
+            "301", "Prism Player", "Episode 1", 65, false,
+        )));
+        // A restart ends the old sink-input and creates a new index; the app
+        // name is the identity, so the row survives the index change.
+        let after = group_streams(&parse_pactl_streams(&stream_block(
+            "407", "prism player", "Episode 1", 65, false,
+        )));
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].app_name, "prism player");
+        assert_eq!(after[0].stream_ids, ["407"]);
+        assert!(!after[0].stream_ids.contains(&"301".to_string()));
+    }
+
+    #[test]
+    fn an_external_mixer_change_is_reflected_by_the_next_parse() {
+        let original = group_streams(&parse_pactl_streams(&stream_block(
+            "500",
+            "Orbit Radio",
+            "Live",
+            100,
+            false,
+        )));
+        assert_eq!(original[0].percent, 100);
+        // `pactl set-sink-input-volume 500 35%` outside DELIMA: the host now
+        // reports 35%, and the parser shows the host value, not a cached one.
+        let mixed = group_streams(&parse_pactl_streams(&stream_block(
+            "500",
+            "Orbit Radio",
+            "Live",
+            35,
+            false,
+        )));
+        assert_eq!(mixed[0].percent, 35);
+        // The same read also carries an external mute.
+        let muted = group_streams(&parse_pactl_streams(&stream_block(
+            "500",
+            "Orbit Radio",
+            "Live",
+            35,
+            true,
+        )));
+        assert!(muted[0].muted);
+    }
+
+    #[test]
+    fn a_stream_without_a_client_name_falls_back_to_its_node_name() {
+        let text = "\
+Sink Input #42
+\tMute: no
+\tVolume: mono: 65536 / 100% / 0.00 dB
+\tCorked: no
+\tProperties:
+\t\tnode.name = \"pw-play\"
+\t\tmedia.name = \"tone\"
+";
+        let streams = parse_pactl_streams(text);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].app_name, "pw-play");
+        assert_eq!(group_streams(&streams)[0].app_name, "pw-play");
+
+        let anonymous = "\
+Sink Input #43
+\tMute: no
+\tVolume: mono: 32768 / 50% / 0.00 dB
+\tCorked: no
+\tProperties:
+";
+        let streams = parse_pactl_streams(anonymous);
+        assert_eq!(streams[0].app_name, UNKNOWN_APP);
+        assert_eq!(streams[0].percent, 50);
+    }
+
+    #[test]
+    fn app_stream_commands_are_scoped_to_the_index_and_send_the_desired_mute() {
+        assert_eq!(
+            set_app_volume_command("1654", 42).map(|command| command.display()),
+            Some("pactl set-sink-input-volume 1654 42%".to_string())
+        );
+        assert_eq!(
+            set_app_mute_command("1654", true).map(|command| command.display()),
+            Some("pactl set-sink-input-mute 1654 1".to_string())
+        );
+        assert_eq!(
+            set_app_mute_command("1654", false).map(|command| command.display()),
+            Some("pactl set-sink-input-mute 1654 0".to_string())
+        );
+        // A node name or an empty id never becomes an argument.
+        assert_eq!(set_app_volume_command("pw-play", 50), None);
+        assert_eq!(set_app_volume_command("", 50), None);
+        assert_eq!(set_app_mute_command("../62", true), None);
+    }
+
+    #[test]
+    fn application_percent_stays_in_the_prototype_range() {
+        let over = stream_block("600", "Loud", "Boost", 140, false);
+        let streams = parse_pactl_streams(&over);
+        assert_eq!(streams[0].percent, MAX_APP_PERCENT);
+        let command = set_app_volume_command("600", 140).expect("command");
+        assert_eq!(command.args[2], std::ffi::OsString::from("100%"));
+    }
+
+    #[test]
+    fn the_mock_fixture_has_two_apps_and_a_multi_stream_app() {
+        let rows = mock_app_streams();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.streams > 1));
+        assert!(rows.iter().all(|row| row.percent <= MAX_APP_PERCENT));
+    }
+
+    #[test]
+    fn the_mixer_notifies_only_when_a_row_visibly_changed() {
+        let mut mixer = AppMixer::new();
+        let first = parse_pactl_streams(&format!(
+            "{}{}",
+            stream_block("700", "Prism Player", "Episode 1", 60, false),
+            stream_block("701", "Orbit Radio", "Live", 80, false)
+        ));
+        assert!(mixer.replace_streams(&first));
+        assert_eq!(mixer.rows().len(), 2);
+        // An identical poll must not repaint: it is the common case while
+        // audio plays and nothing changed.
+        assert!(!mixer.replace_streams(&first));
+        // A level changed by an external mixer does repaint.
+        let changed = parse_pactl_streams(&stream_block(
+            "700",
+            "Prism Player",
+            "Episode 1",
+            25,
+            false,
+        ));
+        assert!(mixer.replace_streams(&changed));
+        assert_eq!(mixer.rows().len(), 1);
+        assert_eq!(mixer.find("Prism Player").map(|row| row.percent), Some(25));
+        assert!(mixer.find("Orbit Radio").is_none());
+        assert!(mixer.clear());
+        assert!(mixer.is_empty());
+        assert!(!mixer.clear());
     }
 }

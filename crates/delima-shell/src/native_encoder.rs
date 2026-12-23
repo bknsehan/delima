@@ -157,9 +157,11 @@ pub fn build_native_pipeline_description(config: &NativePipelineConfig) -> Resul
     )
     .ok_or_else(|| format!("unsupported DRM fourcc {:#x}", config.fourcc))?;
     let output = gst_quote(&config.output.to_string_lossy());
+    // Keep conversion, encoding and mux I/O from serializing one another.
+    // Only queue converted surfaces and encoded packets, never capture leases.
     let mut description = format!(
         "appsrc name=viewsrc format=time is-live=true do-timestamp=false caps=\"{caps}\" \
-         ! vapostproc name=post ! vah264enc ! h264parse \
+         ! vapostproc name=post ! queue max-size-buffers=2 ! vah264enc ! queue max-size-buffers=4 ! h264parse \
          ! video/x-h264,stream-format=avc,alignment=au \
          ! mp4mux name=mux ! filesink location={output}"
     );
@@ -168,17 +170,17 @@ pub fn build_native_pipeline_description(config: &NativePipelineConfig) -> Resul
             let system = gst_quote(system);
             let mic = gst_quote(mic);
             description.push_str(&format!(
-                " audiomixer name=amix ! avenc_aac bitrate={AUDIO_BITRATE} ! queue ! mux.audio_0 \
-                 pulsesrc device={system} ! audioconvert ! audioresample \
+                " audiomixer name=amix sink_0::volume=0.5 sink_1::volume=0.5 ! avenc_aac bitrate={AUDIO_BITRATE} ! queue ! mux.audio_0 \
+                 pulsesrc device={system} client-name=DELIMA-Desktop ! audioconvert ! audioresample \
                  ! audio/x-raw,rate={AUDIO_RATE},format=F32LE,channels={AUDIO_CHANNELS} ! amix. \
-                 pulsesrc device={mic} ! audioconvert ! audioresample \
+                 pulsesrc device={mic} client-name=DELIMA-Recorder ! audioconvert ! audioresample \
                  ! audio/x-raw,rate={AUDIO_RATE},format=F32LE,channels={AUDIO_CHANNELS} ! amix."
             ));
         }
         (Some(source), None) | (None, Some(source)) => {
             let source = gst_quote(source);
             description.push_str(&format!(
-                " pulsesrc device={source} ! audioconvert ! audioresample \
+                " pulsesrc device={source} client-name=DELIMA-Recorder ! audioconvert ! audioresample \
                  ! audio/x-raw,rate={AUDIO_RATE},format=F32LE,channels={AUDIO_CHANNELS} \
                  ! avenc_aac bitrate={AUDIO_BITRATE} ! queue ! mux.audio_0"
             ));
@@ -320,6 +322,7 @@ pub fn probe_hardware_encoder_with(
     for element in [
         "appsrc",
         "vapostproc",
+        "queue",
         "vah264enc",
         "h264parse",
         "mp4mux",
@@ -373,6 +376,13 @@ pub fn probe_hardware_encoder(
             delima_gst_ffi::probe_pipeline(description, Duration::from_secs(3))
         },
     )
+}
+
+/// The same monotonic clock drives real and repeated frames. If encoding
+/// falls behind, advance the timestamp without queuing a burst of stale frames.
+fn due_slot(elapsed: Duration, interval_ns: u64, next: u64) -> Option<u64> {
+    let slot = elapsed.as_nanos() as u64 / interval_ns;
+    (slot >= next).then_some(slot)
 }
 
 fn push_frame(
@@ -471,8 +481,7 @@ fn run_native_recording_inner(
     let mut encoder = GstEncoder::start(&description, "viewsrc", "post", &caps)?;
 
     let interval_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
-    let interval = Duration::from_nanos(interval_ns);
-    let mut frame_index = 0_u64;
+    let mut next_slot = 1_u64;
     let mut leases: HashMap<u64, FrameLease> = HashMap::new();
 
     let startup_deadline = Instant::now() + Duration::from_secs(5);
@@ -499,8 +508,8 @@ fn run_native_recording_inner(
         encoder.abort();
         return Err(error);
     }
-    let first_pts = frame_index * interval_ns;
-    frame_index += 1;
+    let clock = Instant::now();
+    let first_pts = 0;
     if let Err(error) = push_frame(&mut encoder, &mut leases, &first, first_pts, interval_ns) {
         encoder.abort();
         return Err(error);
@@ -513,8 +522,7 @@ fn run_native_recording_inner(
         encoder.abort();
         return Err(error);
     }
-    let mut last = Some(first);
-    let mut next_repeat = Instant::now() + interval;
+    let mut last = first;
     if ready
         .send(Ok(NativeRecordingInfo { width, height, fps }))
         .is_err()
@@ -534,39 +542,26 @@ fn run_native_recording_inner(
         if let Err(error) = encoder.poll_error() {
             break Err(error);
         }
-        let mut new_frame = false;
-        match transport.next_frame(Duration::from_millis(2)) {
+        let deadline = Duration::from_nanos(next_slot * interval_ns);
+        let wait = deadline.saturating_sub(clock.elapsed());
+        match transport.next_frame(wait) {
             Ok(Some(frame)) => {
                 if let Err(error) = validate_frame_descriptor(&frame, width, height, fourcc) {
                     break Err(error);
                 }
-                last = Some(frame.clone());
-                let pts = frame_index * interval_ns;
-                frame_index += 1;
-                if let Err(error) = push_frame(&mut encoder, &mut leases, &frame, pts, interval_ns)
-                {
-                    break Err(error);
-                }
-                next_repeat = Instant::now() + interval;
-                new_frame = true;
+                last = frame;
             }
             Ok(None) => {}
             Err(error) => break Err(error),
         }
-        if !new_frame
-            && Instant::now() >= next_repeat
+        let Some(slot) = due_slot(clock.elapsed(), interval_ns, next_slot) else {
+            continue;
+        };
+        next_slot = slot + 1;
+        if encoder.queue_buffers() <= 2
+            && let Err(error) = push_frame(&mut encoder, &mut leases, &last, slot * interval_ns, interval_ns)
         {
-            if let Some(frame) = last.as_ref()
-                && encoder.queue_buffers() <= 2
-            {
-                let pts = frame_index * interval_ns;
-                frame_index += 1;
-                if let Err(error) = push_frame(&mut encoder, &mut leases, frame, pts, interval_ns)
-                {
-                    break Err(error);
-                }
-            }
-            next_repeat = Instant::now() + interval;
+            break Err(error);
         }
     };
 
@@ -605,6 +600,17 @@ fn run_native_recording_inner(
 mod tests {
     use super::*;
     use crate::recorder::RecordTarget;
+
+    #[test]
+    fn late_damage_does_not_duplicate_a_repeat_or_shift_the_timeline() {
+        let tick = 1_000_000_000 / 60;
+        let at = |n| Duration::from_nanos(n);
+        assert_eq!(due_slot(at(tick), tick, 1), Some(1));
+        assert_eq!(due_slot(at(tick + 400_000), tick, 2), None);
+        assert_eq!(due_slot(at(2 * tick), tick, 2), Some(2));
+        assert_eq!(due_slot(at(8 * tick + 1), tick, 3), Some(8));
+        assert_eq!(due_slot(at(8 * tick + 2), tick, 9), None);
+    }
 
     fn recording_options(encoder: EncoderPreference, audio: AudioMode) -> RecordingOptions {
         RecordingOptions {
@@ -663,7 +669,8 @@ mod tests {
         let description = build_native_pipeline_description(&base_config()).unwrap();
         assert!(description.contains("appsrc name=viewsrc"));
         assert!(description.contains("format=time is-live=true"));
-        assert!(description.contains("vapostproc name=post"));
+        assert!(description.contains("vapostproc name=post ! queue max-size-buffers=2"));
+        assert!(description.contains("vah264enc ! queue max-size-buffers=4"));
         assert!(description.contains("vah264enc"));
         assert!(description.contains("h264parse"));
         assert!(description.contains("mp4mux name=mux"));
@@ -696,7 +703,7 @@ mod tests {
         both.mic_audio = Some("alsa_input.mic \"1\"".to_string());
         let description = build_native_pipeline_description(&both).unwrap();
         assert_eq!(description.matches("pulsesrc device=").count(), 2);
-        assert!(description.contains("audiomixer name=amix"));
+        assert!(description.contains("audiomixer name=amix sink_0::volume=0.5 sink_1::volume=0.5"));
         assert!(description.contains("pulsesrc device=\"alsa_input.mic \\\"1\\\"\""));
         assert!(description.contains("amix."));
         assert!(description.contains("mux.audio_0"));

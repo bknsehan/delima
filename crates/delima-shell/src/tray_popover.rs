@@ -64,6 +64,12 @@ pub struct TrayPopover {
     /// Re-reads the default sink's state before the Audio page is shown, so
     /// opening it never acts on a stale mute flag.
     audio_refresh: Rc<dyn Fn()>,
+    /// Starts and stops the Audio page's application poll.
+    ///
+    /// The poll only exists while the Audio page is the visible one: a hidden
+    /// popover costs zero subprocesses, and an external mixer change still
+    /// arrives as soon as the page is opened.
+    audio_poll: Rc<AudioPoll>,
     calendar_refresh: Rc<dyn Fn()>,
     /// Starts/stops the Calendar page's one-second clock.
     ///
@@ -110,7 +116,7 @@ impl TrayPopover {
             build_bluetooth_page(quick.clone(), runtime.clone(), on_settings.clone());
         let (wifi_page, wifi_refresh) =
             build_wifi_page(quick.clone(), runtime.clone(), on_settings.clone());
-        let (audio_page, audio_refresh) =
+        let (audio_page, audio_refresh, audio_poll) =
             build_audio_page(quick.clone(), runtime.clone(), on_settings, on_cue);
         let (power_page, power_refresh) = build_power_page(quick, runtime);
         let (clipboard_page_widget, clipboard_refresh, clipboard_page) =
@@ -133,6 +139,7 @@ impl TrayPopover {
             bluetooth_refresh,
             wifi_refresh,
             audio_refresh,
+            audio_poll,
             calendar_refresh,
             calendar_clock,
             clipboard_refresh,
@@ -194,18 +201,24 @@ impl TrayPopover {
         } else {
             self.calendar_clock.stop();
         }
+        if name == PAGE_AUDIO {
+            self.audio_poll.start();
+        } else {
+            self.audio_poll.stop();
+        }
         if self.stack.visible_child_name().as_deref() != Some(name) {
             self.stack.set_visible_child_name(name);
         }
         self.root.queue_resize();
     }
 
-    /// Stops the Calendar clock when the whole popover closes.
+    /// Stops the Calendar clock and the Audio poll when the popover closes.
     ///
     /// Called on every close path (Escape, scrim click, page switch away), so a
-    /// hidden Calendar page never keeps a one-second timer alive.
+    /// hidden page never keeps a timer or a subprocess alive.
     pub fn suspend(&self) {
         self.calendar_clock.stop();
+        self.audio_poll.stop();
     }
 
     /// Switches the Calendar clock between 12-hour (`false`) and 24-hour (`true`)
@@ -500,7 +513,7 @@ fn build_wifi_page(
 ) -> (GtkBox, Rc<dyn Fn()>) {
     let page = GtkBox::new(Orientation::Vertical, 10);
     page.add_css_class("tupai-tray-page");
-    page.set_size_request(330, -1);
+    page.set_size_request(PICKER_WIDTH, PICKER_HEIGHT);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
     header.append(&Image::from_icon_name("network-wireless-symbolic"));
@@ -515,6 +528,9 @@ fn build_wifi_page(
 
     let status = label("", Some("tupai-caption"));
     status.set_wrap(true);
+    status.set_lines(2);
+    status.set_max_width_chars(42);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_xalign(0.0);
     let list = GtkBox::new(Orientation::Vertical, 4);
     list.add_css_class("tupai-quick-section");
@@ -673,6 +689,7 @@ fn build_wifi_page(
                 live_backend,
             );
             status.set_label(&summary);
+            status.set_tooltip_text(Some(&summary));
 
             // Rebuild when any row detail or the scanning placeholder changes.
             let mut rendered = rendered.borrow_mut();
@@ -718,7 +735,11 @@ fn build_wifi_page(
 
     page.append(&header);
     page.append(&status);
-    page.append(&list);
+    let networks = gtk::ScrolledWindow::new();
+    networks.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    networks.set_vexpand(true);
+    networks.set_child(Some(&list));
+    page.append(&networks);
     page.append(&settings_btn);
     (page, wifi_refresh)
 }
@@ -1056,12 +1077,240 @@ fn fallback_rows() -> Vec<WifiRow> {
 // Audio Page
 // ---------------------------------------------------------------------------
 
+/// Native application mixer subscription with a timer only on Pulse fallback.
+pub struct AudioPoll {
+    timer: RefCell<Option<gtk::glib::SourceId>>,
+    runtime: Rc<Runtime>,
+}
+
+impl AudioPoll {
+    fn new(runtime: Rc<Runtime>) -> Rc<Self> {
+        Rc::new(Self {
+            timer: RefCell::new(None),
+            runtime,
+        })
+    }
+
+    pub fn start(self: &Rc<Self>) {
+        if self.running() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.runtime.watch_apps(move || {
+            if let Some(poll) = weak.upgrade() {
+                poll.start_fallback();
+            }
+        });
+    }
+
+    fn start_fallback(self: &Rc<Self>) {
+        self.runtime.refresh_apps();
+        let weak = Rc::downgrade(self);
+        let id = gtk::glib::timeout_add_seconds_local(1, move || {
+            let Some(poll) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            poll.runtime.refresh_apps();
+            gtk::glib::ControlFlow::Continue
+        });
+        *self.timer.borrow_mut() = Some(id);
+    }
+
+    /// Disconnect when hidden.
+    pub fn stop(&self) {
+        self.runtime.stop_apps();
+        if let Some(source) = self.timer.borrow_mut().take() {
+            source.remove();
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.runtime.watching_apps() || self.timer.borrow().is_some()
+    }
+}
+
+impl Drop for AudioPoll {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Live row widgets of the per-application mixer.
+///
+/// One row per application, kept across host reads so a re-read updates the
+/// existing slider instead of replacing it under an active drag.
+type AppRows = Rc<RefCell<Vec<AppRow>>>;
+
+/// One application's slider, mute button and labels.
+struct AppRow {
+    app_name: String,
+    card: GtkBox,
+    percent: Label,
+    scale: Scale,
+    mute_icon: Image,
+    detail: Label,
+    /// Set while a host read writes into the widgets, so the write-back
+    /// handlers ignore the echo instead of sending it straight back.
+    syncing: Rc<Cell<bool>>,
+    /// Current mute state, owned by the row so the button stays a toggle
+    /// without re-reading the model on every click.
+    muted: Rc<Cell<bool>>,
+    /// When the slider was last moved by a person.
+    ///
+    /// A one-second poll can land mid-drag with the host's pre-write level; for
+    /// a short window after a real edit the row keeps the person's value instead
+    /// of yanking the knob out from under the gesture.
+    edited: Rc<Cell<Option<std::time::Instant>>>,
+}
+
+impl AppRow {
+    /// Builds one row and its write-back handlers.
+    ///
+    /// The callbacks are supplied by the page, so the row itself stays free of
+    /// the backend and is unit-testable with plain counters.
+    fn new(
+        row: &delima_system::audio::AppVolume,
+        list: &GtkBox,
+        on_volume: Rc<dyn Fn(&str, u8)>,
+        on_mute: Rc<dyn Fn(&str, bool)>,
+    ) -> Self {
+        let card = GtkBox::new(Orientation::Vertical, 2);
+        card.add_css_class("tupai-app-volume-row");
+
+        let title_line = GtkBox::new(Orientation::Horizontal, 6);
+        let name = label(&row.app_name, None);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title_line.append(&name);
+        let percent = label("", Some("tupai-caption"));
+        title_line.append(&percent);
+
+        let mute = Button::new();
+        mute.add_css_class("tupai-flat");
+        let mute_icon = Image::from_icon_name("audio-volume-high-symbolic");
+        mute.set_child(Some(&mute_icon));
+        title_line.append(&mute);
+
+        let scale = Scale::with_range(
+            Orientation::Horizontal,
+            0.0,
+            f64::from(delima_system::audio::MAX_APP_PERCENT),
+            1.0,
+        );
+        scale.set_hexpand(true);
+        scale.set_draw_value(false);
+        scale.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{} volume",
+            row.app_name
+        ))]);
+
+        let detail = label("", Some("tupai-caption"));
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+        card.append(&title_line);
+        card.append(&scale);
+        card.append(&detail);
+        list.append(&card);
+
+        let syncing = Rc::new(Cell::new(false));
+        let muted = Rc::new(Cell::new(false));
+        let edited = Rc::new(Cell::new(None::<std::time::Instant>));
+        {
+            let app_name = row.app_name.clone();
+            let percent_label = percent.clone();
+            let syncing = syncing.clone();
+            let edited = edited.clone();
+            scale.connect_value_changed(move |scale| {
+                if syncing.get() {
+                    return;
+                }
+                let level = scale.value().round().clamp(0.0, 100.0) as u8;
+                percent_label.set_label(&format!("{level}%"));
+                edited.set(Some(std::time::Instant::now()));
+                on_volume(&app_name, level);
+            });
+        }
+        {
+            let app_name = row.app_name.clone();
+            let syncing = syncing.clone();
+            let muted = muted.clone();
+            let mute_icon = mute_icon.clone();
+            mute.connect_clicked(move |_| {
+                if syncing.get() {
+                    return;
+                }
+                let next = !muted.get();
+                muted.set(next);
+                apply_app_mute_visual(&mute_icon, &format!("Mute {app_name}"), next);
+                on_mute(&app_name, next);
+            });
+        }
+
+        let this = Self {
+            app_name: row.app_name.clone(),
+            card,
+            percent,
+            scale,
+            mute_icon,
+            detail,
+            syncing,
+            muted,
+            edited,
+        };
+        this.update(row);
+        this
+    }
+
+    /// Writes a host row into the widgets without echoing it back.
+    fn update(&self, row: &delima_system::audio::AppVolume) {
+        self.syncing.set(true);
+        let recently_edited = self
+            .edited
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(600));
+        // A native notification may be the final event. Only suppress stale
+        // reads on the polling fallback, where another read is guaranteed.
+        if !recently_edited || row.stream_ids.iter().any(|id| id.starts_with("pw:")) {
+            self.percent.set_label(&format!("{}%", row.percent));
+            if (self.scale.value() - f64::from(row.percent)).abs() >= 0.5 {
+                self.scale.set_value(f64::from(row.percent));
+            }
+        }
+        self.muted.set(row.muted);
+        apply_app_mute_visual(
+            &self.mute_icon,
+            &format!("Mute {}", row.app_name),
+            row.muted,
+        );
+        self.detail.set_label(&row.detail);
+        self.detail.set_visible(!row.detail.is_empty());
+        self.syncing.set(false);
+    }
+}
+
+/// Updates a mute button's icon and accessible label for `muted`.
+fn apply_app_mute_visual(icon: &Image, label: &str, muted: bool) {
+    icon.set_icon_name(Some(if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }));
+    if let Some(button) = icon.parent().and_then(|parent| parent.downcast::<Button>().ok()) {
+        button.set_tooltip_text(Some(if muted {
+            "Unmute this application"
+        } else {
+            "Mute this application"
+        }));
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+    }
+}
+
 fn build_audio_page(
     quick: QuickState,
     runtime: Rc<Runtime>,
     on_open_settings: SettingsSlot,
     on_cue: CueSlot,
-) -> (GtkBox, Rc<dyn Fn()>) {
+) -> (GtkBox, Rc<dyn Fn()>, Rc<AudioPoll>) {
     let page = GtkBox::new(Orientation::Vertical, 10);
     page.add_css_class("tupai-tray-page");
     page.set_size_request(320, -1);
@@ -1096,6 +1345,19 @@ fn build_audio_page(
 
     let devices = GtkBox::new(Orientation::Vertical, 4);
     devices.add_css_class("tupai-quick-section");
+
+    // Applications: one row per playing application, relative to the
+    // output level. Streams are read back from the host, so an external
+    // mixer change or a restarted stream lands in the same list.
+    let apps_section = GtkBox::new(Orientation::Vertical, 4);
+    apps_section.add_css_class("tupai-quick-section");
+    let apps_header = label("Applications", Some("tupai-caption"));
+    apps_header.set_halign(Align::Start);
+    apps_section.append(&apps_header);
+    let apps_list = GtkBox::new(Orientation::Vertical, 2);
+    apps_section.append(&apps_list);
+    let apps_status = label("", Some("tupai-caption"));
+    apps_section.append(&apps_status);
 
     let out_header = label("Output Device", Some("tupai-caption"));
     out_header.set_halign(Align::Start);
@@ -1200,6 +1462,94 @@ fn build_audio_page(
     render_outputs(&outputs);
     render_inputs(&inputs);
 
+    // One row per application: a slider and a mute button scoped to that app's
+    // streams, never to the master sink.
+    //
+    // Rows are reconciled by application name instead of rebuilt: the host
+    // re-reads after every write, and replacing the slider under a drag would
+    // cancel it and strand the percentage mid-gesture.
+    let app_rows: AppRows = Rc::new(RefCell::new(Vec::new()));
+    let apps_placeholder = label(
+        if runtime.watching_apps()
+            || crate::backends::audio::app_streams_available()
+            || crate::backends::mock_backends()
+        {
+            "No application is playing."
+        } else {
+            "Waiting for audio streams…"
+        },
+        Some("tupai-caption"),
+    );
+    apps_list.append(&apps_placeholder);
+    let render_apps = {
+        let apps_list = apps_list.clone();
+        let apps_status = apps_status.clone();
+        let apps_placeholder = apps_placeholder.clone();
+        let app_rows = app_rows.clone();
+        let on_volume = {
+            let runtime = runtime.clone();
+            Rc::new(move |app_name: &str, level: u8| {
+                runtime.set_app_volume(app_name, level);
+            }) as Rc<dyn Fn(&str, u8)>
+        };
+        let on_mute = {
+            let runtime = runtime.clone();
+            Rc::new(move |app_name: &str, muted: bool| {
+                runtime.set_app_mute(app_name, muted);
+            }) as Rc<dyn Fn(&str, bool)>
+        };
+        move |rows: &[delima_system::audio::AppVolume]| {
+            let mut widgets = app_rows.borrow_mut();
+            // Drop rows whose application stopped producing audio.
+            widgets.retain(|widget| {
+                if rows
+                    .iter()
+                    .any(|row| row.app_name.eq_ignore_ascii_case(&widget.app_name))
+                {
+                    return true;
+                }
+                apps_list.remove(&widget.card);
+                false
+            });
+            apps_status.set_label(if rows.is_empty() {
+                ""
+            } else {
+                "100% follows the output volume."
+            });
+            apps_placeholder.set_visible(rows.is_empty());
+            for row in rows {
+                if let Some(widget) = widgets
+                    .iter_mut()
+                    .find(|widget| widget.app_name.eq_ignore_ascii_case(&row.app_name))
+                {
+                    widget.update(row);
+                    continue;
+                }
+                widgets.push(AppRow::new(
+                    row,
+                    &apps_list,
+                    on_volume.clone(),
+                    on_mute.clone(),
+                ));
+            }
+            // Keep the visual order equal to the host's report order.
+            let mut previous: Option<gtk::Widget> = None;
+            for widget in widgets.iter() {
+                apps_list.reorder_child_after(&widget.card, previous.as_ref());
+                previous = Some(widget.card.clone().upcast());
+            }
+        }
+    };
+
+    let last_apps = Rc::new(RefCell::new(Vec::new()));
+    {
+        let applied: Rc<RefCell<Vec<delima_system::audio::AppVolume>>> = last_apps.clone();
+        let render_apps = render_apps.clone();
+        let app_rows = crate::backends::audio::app_rows(&quick);
+        *applied.borrow_mut() = app_rows.clone();
+        render_apps(&app_rows);
+    }
+
     let syncing = Rc::new(Cell::new(false));
     {
         let quick = quick.clone();
@@ -1236,8 +1586,10 @@ fn build_audio_page(
         let scale = scale.clone();
         let render_outputs = render_outputs.clone();
         let render_inputs = render_inputs.clone();
+        let render_apps = render_apps.clone();
         let last_outputs = last_outputs.clone();
         let last_inputs = last_inputs.clone();
+        let last_apps = last_apps.clone();
         move |quick: &QuickState| {
             syncing.set(true);
             let muted = quick.is_muted();
@@ -1268,6 +1620,15 @@ fn build_audio_page(
                 *last_inputs.borrow_mut() = inputs.clone();
                 render_inputs(&inputs);
             }
+            // Application rows are compared by value, so a host read that only
+            // repeats the current playback never tears down the sliders under
+            // a drag. A mocked run keeps the sample rows; a live host with no
+            // playback streams clears them.
+            let apps = crate::backends::audio::app_rows(quick);
+            if *last_apps.borrow() != apps {
+                *last_apps.borrow_mut() = apps.clone();
+                render_apps(&apps);
+            }
             syncing.set(false);
         }
     };
@@ -1288,13 +1649,15 @@ fn build_audio_page(
 
     page.append(&header);
     page.append(&slider_row);
+    page.append(&apps_section);
     page.append(&devices);
     page.append(&settings_btn);
+    let poll = AudioPoll::new(runtime.clone());
     let refresh: Rc<dyn Fn()> = {
         let runtime = runtime.clone();
         Rc::new(move || runtime.refresh_audio())
     };
-    (page, refresh)
+    (page, refresh, poll)
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,10 +1801,10 @@ fn build_power_page(quick: QuickState, runtime: Rc<Runtime>) -> (GtkBox, Rc<dyn 
 // Clipboard History Page
 // ---------------------------------------------------------------------------
 
-/// Fixed width of the two-tab clipboard picker.
-const CLIPBOARD_PANEL_WIDTH: i32 = 360;
-/// Fixed height of the two-tab clipboard picker. The list scrolls inside it.
-const CLIPBOARD_PANEL_HEIGHT: i32 = 420;
+/// Shared width for Wi-Fi and clipboard pickers.
+const PICKER_WIDTH: i32 = 360;
+/// Both pickers scroll internally while the header stays visible.
+const PICKER_HEIGHT: i32 = 420;
 
 /// Which durable/session list a row belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1498,7 +1861,7 @@ fn build_clipboard_page(
 ) -> (GtkBox, Rc<dyn Fn()>, Rc<ClipboardPage>) {
     let page_widget = GtkBox::new(Orientation::Vertical, 8);
     page_widget.add_css_class("tupai-tray-page");
-    page_widget.set_size_request(CLIPBOARD_PANEL_WIDTH, CLIPBOARD_PANEL_HEIGHT);
+    page_widget.set_size_request(PICKER_WIDTH, PICKER_HEIGHT);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
     header.append(&Image::from_icon_name("edit-paste-symbolic"));
@@ -2207,6 +2570,110 @@ mod tests {
         assert!(!clock.running());
     }
 
+    /// The one-second poll exists only between start and stop.
+    ///
+    /// An Audio page left polling while hidden would spawn `pactl` every second
+    /// for a popover nobody can see.
+    #[gtk::test]
+    fn the_audio_poll_runs_only_while_the_page_is_up() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let quick = QuickState::new();
+        let runtime = Runtime::new(quick);
+        let poll = AudioPoll::new(runtime);
+        assert!(!poll.running(), "construction installs no timer");
+        poll.start();
+        assert!(poll.running());
+        poll.start();
+        assert!(poll.running(), "a repeated start adds no second timer");
+        poll.stop();
+        assert!(!poll.running());
+        poll.stop();
+        assert!(!poll.running(), "stopping twice is a no-op");
+    }
+
+    /// Every text a widget subtree shows, in tree order.
+    fn texts(widget: &gtk::Widget) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_texts(widget, &mut out);
+        out
+    }
+
+    fn collect_texts(widget: &gtk::Widget, out: &mut Vec<String>) {
+        if let Some(label) = widget.downcast_ref::<Label>() {
+            out.push(label.label().to_string());
+        }
+        if let Some(button) = widget.downcast_ref::<Button>()
+            && let Some(text) = button.label()
+        {
+            out.push(text.to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            collect_texts(&current, out);
+            child = current.next_sibling();
+        }
+    }
+
+    #[gtk::test]
+    fn the_audio_page_shows_one_row_per_playing_application() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let quick = QuickState::new();
+        quick.set_apps(delima_system::audio::mock_app_streams());
+        let runtime = Runtime::new(quick.clone());
+        let (page, _refresh, _poll) = build_audio_page(
+            quick.clone(),
+            runtime,
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        );
+        let shown = texts(page.upcast_ref());
+        assert!(
+            shown.iter().any(|text| text == "Applications"),
+            "Applications section missing: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("Prism Player")),
+            "first app missing: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("Orbit Radio")),
+            "second app missing: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("2 streams")),
+            "multi-stream app must say so: {shown:?}"
+        );
+        // The master volume control is still there and separate.
+        assert!(shown.iter().any(|text| text.contains("Output Device")));
+    }
+
+    #[gtk::test]
+    fn a_stopped_application_disappears_from_the_audio_page() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let quick = QuickState::new();
+        quick.set_apps(delima_system::audio::mock_app_streams());
+        let runtime = Runtime::new(quick.clone());
+        let (page, _refresh, _poll) =
+            build_audio_page(quick.clone(), runtime, Rc::new(|_| {}), Rc::new(|_| {}));
+        // Dropping one app from the shared state re-renders the section; the
+        // remaining row stays, proving rows are reconciled rather than rebuilt
+        // from scratch.
+        let only_orbit: Vec<_> = delima_system::audio::mock_app_streams()
+            .into_iter()
+            .filter(|row| row.app_name == "Orbit Radio")
+            .collect();
+        quick.set_apps(only_orbit);
+        let shown = texts(page.upcast_ref());
+        assert!(
+            shown.iter().any(|text| text.contains("Orbit Radio")),
+            "the remaining app must stay: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|text| text.contains("Prism Player")),
+            "a stopped app must leave the list: {shown:?}"
+        );
+    }
+
     #[test]
     fn calendar_clock_lines_show_seconds_and_a_full_date() {
         // Sunday, December 13, 2026, 18:39:42 UTC.
@@ -2228,6 +2695,45 @@ mod tests {
 
         let (time_12, _) = clock_lines_for(&dt, false);
         assert_eq!(time_12, "6:05:09 AM");
+    }
+
+    #[gtk::test]
+    fn wifi_picker_scrolls_without_changing_size() {
+        let _lock = crate::gtk_test_lock::lock();
+        let quick = QuickState::new();
+        quick.set_wifi(true);
+        let runtime = Runtime::new(quick.clone());
+        let (page, _) = build_wifi_page(quick.clone(), runtime, Rc::new(|_| {}));
+        let scroll = page
+            .last_child()
+            .unwrap()
+            .prev_sibling()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let window = gtk::Window::new();
+        window.set_child(Some(&page));
+        window.present();
+        gtk::test_widget_wait_for_draw(&page);
+        pump_ui(25);
+        let size = (page.width(), page.height());
+        let template = fallback_rows().remove(0);
+        quick.set_wifi_networks(
+            (0..35)
+                .map(|index| {
+                    let mut row = template.clone();
+                    row.ssid = format!("Long wireless network name {index:02}");
+                    row
+                })
+                .collect(),
+        );
+        pump_ui(50);
+        assert_eq!(size, (page.width(), page.height()));
+        assert!(scroll.vadjustment().upper() > scroll.vadjustment().page_size());
+        quick.set_wifi(false);
+        pump_ui(30);
+        assert_eq!(size, (page.width(), page.height()));
+        window.close();
     }
 
     #[test]
@@ -2388,8 +2894,8 @@ mod tests {
             .map(|entry| entry.id)
             .collect();
         let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
-        assert_eq!(page_widget.width_request(), CLIPBOARD_PANEL_WIDTH);
-        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        assert_eq!(page_widget.width_request(), PICKER_WIDTH);
+        assert_eq!(page_widget.height_request(), PICKER_HEIGHT);
 
         let window = gtk::Window::new();
         window.set_child(Some(&page_widget));
@@ -2419,7 +2925,7 @@ mod tests {
         // Switching tabs keeps the fixed outer size and hides Clear on Saved.
         page.stack.set_visible_child_name("saved");
         pump_ui(20);
-        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        assert_eq!(page_widget.height_request(), PICKER_HEIGHT);
         assert!(page.clear.opacity() < 0.01);
         assert!(!page.clear.is_sensitive());
         assert_eq!(row_count(&page.saved.list), 1);
@@ -2524,7 +3030,7 @@ mod tests {
             store.borrow_mut().record(&format!("row {index}"), index);
         }
         let (page_widget, _refresh, page) = build_clipboard_page(store.clone(), |_| {});
-        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        assert_eq!(page_widget.height_request(), PICKER_HEIGHT);
         let window = gtk::Window::new();
         window.set_child(Some(&page_widget));
         window.present();
@@ -2534,7 +3040,7 @@ mod tests {
         let scroller = scroller_for(page.history.list.upcast_ref()).expect("history scroller");
         let adjustment = scroller.vadjustment();
         assert!(adjustment.upper() > adjustment.page_size(), "list overflows");
-        assert_eq!(page_widget.height_request(), CLIPBOARD_PANEL_HEIGHT);
+        assert_eq!(page_widget.height_request(), PICKER_HEIGHT);
         window.close();
     }
 

@@ -1,16 +1,14 @@
-//! Pure, display-free Linux system probes shared by `delima-shell` and
-//! `delima-settings`.
+//! Display-free system backends shared by DELIMA Shell and Settings.
 //!
-//! Nothing here links a toolkit or spawns a process: every parser takes text or
-//! a sysfs root and returns plain data, and every mutation is described as a
-//! [`Command`] the caller runs through its own event loop. That keeps the shell
-//! off the GTK main thread and lets the settings app and the shell agree on
-//! exactly one interpretation of `wpctl`, `nmcli`, `powerprofilesctl`,
-//! `brightnessctl` and MPRIS metadata.
+//! Most tools use command builders and pure parsers. The optional native
+//! audio backend owns its PipeWire loop on a dedicated thread.
 
 pub mod audio;
+#[cfg(feature = "native-audio")]
+pub mod playback;
 pub mod backlight;
 pub mod bluetooth;
+pub mod microphone;
 pub mod mpris;
 pub mod network;
 pub mod notifications;

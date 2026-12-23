@@ -1,21 +1,22 @@
 //! Audio page: output and input devices, volume, mute and the output test.
 //!
-//! Every host read and write goes through [`delima_system::audio`]; this module
-//! only decides when to run a command and how to show its result. Commands run
-//! through GLib subprocesses on the main loop, so a slow or absent audio server
-//! never freezes the window, and a mocked or tool-less host falls back to the
-//! static fixtures instead of an empty page.
+//! The application mixer subscribes to PipeWire while visible. Devices and
+//! the Pulse fallback use asynchronous GLib subprocesses.
 
-use std::cell::Cell;
+mod advanced;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use delima_system::audio::{
-    self, AudioSource, AudioTool, WpctlDeviceDetail, parse_default_name, parse_pactl_devices,
-    parse_pactl_mute, parse_pactl_sources, parse_pactl_volume, parse_wpctl_status_device_details,
-    parse_wpctl_status_sources, parse_wpctl_volume,
+    self, AppMixer, AudioSource, AudioTool, WpctlDeviceDetail, parse_default_name,
+    parse_pactl_devices, parse_pactl_mute, parse_pactl_sources, parse_pactl_streams,
+    parse_pactl_volume, parse_wpctl_status_device_details, parse_wpctl_status_sources,
+    parse_wpctl_volume,
 };
 use gtk::prelude::*;
-use gtk::{Align, Box as GtkBox, Button, Orientation, Scale};
+use gtk::{Align, Box as GtkBox, Button, Image, Orientation, Scale};
 use tupai::{TupaiCard, TupaiSwitch, style};
 
 use crate::ui::{card, heading, label, padded, row};
@@ -41,8 +42,12 @@ pub(crate) fn build() -> GtkBox {
     let backend = Backend::detect();
     let output = OutputCard::new(&backend);
     let input = InputCard::new(&backend);
+    advanced::attach(&input);
+    // Native per-app mixing does not require either device command.
+    let apps = ApplicationsCard::new(!delima_system::mock());
     page.append(banner(&backend).widget());
     page.append(output.card.widget());
+    page.append(apps.card.widget());
     page.append(input.card.widget());
 
     let refresh = Button::with_label("Refresh");
@@ -54,14 +59,19 @@ pub(crate) fn build() -> GtkBox {
     {
         let output = output.clone();
         let input = input.clone();
+        let apps = apps.clone();
         refresh.connect_clicked(move |_| {
             output.refresh();
             input.refresh();
+            apps.refresh();
         });
     }
     page.append(&refresh);
     output.refresh();
     input.refresh();
+    if !apps.live {
+        apps.refresh();
+    }
     page
 }
 
@@ -83,7 +93,7 @@ impl Backend {
                 Self::Fixture("Mocked run: no audio command is sent to the host.")
             }
             _ => Self::Fixture(
-                "Neither wpctl nor pactl is installed, so this page shows sample devices.",
+                "Neither wpctl nor pactl is installed, so the device controls show sample devices.",
             ),
         }
     }
@@ -810,6 +820,503 @@ impl InputCard {
     }
 }
 
+#[derive(Default)]
+struct AppMuteQueue {
+    in_flight: bool,
+    pending: Option<bool>,
+}
+
+/// Applications card: one volume and mute control per playing application.
+///
+/// This reads and writes the same `pactl` sink inputs the shell's Audio page
+/// uses, so the settings window and the desktop surfaces always describe the
+/// same playback. Master output volume stays separate and is never touched by
+/// an application write.
+#[derive(Clone)]
+struct ApplicationsCard {
+    card: TupaiCard,
+    live: bool,
+    list: GtkBox,
+    status: gtk::Label,
+    rows: Rc<RefCell<Vec<AppRow>>>,
+    /// Per-application throttled volume writes so dragging one app never
+    /// cancels another app's pending write.
+    pending: Rc<RefCell<audio::VolumeWrites>>,
+    /// Monotonic token for `pactl list sink-inputs` reads so a slow response
+    /// cannot overwrite rows from a newer read.
+    refresh_gen: Rc<Cell<u64>>,
+    /// Per-application serialized mute queue so rapid clicks never race.
+    mute_queue: Rc<RefCell<HashMap<String, AppMuteQueue>>>,
+    playback: Rc<RefCell<Option<Rc<delima_system::playback::Playback>>>>,
+    /// Timer used only when the native connection is unavailable.
+    poll: Rc<RefCell<Option<gtk::glib::SourceId>>>,
+}
+
+/// One application's settings widgets.
+struct AppRow {
+    app_name: String,
+    card: GtkBox,
+    percent: gtk::Label,
+    scale: Scale,
+    mute_icon: Image,
+    detail: gtk::Label,
+    /// Stream indices the row writes to; replaced by every host read so a
+    /// restarted stream is controlled under its new index.
+    ids: Rc<RefCell<Vec<String>>>,
+    muted: Rc<Cell<bool>>,
+    /// Set while a host read writes into the widgets, so the write-back
+    /// handlers ignore the echo instead of sending it straight back.
+    syncing: Rc<Cell<bool>>,
+    /// When the slider was last moved by a person.
+    ///
+    /// The card polls the host once a second; a poll can land mid-drag with the
+    /// pre-write level, so for a short window after a real edit the row keeps
+    /// the person's value instead of yanking the knob out from under it.
+    edited: Rc<Cell<Option<std::time::Instant>>>,
+}
+
+impl AppRow {
+    /// Builds one row and its write-back handlers.
+    fn new(
+        row: &delima_system::audio::AppVolume,
+        list: &GtkBox,
+        live: bool,
+        on_volume: Rc<dyn Fn(&str, &[String], u8)>,
+        on_mute: Rc<dyn Fn(&str, &[String], bool)>,
+    ) -> Self {
+        let card = GtkBox::new(Orientation::Vertical, 2);
+        let title_line = crate::ui::row(6);
+        title_line.set_halign(Align::Fill);
+        let name = label(&row.app_name, None);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title_line.append(&name);
+        let percent = label("", Some("tupai-caption"));
+        title_line.append(&percent);
+
+        let mute = Button::new();
+        mute.add_css_class(style::SECONDARY);
+        let mute_icon = Image::from_icon_name("audio-volume-high-symbolic");
+        mute.set_child(Some(&mute_icon));
+        title_line.append(&mute);
+
+        let scale = Scale::with_range(
+            Orientation::Horizontal,
+            0.0,
+            f64::from(audio::MAX_APP_PERCENT),
+            VOLUME_STEP,
+        );
+        scale.set_hexpand(true);
+        scale.set_draw_value(false);
+        scale.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{} volume",
+            row.app_name
+        ))]);
+
+        let detail = label("", Some("tupai-caption"));
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+        card.append(&title_line);
+        card.append(&scale);
+        card.append(&detail);
+        list.append(&card);
+
+        let syncing = Rc::new(Cell::new(false));
+        let muted = Rc::new(Cell::new(row.muted));
+        let edited = Rc::new(Cell::new(None::<std::time::Instant>));
+        let ids = Rc::new(RefCell::new(row.stream_ids.clone()));
+        {
+            let syncing = syncing.clone();
+            let ids = ids.clone();
+            let percent_label = percent.clone();
+            let app_name = row.app_name.clone();
+            let on_volume = on_volume.clone();
+            let edited = edited.clone();
+            scale.connect_value_changed(move |scale| {
+                if syncing.get() || !live {
+                    return;
+                }
+                let level = scale.value().round().clamp(0.0, 100.0) as u8;
+                percent_label.set_label(&format!("{level}%"));
+                edited.set(Some(std::time::Instant::now()));
+                on_volume(&app_name, &ids.borrow(), level);
+            });
+        }
+        {
+            let syncing = syncing.clone();
+            let ids = ids.clone();
+            let mute_icon = mute_icon.clone();
+            let on_mute = on_mute.clone();
+            let app_name = row.app_name.clone();
+            let muted = muted.clone();
+            mute.connect_clicked(move |_| {
+                if syncing.get() || !live {
+                    return;
+                }
+                let next = !muted.get();
+                muted.set(next);
+                apply_mute_visual(&mute_icon, &app_name, next);
+                on_mute(&app_name, &ids.borrow(), next);
+            });
+        }
+
+        let this = Self {
+            app_name: row.app_name.clone(),
+            card,
+            percent,
+            scale,
+            mute_icon,
+            detail,
+            ids,
+            muted,
+            syncing,
+            edited,
+        };
+        this.update(row);
+        this
+    }
+
+    /// Writes a host row into the widgets without echoing it back.
+    fn update(&self, row: &delima_system::audio::AppVolume) {
+        self.syncing.set(true);
+        let recently_edited = self
+            .edited
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(600));
+        // A native notification may be the final event. Only suppress stale
+        // reads on the polling fallback, where another read is guaranteed.
+        if !recently_edited || row.stream_ids.iter().any(|id| id.starts_with("pw:")) {
+            self.percent.set_label(&format!("{}%", row.percent));
+            if (self.scale.value() - f64::from(row.percent)).abs() >= 0.5 {
+                self.scale.set_value(f64::from(row.percent));
+            }
+        }
+        self.muted.set(row.muted);
+        apply_mute_visual(&self.mute_icon, &row.app_name, row.muted);
+        self.detail.set_label(&row.detail);
+        self.detail.set_visible(!row.detail.is_empty());
+        *self.ids.borrow_mut() = row.stream_ids.clone();
+        self.syncing.set(false);
+    }
+}
+
+impl ApplicationsCard {
+    /// Mock runs keep the mixer read-only and never open PipeWire.
+    fn new(live: bool) -> Self {
+        let card = card(
+            "Applications",
+            Some(
+                "Each percentage is relative to its output. At 100% the app follows the output volume. Muting the output silences every app on it.",
+            ),
+        );
+        let list = GtkBox::new(Orientation::Vertical, 6);
+        card.add(&list);
+        let status = label("", Some("tupai-caption"));
+        card.add(&status);
+
+        let page = Self {
+            card,
+            live,
+            list: list.clone(),
+            status,
+            rows: Rc::new(RefCell::new(Vec::new())),
+            pending: Default::default(),
+            refresh_gen: Rc::new(Cell::new(0)),
+            mute_queue: Rc::new(RefCell::new(HashMap::new())),
+            poll: Rc::new(RefCell::new(None)),
+            playback: Default::default(),
+        };
+        page.connect_mixer();
+        if !live {
+            // Nothing here can reach a host, so nothing accepts input; the
+            // banner above the cards says why.
+            list.set_sensitive(false);
+        }
+        page
+    }
+
+    fn connect_mixer(&self) {
+        let page = self.clone();
+        self.list.connect_map(move |_| {
+            if !page.live || page.playback.borrow().is_some() {
+                return;
+            }
+            page.refresh_gen.set(page.refresh_gen.get().wrapping_add(1));
+            let (client, updates) = delima_system::playback::Playback::connect();
+            let client = Rc::new(client);
+            let active = Rc::downgrade(&client);
+            page.playback.replace(Some(client));
+            let page = page.clone();
+            gtk::glib::spawn_future_local(async move {
+                while let Ok(streams) = updates.recv().await {
+                    if active.upgrade().is_none() {
+                        return;
+                    }
+                    page.render(&audio::group_streams(&streams));
+                    page.status.set_label(if streams.is_empty() {
+                        "No application is playing."
+                    } else {
+                        "Connected to PipeWire"
+                    });
+                }
+                if active.upgrade().is_some() {
+                    page.playback.borrow_mut().take();
+                    page.start_fallback();
+                }
+            });
+        });
+        let page = self.clone();
+        self.list.connect_unmap(move |_| {
+            page.playback.borrow_mut().take();
+            page.refresh_gen.set(page.refresh_gen.get().wrapping_add(1));
+            if let Some(source) = page.poll.borrow_mut().take() {
+                source.remove();
+            }
+        });
+    }
+
+    fn start_fallback(&self) {
+        self.render(&[]);
+        self.refresh();
+        if audio::app_streams_available() {
+            let page = self.clone();
+            let source = gtk::glib::timeout_add_seconds_local(1, move || {
+                page.refresh();
+                gtk::glib::ControlFlow::Continue
+            });
+            self.poll.replace(Some(source));
+        }
+    }
+
+    /// Re-reads every playback stream and reconciles the rows in place.
+    fn refresh(&self) {
+        if !self.live {
+            self.render(&audio::mock_app_streams());
+            self.status
+                .set_label("Sample applications; no command is sent to the host.");
+            return;
+        }
+        if self.playback.borrow().is_some() {
+            return;
+        }
+        let Some(command) = audio::list_app_streams_command() else {
+            self.status
+                .set_label("Per-application volume is unavailable on this host.");
+            return;
+        };
+        let seq = self.refresh_gen.get().wrapping_add(1);
+        self.refresh_gen.set(seq);
+        let page = self.clone();
+        gtk::glib::spawn_future_local(async move {
+            match run_capture(command).await {
+                Ok(text) => {
+                    if page.refresh_gen.get() != seq {
+                        return;
+                    }
+                    let streams = parse_pactl_streams(&text);
+                    let mut mixer = AppMixer::new();
+                    mixer.replace_streams(&streams);
+                    let rows = mixer.rows().to_vec();
+                    page.render(&rows);
+                    page.status.set_label(if rows.is_empty() {
+                        "No application is playing."
+                    } else {
+                        "Read from the live audio session; an external mixer change is adopted."
+                    });
+                }
+                Err(message) => {
+                    if page.refresh_gen.get() != seq {
+                        return;
+                    }
+                    page.status
+                        .set_label(&format!("Could not list applications: {message}"));
+                }
+            }
+        });
+    }
+
+    /// Reconciles rows by application name, keeping an active drag intact.
+    fn render(&self, rows: &[delima_system::audio::AppVolume]) {
+        let mut widgets = self.rows.borrow_mut();
+        widgets.retain(|widget| {
+            if rows
+                .iter()
+                .any(|row| row.app_name.eq_ignore_ascii_case(&widget.app_name))
+            {
+                return true;
+            }
+            self.list.remove(&widget.card);
+            false
+        });
+        let on_volume = {
+            let page = self.clone();
+            Rc::new(move |app: &str, _ids: &[String], level: u8| {
+                page.schedule_volume(app.to_string(), level);
+            }) as Rc<dyn Fn(&str, &[String], u8)>
+        };
+        let on_mute = {
+            let page = self.clone();
+            Rc::new(move |app: &str, _ids: &[String], muted: bool| {
+                page.schedule_mute(app.to_string(), muted);
+            }) as Rc<dyn Fn(&str, &[String], bool)>
+        };
+        for row in rows {
+            if let Some(widget) = widgets
+                .iter_mut()
+                .find(|widget| widget.app_name.eq_ignore_ascii_case(&row.app_name))
+            {
+                widget.update(row);
+                continue;
+            }
+            widgets.push(AppRow::new(
+                row,
+                &self.list,
+                self.live,
+                on_volume.clone(),
+                on_mute.clone(),
+            ));
+        }
+        let mut previous: Option<gtk::Widget> = None;
+        for widget in widgets.iter() {
+            self.list
+                .reorder_child_after(&widget.card, previous.as_ref());
+            previous = Some(widget.card.clone().upcast());
+        }
+    }
+
+    /// Current stream indices for `app_name`, read from the live row list.
+    fn current_ids(&self, app_name: &str) -> Vec<String> {
+        self.rows
+            .borrow()
+            .iter()
+            .find(|widget| widget.app_name.eq_ignore_ascii_case(app_name))
+            .map(|widget| widget.ids.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// Resolve live stream IDs for every write, including after a restart.
+    fn schedule_volume(&self, app_name: String, level: u8) {
+        if let Some(client) = self.playback.borrow().as_ref() {
+            client.volume(&app_name, level);
+            return;
+        }
+        let key = app_name.to_ascii_lowercase();
+        if !self.pending.borrow_mut().submit(&key, level) {
+            return;
+        }
+        let page = self.clone();
+        gtk::glib::spawn_future_local(async move {
+            loop {
+                gtk::glib::timeout_future(audio::APP_WRITE_INTERVAL).await;
+                let Some(level) = page.pending.borrow_mut().take(&key) else {
+                    break;
+                };
+                if page.live {
+                    set_streams_volume(&page.current_ids(&app_name), level).await;
+                }
+                if !page.pending.borrow_mut().pending(&key) {
+                    page.refresh();
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Serializes mute writes per application so rapid clicks always end on the
+    /// latest requested state without racing subprocesses.
+    fn schedule_mute(&self, app_name: String, muted: bool) {
+        if let Some(client) = self.playback.borrow().as_ref() {
+            client.mute(&app_name, muted);
+            return;
+        }
+        let key = app_name.to_ascii_lowercase();
+        let start = {
+            let mut map = self.mute_queue.borrow_mut();
+            let entry = map.entry(key.clone()).or_default();
+            if entry.in_flight {
+                entry.pending = Some(muted);
+                false
+            } else {
+                entry.in_flight = true;
+                entry.pending = None;
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let page = self.clone();
+        gtk::glib::spawn_future_local(async move {
+            let mut desired = muted;
+            loop {
+                let ids = page.current_ids(&app_name);
+                if !ids.is_empty() {
+                    set_streams_mute(&ids, desired).await;
+                }
+                let next = {
+                    let mut map = page.mute_queue.borrow_mut();
+                    if let Some(entry) = map.get_mut(&key) {
+                        if let Some(queued) = entry.pending.take() {
+                            Some(queued)
+                        } else {
+                            map.remove(&key);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match next {
+                    Some(queued) => desired = queued,
+                    None => break,
+                }
+            }
+            page.refresh();
+        });
+    }
+}
+
+/// Applies `muted` to every stream index in `ids`.
+async fn set_streams_mute(ids: &[String], muted: bool) {
+    for id in ids {
+        if let Some(command) = audio::set_app_mute_command(id, muted)
+            && let Err(message) = run_quiet(command).await
+        {
+            eprintln!("delima-settings: application mute write failed: {message}");
+        }
+    }
+}
+
+/// Applies `percent` to every stream index in `ids`.
+async fn set_streams_volume(ids: &[String], percent: u8) {
+    for id in ids {
+        if let Some(command) = audio::set_app_volume_command(id, percent)
+            && let Err(message) = run_quiet(command).await
+        {
+            eprintln!("delima-settings: application volume write failed: {message}");
+        }
+    }
+}
+
+/// Updates a mute button's icon and accessible label for `muted`.
+fn apply_mute_visual(icon: &Image, app_name: &str, muted: bool) {
+    icon.set_icon_name(Some(if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }));
+    if let Some(button) = icon.parent().and_then(|parent| parent.downcast::<Button>().ok()) {
+        button.set_tooltip_text(Some(if muted {
+            "Unmute this application"
+        } else {
+            "Mute this application"
+        }));
+        button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Mute {app_name}"
+        ))]);
+    }
+}
+
 /// Turns `pactl list short sinks` into the same rows `wpctl` produces.
 fn pactl_sink_details(text: &str, default: Option<&str>) -> Vec<WpctlDeviceDetail> {
     parse_pactl_devices(text)
@@ -853,7 +1360,9 @@ async fn run_capture(command: delima_system::Command) -> Result<String, String> 
     let borrowed: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsString::as_os_str).collect();
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE;
     let label = command.display();
-    let subprocess = gio::Subprocess::newv(&borrowed, flags)
+    let launcher = gio::SubprocessLauncher::new(flags);
+    launcher.setenv("LC_ALL", "C.UTF-8", true);
+    let subprocess = launcher.spawn(&borrowed)
         .map_err(|error| format!("could not run {label}: {error}"))?;
     let (stdout, stderr) = subprocess
         .communicate_utf8_future(None)
@@ -889,7 +1398,9 @@ async fn run_quiet(command: delima_system::Command) -> Result<(), String> {
     let borrowed: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsString::as_os_str).collect();
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE;
     let label = command.display();
-    let subprocess = gio::Subprocess::newv(&borrowed, flags)
+    let launcher = gio::SubprocessLauncher::new(flags);
+    launcher.setenv("LC_ALL", "C.UTF-8", true);
+    let subprocess = launcher.spawn(&borrowed)
         .map_err(|error| format!("could not run {label}: {error}"))?;
     let (_, stderr) = subprocess
         .communicate_utf8_future(None)
@@ -989,6 +1500,139 @@ mod tests {
         assert_eq!(output.volume.value(), 55.0);
         output.adopt_volume(20);
         assert_eq!(output.applied.get(), Some(20));
+    }
+
+    #[gtk::test]
+    fn the_applications_card_shows_one_row_per_app_and_a_multi_stream_app() {
+        let card = ApplicationsCard::new(false);
+        card.refresh();
+        let shown = texts(card.card.widget().upcast_ref());
+        assert!(
+            shown.iter().any(|text| text.contains("Prism Player")),
+            "first app missing: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("Orbit Radio")),
+            "second app missing: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("2 streams")),
+            "multi-stream app must say so: {shown:?}"
+        );
+        assert!(
+            card.rows
+                .borrow()
+                .iter()
+                .any(|row| row.app_name == "Orbit Radio" && row.ids.borrow().len() == 2),
+            "the multi-stream row must write to both indices"
+        );
+        assert!(
+            card.rows
+                .borrow()
+                .iter()
+                .all(|row| !row.scale.is_sensitive()),
+            "a fixture host is read-only"
+        );
+    }
+
+    #[gtk::test]
+    fn a_repeat_read_keeps_the_same_widgets_and_adopts_an_external_change() {
+        let card = ApplicationsCard::new(false);
+        card.refresh();
+        let first: Vec<gtk::Widget> = card
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| row.scale.clone().upcast())
+            .collect();
+        assert_eq!(first.len(), 2);
+        // A second identical render must reuse the rows, so a host poll cannot
+        // replace a slider under a drag.
+        card.render(&audio::mock_app_streams());
+        let second: Vec<gtk::Widget> = card
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| row.scale.clone().upcast())
+            .collect();
+        assert_eq!(first, second, "rows must be reconciled, not rebuilt");
+        // An external mixer changed Prism Player to 20%; the next render
+        // shows the host value.
+        let mut rows = audio::mock_app_streams();
+        rows[0].percent = 20;
+        card.render(&rows);
+        let prism = card
+            .rows
+            .borrow()
+            .iter()
+            .find(|row| row.app_name == "Prism Player")
+            .map(|row| row.scale.value());
+        assert_eq!(prism, Some(20.0));
+    }
+
+    #[gtk::test]
+    fn an_application_row_writes_only_its_own_streams() {
+        let seen: Rc<RefCell<(Vec<String>, Vec<String>)>> = Rc::new(RefCell::new((
+            Vec::new(),
+            Vec::new(),
+        )));
+        let rows = audio::mock_app_streams();
+        let orbit = rows
+            .iter()
+            .find(|row| row.app_name == "Orbit Radio")
+            .expect("fixture row");
+        let list = GtkBox::new(Orientation::Vertical, 0);
+        let volume_seen = seen.clone();
+        let mute_seen = seen.clone();
+        let row = AppRow::new(
+            orbit,
+            &list,
+            true,
+            Rc::new(move |app: &str, ids: &[String], level: u8| {
+                let mut seen = volume_seen.borrow_mut();
+                seen.0.push(format!("{app} {level} {}", ids.join(",")));
+            }),
+            Rc::new(move |app: &str, ids: &[String], muted: bool| {
+                let mut seen = mute_seen.borrow_mut();
+                seen.1.push(format!("{app} {muted} {}", ids.join(",")));
+            }),
+        );
+        // A host write must not look like a user edit...
+        row.scale.set_value(30.0);
+        assert_eq!(seen.borrow().0, ["Orbit Radio 30 901,902"]);
+        // ...and the mute button writes both streams with the desired state.
+        row.mute_icon
+            .parent()
+            .and_then(|parent| parent.downcast::<Button>().ok())
+            .expect("mute button")
+            .emit_clicked();
+        assert_eq!(seen.borrow().1, ["Orbit Radio true 901,902"]);
+    }
+
+    #[gtk::test]
+    fn scheduling_a_second_app_does_not_cancel_the_first() {
+        let card = ApplicationsCard::new(false);
+        card.refresh();
+        card.schedule_volume("Prism Player".to_string(), 30);
+        card.schedule_volume("Orbit Radio".to_string(), 60);
+        assert_eq!(card.pending.borrow_mut().take("prism player"), Some(30));
+        assert_eq!(card.pending.borrow_mut().take("orbit radio"), Some(60));
+    }
+
+    #[gtk::test]
+    fn a_stopped_application_row_is_removed() {
+        let card = ApplicationsCard::new(false);
+        card.refresh();
+        assert_eq!(card.rows.borrow().len(), 2);
+        let only_orbit: Vec<_> = audio::mock_app_streams()
+            .into_iter()
+            .filter(|row| row.app_name == "Orbit Radio")
+            .collect();
+        card.render(&only_orbit);
+        assert_eq!(card.rows.borrow().len(), 1);
+        assert_eq!(card.rows.borrow()[0].app_name, "Orbit Radio");
+        card.render(&[]);
+        assert!(card.rows.borrow().is_empty());
     }
 
     #[test]

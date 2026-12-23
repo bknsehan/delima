@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::entry::{Entry, format_size};
-use crate::mounts::{Device, DeviceAliases, DeviceKind, Mount, Usage};
+use crate::mounts::{Device, DeviceAliases, Mount, Usage};
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
@@ -627,22 +627,7 @@ pub fn device_icon(filesystem: &str) -> &'static str {
     }
 }
 
-/// The symbolic icon for a device, honouring its Removable/Internal/Optical/
-/// Network classification.
-pub fn device_icon_for(kind: DeviceKind, filesystem: &str) -> &'static str {
-    match kind {
-        DeviceKind::Internal => "drive-harddisk-symbolic",
-        DeviceKind::Optical => "media-optical-symbolic",
-        DeviceKind::Network => "folder-remote-symbolic",
-        DeviceKind::Removable => match filesystem {
-            "iso9660" | "udf" => "media-optical-symbolic",
-            "vfat" | "exfat" | "ntfs" | "ntfs3" | "msdos" | "fuseblk" => {
-                "drive-harddisk-usb-symbolic"
-            }
-            _ => "drive-removable-media-symbolic",
-        },
-    }
-}
+pub use crate::mounts::device_icon_for;
 
 /// Builds one compact context-menu row with a right-aligned shortcut caption.
 pub fn context_item(label: &str, accel: Option<&str>) -> Button {
@@ -997,6 +982,7 @@ impl Default for StatusBar {
 
 #[cfg(test)]
 mod tests {
+    use crate::mounts::DeviceKind;
     use super::*;
 
     fn home() -> PathBuf {

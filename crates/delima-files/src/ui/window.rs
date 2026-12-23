@@ -47,14 +47,6 @@ type NameHandler = Rc<dyn Fn(&Rc<FilesWindow>, String)>;
 /// Live validation for a name prompt; `Err` is shown inline.
 type NameValidator = Rc<dyn Fn(&str) -> Result<(), String>>;
 
-/// Where the file list is copied from or moved to during a paste.
-#[derive(Clone, Debug)]
-struct Clipboard {
-    paths: Vec<PathBuf>,
-    /// True for Cut (move on paste), false for Copy.
-    cut: bool,
-}
-
 /// Everything a window owns.
 pub struct FilesWindow {
     window: TupaiWindow,
@@ -72,7 +64,6 @@ pub struct FilesWindow {
     generation: Rc<Cell<u64>>,
     /// Cancellation token of the in-flight load.
     cancel: RefCell<Cancel>,
-    clipboard: RefCell<Option<Clipboard>>,
     /// In-session undo stack for reversible renames and moves.
     undo: RefCell<ops::UndoStack>,
     /// Path that a pending `--select` should reveal once its folder loads.
@@ -161,7 +152,6 @@ impl FilesWindow {
             config_home,
             generation: Rc::new(Cell::new(0)),
             cancel: RefCell::new(Cancel::new()),
-            clipboard: RefCell::new(None),
             undo: RefCell::new(ops::UndoStack::new()),
             pending_select: Rc::new(RefCell::new(None)),
             monitor: RefCell::new(None),
@@ -962,16 +952,20 @@ impl FilesWindow {
         let groups = if selected.is_empty() {
             let weak = Rc::downgrade(self);
             let mut entries: MenuGroup = Vec::new();
-            let weak_paste = weak.clone();
-            entries.push((
-                "Paste".to_string(),
-                Some("Ctrl+V"),
-                Box::new(move || {
-                    if let Some(window) = weak_paste.upgrade() {
-                        window.paste();
-                    }
-                }),
-            ));
+            if gtk::gdk::Display::default()
+                .is_some_and(|display| offers_files(&display.clipboard().formats()))
+            {
+                let weak_paste = weak.clone();
+                entries.push((
+                    "Paste".to_string(),
+                    Some("Ctrl+V"),
+                    Box::new(move || {
+                        if let Some(window) = weak_paste.upgrade() {
+                            window.paste();
+                        }
+                    }),
+                ));
+            }
             let weak_new = weak.clone();
             entries.push((
                 "New Folder".to_string(),
@@ -1787,14 +1781,47 @@ impl FilesWindow {
         self.open_entry(entry);
     }
 
-    /// Opens one file with its default application, or with the Windows
-    /// compatibility manager for `.exe`/`.msi` files.
+    /// Check executable formats off the GTK thread, including on remote mounts.
     fn open_entry(self: &Rc<Self>, entry: &Entry) {
-        if entry.is_windows_installer() {
-            self.open_windows_async(&entry.path);
+        let windows = entry.is_windows_installer();
+        if !windows && !entry.executable {
+            self.open_path_async(&entry.path);
             return;
         }
-        self.open_path_async(&entry.path);
+        let weak = Rc::downgrade(self);
+        let path = entry.path.clone();
+        glib::spawn_future_local(async move {
+            let target = path.clone();
+            let check = gtk::gio::spawn_blocking(move || {
+                if windows {
+                    let probe = delima_system::win::probe();
+                    probe.has_wine() || probe.has_proton()
+                } else {
+                    crate::launch::is_native_program(&target)
+                }
+            })
+            .await;
+            let Some(window) = weak.upgrade() else { return };
+            match check {
+                Err(_) => window.toast("Could not check application", &path.display().to_string()),
+                Ok(false) if windows => window.show_warning(
+                    "Windows compatibility unavailable",
+                    "No Windows compatibility support is installed. Install Wine or Proton, then check Windows Applications in Settings.",
+                ),
+                Ok(false) => window.open_path_async(&path),
+                Ok(true) => {
+                    let title = if windows { "Run Windows application?" } else { "Run application?" };
+                    let body = format!("Run “{}”? Only run software you trust.", path.display());
+                    window.confirm(title, &body, "Run", move |window| {
+                        if windows {
+                            window.open_windows_async(&path);
+                        } else if let Err(error) = crate::launch::launch_native(&path) {
+                            window.toast("Could not run application", &error.to_string());
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// Launches a Windows application through `delima-win.desktop` (or the
@@ -2025,7 +2052,6 @@ impl FilesWindow {
                 self.toast("Could not copy", &error.to_string());
             }
         }
-        *self.clipboard.borrow_mut() = Some(Clipboard { paths, cut });
     }
 
     /// Copies the selected absolute path(s) to the clipboard as text.
@@ -2065,10 +2091,10 @@ impl FilesWindow {
         }
         // Middle-click paste reads PRIMARY, so publish the same text there.
         let primary_provider = build_provider(&payload);
-        let _ = display.primary_clipboard().set_content(Some(&primary_provider));
-        // Copy Path is text-only: drop any stale file clipboard so paste reads
-        // the system text paths as a copy instead of an older cut/copy.
-        *self.clipboard.borrow_mut() = None;
+        let _ = display
+            .primary_clipboard()
+            .set_content(Some(&primary_provider));
+
         if paths.len() == 1 {
             self.toast("Copied path", &payload.text);
         } else {
@@ -2076,22 +2102,13 @@ impl FilesWindow {
         }
     }
 
-    /// Pastes into the current folder.
-    ///
-    /// The system clipboard wins, so a copy in another window or in Nautilus
-    /// pastes here; the internal buffer is used when we own the clipboard or
-    /// the system one holds no files.
+    /// Always read the current offer, including copies from other Files windows.
     fn paste(self: &Rc<Self>) {
-        let internal = self.clipboard.borrow().clone();
         let Some(display) = gtk::gdk::Display::default() else {
-            self.paste_internal();
             return;
         };
         let system = display.clipboard();
-        if system.is_local() && internal.is_some() {
-            self.paste_internal();
-            return;
-        }
+        let destination = self.current_path();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let found = read_system_files(&system).await;
@@ -2099,27 +2116,10 @@ impl FilesWindow {
                 return;
             };
             match found {
-                Some((cut, paths)) => window.transfer(paths, cut),
-                None => window.paste_internal(),
+                Some((cut, paths)) => window.transfer_to(destination, paths, cut),
+                None => window.toast("Nothing to paste", "Copy files or folders first."),
             }
         });
-    }
-
-    /// Pastes the window's own copy buffer.
-    fn paste_internal(self: &Rc<Self>) {
-        let Some(clipboard) = self.clipboard.borrow().clone() else {
-            return;
-        };
-        let cut = clipboard.cut;
-        self.transfer(clipboard.paths, cut);
-        if cut {
-            *self.clipboard.borrow_mut() = None;
-        }
-    }
-
-    /// Runs a copy or move into the current folder.
-    fn transfer(self: &Rc<Self>, paths: Vec<PathBuf>, cut: bool) {
-        self.transfer_to(self.current_path(), paths, cut);
     }
 
     /// Runs a copy or move in the background and reloads on completion.
@@ -3418,6 +3418,12 @@ OPTIONS:
 "
 }
 
+fn offers_files(formats: &gtk::gdk::ContentFormats) -> bool {
+    formats.contain_mime_type("x-special/gnome-copied-files")
+        || formats.contain_mime_type("text/uri-list")
+        || formats.contains_type(gtk::gdk::FileList::static_type())
+}
+
 /// Reads copied files from the system clipboard as `(cut, paths)`.
 async fn read_system_files(clipboard: &gtk::gdk::Clipboard) -> Option<(bool, Vec<PathBuf>)> {
     let formats = clipboard.formats();
@@ -3755,6 +3761,105 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[gtk::test]
+    fn paste_menu_requires_a_file_offer() {
+        use gtk::gdk::ContentFormats;
+        assert!(!offers_files(&ContentFormats::new(&[
+            "text/plain",
+            "text/plain;charset=utf-8"
+        ])));
+        assert!(offers_files(&ContentFormats::new(&["text/uri-list"])));
+        assert!(offers_files(&ContentFormats::new(&[
+            "x-special/gnome-copied-files"
+        ])));
+        assert!(offers_files(&ContentFormats::for_type(
+            gtk::gdk::FileList::static_type()
+        )));
+    }
+
+    #[test]
+    fn native_program_requires_format_and_permission_and_runs_in_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("launch");
+        let path = scratch.path().join("Test app");
+        std::fs::write(&path, b"#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!crate::launch::is_native_program(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(crate::launch::is_native_program(&path));
+        crate::launch::launch_native(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !scratch.path().join("ran").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::write(&path, b"plain text").unwrap();
+        assert!(!crate::launch::is_native_program(&path));
+        assert!(crate::launch::is_native_program(
+            &std::env::current_exe().unwrap()
+        ));
+    }
+
+    #[gtk::test]
+    fn native_open_waits_for_run_and_honours_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let scratch = Scratch::new("confirm");
+        let path = scratch.path().join("test program");
+        let marker = scratch.path().join("ran");
+        std::fs::write(&path, b"#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.delima.DelimaFilesRunTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let window = FilesWindow::new(&app, scratch.path().to_path_buf());
+        window.present();
+        let timeout = Duration::from_secs(3);
+        assert!(pump_until(
+            || model_has_name(&window, "test program"),
+            timeout
+        ));
+        for action in ["Cancel", "Run"] {
+            window.activate_position(0);
+            let mut target = None;
+            assert!(pump_until(
+                || {
+                    for dialog in app.windows() {
+                        if dialog.transient_for().as_ref()
+                            != Some(window.window.window().upcast_ref())
+                            || !dialog.is_visible()
+                        {
+                            continue;
+                        }
+                        let mut children = vec![dialog.upcast::<gtk::Widget>()];
+                        while let Some(child) = children.pop() {
+                            if let Some(button) = child.downcast_ref::<Button>()
+                                && button.label().as_deref() == Some(action)
+                            {
+                                target = Some(button.clone());
+                                return true;
+                            }
+                            let mut next = child.first_child();
+                            while let Some(widget) = next {
+                                next = widget.next_sibling();
+                                children.push(widget);
+                            }
+                        }
+                    }
+                    false
+                },
+                timeout
+            ));
+            assert!(!marker.exists());
+            target.unwrap().emit_clicked();
+        }
+        assert!(pump_until(|| marker.exists(), timeout));
+        window.quit();
     }
 
     #[gtk::test]

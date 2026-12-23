@@ -20,7 +20,7 @@ pub mod entry;
 pub mod filemanager1;
 pub mod launch;
 pub mod loader;
-pub mod mounts;
+pub use tupai::mounts;
 pub mod ops;
 pub mod path;
 pub mod tabs;

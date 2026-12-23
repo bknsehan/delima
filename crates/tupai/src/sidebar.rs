@@ -192,6 +192,15 @@ impl TupaiSidebar {
         }
     }
 
+    pub(crate) fn remove_item(&self, item: &SidebarItem) {
+        self.nav.remove(item.widget());
+        self.items.borrow_mut().retain(|button| {
+            button
+                .upgrade()
+                .is_some_and(|button| &button != item.widget())
+        });
+    }
+
     /// Appends a widget to the footer area pinned to the bottom.
     pub fn add_footer(&self, widget: &impl IsA<gtk::Widget>) {
         self.footer.append(widget);

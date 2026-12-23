@@ -16,6 +16,7 @@ name = "delima-files"
 path = "src/main.rs"
 
 [dependencies]
+delima-system = { path = "../delima-system" }
 tupai = { path = "../tupai" }
 delima-ipc = { path = "../delima-ipc" }
 gtk.workspace = true

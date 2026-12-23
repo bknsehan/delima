@@ -1725,6 +1725,16 @@ window.delima-layer .tupai-side-panel {
   background-color: @cr_hover;
 }
 
+/* Per-application mixer row: a name/percentage line above its own slider. */
+.tupai-app-volume-row {
+  padding: 4px 2px;
+  border-radius: 6px;
+}
+
+.tupai-app-volume-row scale {
+  min-height: 18px;
+}
+
 .tupai-tray-list-row.tupai-tray-row-active {
   background-color: @cr_accent_soft;
   border-color: alpha(@cr_accent, 0.38);

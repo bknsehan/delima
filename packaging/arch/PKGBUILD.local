@@ -16,8 +16,8 @@ options=('!lto')
 url="https://github.com/bknsehan/delima"
 license=('MIT' 'Apache-2.0')
 provides=('cherry-desktop' 'org.freedesktop.secrets')
-conflicts=('cherry-desktop' 'gnome-keyring')
-replaces=('cherry-desktop')
+conflicts=('cherry-desktop' 'gnome-keyring' 'delima-library-preview')
+replaces=('cherry-desktop' 'delima-library-preview')
 depends=(
   'bash'
   'cairo'
@@ -32,6 +32,7 @@ depends=(
   'ttf-jetbrains-mono'
   'gtk4'
   'gtk4-layer-shell'
+  'wayland'
   'mesa'
   'libinput'
   'libxkbcommon'
@@ -41,12 +42,19 @@ depends=(
   'gst-plugins-base'
   'gst-plugins-good'
   'gst-plugin-pipewire'
+  'libpipewire'
+  'openssl'
   'ffmpeg'
   'poppler'
   'polkit'
   'xdg-desktop-portal'
+  'coreutils'
+  'python-gobject'
+  'pacman-contrib'
+  'fakeroot'
+  'pacman'
 )
-makedepends=('rust' 'pkgconf')
+makedepends=('rust' 'pkgconf' 'pacman' 'systemd-libs' 'polkit')
 optdepends=(
   'xorg-xwayland: X11 application and game compatibility'
   'greetd: display manager backend for delima-greeter'
@@ -60,6 +68,10 @@ optdepends=(
   'protontricks: Proton prefix management in delima-win and delima-settings'
   '7zip: archive inspection, creation, and extraction in delima-archive / delima-files'
   'ffmpegthumbnailer: video thumbnails in delima-files'
+  'flatpak: Flatpak applications and sources in Library'
+  'libpulse: PulseAudio fallback and recording stream controls via pactl'
+  'pipewire: live microphone filters via pw-cli'
+  'noise-suppression-for-voice: RNNoise microphone noise suppression'
 )
 install=delima-desktop.install
 # No system configuration file under /etc is shipped by this package.
@@ -79,7 +91,7 @@ source=(
   'delima-terminal.desktop'
 )
 sha256sums=(
-  '731a010db4b6e04fe69c682bc9f37a57afc67ddccbcd07aba4a3c29265ce9107'
+  '2707869eaf64c1a68d7e3b751da92d212ace9573723583ed542bdf9c0ec1a1f3'
   '43b8cf0bdd4de55c716720013c5e1f88f115bd01a0b42184c52cf90d601299bb'
   '4833d2f02d9b83c2195fa06d17d3fa3e800ae3443f2347dcd24d7eccef775b3d'
   '0d89938251d7e2ba6776653c44d5fd97fd822a6bf86c0300c7f78a0bb9f15a60'
@@ -95,7 +107,7 @@ prepare() {
 
 build() {
   cd "$_delima_root"
-  export CARGO_TARGET_DIR="$srcdir/delima-target"
+  export CARGO_TARGET_DIR="${DELIMA_CARGO_TARGET_DIR:-$srcdir/delima-target}"
   # Generated bindings (smithay's `gl_bindings.rs`) embed the absolute build
   # directory; remap it so the shipped binaries carry no `$srcdir` path.
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$_delima_root=/usr/src/delima --remap-path-prefix=$srcdir=/usr/src/delima"
@@ -116,6 +128,7 @@ build() {
     --bin delima-paint \
     --bin delima-reader \
     --bin delima-calc \
+    --bin delima-library \
     --bin delima-media \
     --bin delima-calendar \
     --bin delima-crash-reporter \
@@ -133,11 +146,13 @@ build() {
   cargo build --release --locked --offline -p delima-greeter --features layer-shell --bin delima-greeter --bin delima-lock
   # PAM module (cdylib) built from the workspace member with the FFI boundary.
   cargo build --release --locked --offline -p pam_delima_keyring
+  # Privileged native package transaction service (libalpm through sd-bus and polkit).
+  make -C "$_delima_root/crates/delima-library-tx" OUT="$srcdir/delima-library-txd"
 }
 
 check() {
   cd "$_delima_root"
-  export CARGO_TARGET_DIR="$srcdir/delima-target"
+  export CARGO_TARGET_DIR="${DELIMA_CARGO_TARGET_DIR:-$srcdir/delima-target}"
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$_delima_root=/usr/src/delima --remap-path-prefix=$srcdir=/usr/src/delima"
   # No display is needed: the GTK tests create their own GDK surfaces, and
   # cues are muted so no audio backend is probed. The shell and greeter are
@@ -148,7 +163,7 @@ check() {
 }
 
 package() {
-  local bin="$srcdir/delima-target/release"
+  local bin="${DELIMA_CARGO_TARGET_DIR:-$srcdir/delima-target}/release"
   local data="$_delima_root/crates/delima-gtk-unity/data"
   local greeter_data="$_delima_root/crates/delima-greeter/data"
   local icons_root="$_delima_root/assets/icons/delima-icons"
@@ -171,6 +186,7 @@ package() {
     delima-paint \
     delima-reader \
     delima-calc \
+    delima-library \
     delima-media \
     delima-calendar \
     delima-crash-reporter \
@@ -192,6 +208,19 @@ package() {
     ln -s "$program" "$pkgdir/usr/bin/cherry-${program#delima-}"
   done
   install -Dm755 "$srcdir/delima-migrate-cherry" "$pkgdir/usr/lib/delima/migrate-cherry"
+
+  # Library native transactions: privileged helper, polkit action, D-Bus
+  # activation and systemd unit. Library itself stays unprivileged.
+  local tx_data="$_delima_root/crates/delima-library-tx/data"
+  install -Dm755 "$srcdir/delima-library-txd" "$pkgdir/usr/lib/delima/delima-library-txd"
+  install -Dm644 "$tx_data/io.delima.library.policy" \
+    "$pkgdir/usr/share/polkit-1/actions/io.delima.library.policy"
+  install -Dm644 "$tx_data/delima-library-txd.service" \
+    "$pkgdir/usr/lib/systemd/system/delima-library-txd.service"
+  install -Dm644 "$tx_data/io.delima.Library.service" \
+    "$pkgdir/usr/share/dbus-1/system-services/io.delima.Library.service"
+  install -Dm644 "$tx_data/io.delima.Library.conf" \
+    "$pkgdir/usr/share/dbus-1/system.d/io.delima.Library.conf"
 
   # DELIMA Keyring: Secret Service daemon, prompt, PAM module and activation data.
   install -Dm755 "$bin/libpam_delima_keyring.so" \
@@ -243,6 +272,8 @@ package() {
     "$pkgdir/usr/share/applications/delima-calc.desktop"
   install -Dm644 "$_delima_root/crates/delima-media/delima-media.desktop" \
     "$pkgdir/usr/share/applications/delima-media.desktop"
+  install -Dm644 "$_delima_root/crates/delima-library/delima-library.desktop" \
+    "$pkgdir/usr/share/applications/delima-library.desktop"
   install -Dm644 "$_delima_root/crates/delima-calendar/data/delima-calendar.desktop" \
     "$pkgdir/usr/share/applications/delima-calendar.desktop"
   install -Dm644 "$_delima_root/crates/delima-crash-reporter/data/delima-crash-reporter.desktop" \

@@ -13,6 +13,7 @@ mod css;
 mod dialog;
 mod drawing_color;
 pub mod file_dialog;
+pub mod mounts;
 mod headerbar;
 mod icons;
 mod inspector;

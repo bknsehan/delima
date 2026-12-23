@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.delima.Library
+Exec=/usr/lib/delima/delima-library-txd
+User=root
+SystemdService=delima-library-txd.service

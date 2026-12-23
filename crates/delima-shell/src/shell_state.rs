@@ -265,8 +265,9 @@ impl ShellState {
                     (self.mode, self.active_tray, self.side_panel_open)
                 };
             }
+            FullscreenEdgeLock(_) => return (self.mode, self.active_tray, self.side_panel_open),
             IslandEdgeHover(true) => {
-                if self.mode == Fullscreen {
+                if self.mode == Fullscreen && !self.edge_locked {
                     return (FullscreenPeek, None, false);
                 }
                 return (self.mode, self.active_tray, self.side_panel_open);
@@ -674,6 +675,7 @@ mod tests {
         state.handle(ShellEvent::EnterFullscreen);
         state.handle(ShellEvent::FullscreenEdgeLock(true));
         assert!(state.edge_locked());
+        state.handle(ShellEvent::IslandEdgeHover(true));
         assert_eq!(state.mode(), ShellMode::Fullscreen);
         state.handle(ShellEvent::ToggleWorkspaceOverview);
         assert!(state.edge_locked());

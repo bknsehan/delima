@@ -36,6 +36,9 @@ pub fn run_command(command: &Command, on_result: impl FnOnce(Result<String, Stri
     let borrowed: Vec<&std::ffi::OsStr> = argv.iter().map(OsString::as_os_str).collect();
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE;
     let launcher = gio::SubprocessLauncher::new(flags);
+    if matches!(command.program, "wpctl" | "pactl") {
+        launcher.setenv("LC_ALL", "C.UTF-8", true);
+    }
     crate::layer_preload::sanitize_gio_launcher(&launcher);
     let subprocess = match launcher.spawn(&borrowed) {
         Ok(subprocess) => subprocess,

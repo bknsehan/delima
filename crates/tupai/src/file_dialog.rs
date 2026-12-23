@@ -26,7 +26,8 @@ use gtk::{
 };
 
 use crate::dialog::{TupaiDialog, scrolled};
-use crate::sidebar::{TupaiSidebar, SidebarItem};
+use crate::mounts;
+use crate::sidebar::{SidebarItem, TupaiSidebar};
 
 /// What the picker returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +152,10 @@ struct Inner {
     accept_button: Button,
     cancel_button: Button,
     places: Vec<(PathBuf, SidebarItem)>,
+    sidebar: TupaiSidebar,
+    devices: RefCell<Vec<(PathBuf, SidebarItem)>>,
+    volumes: gio::VolumeMonitor,
+    volume_handlers: RefCell<Vec<glib::SignalHandlerId>>,
 
     current_dir: RefCell<PathBuf>,
     history: RefCell<Vec<PathBuf>>,
@@ -186,7 +191,7 @@ impl TupaiFilePicker {
             TupaiFilePickerMode::OpenFolders => "Select Folder",
             TupaiFilePickerMode::SaveFile => "Save File",
         };
-        let dialog = TupaiDialog::new(parent, title, 880, 580);
+        let dialog = TupaiDialog::new(parent, title, 880, 640);
         dialog.window().set_modal(true);
         dialog.set_min_size(640, 420);
 
@@ -207,20 +212,21 @@ impl TupaiFilePicker {
                 "folder-download-symbolic",
                 home.join("Downloads"),
             ),
-            ("Music", "folder-music-symbolic", home.join("Music")),
+            ("Projects", "folder-code-symbolic", home.join("Projects")),
             (
                 "Pictures",
                 "folder-pictures-symbolic",
                 home.join("Pictures"),
             ),
+            ("Music", "folder-music-symbolic", home.join("Music")),
             ("Videos", "folder-videos-symbolic", home.join("Videos")),
-            ("Root", "drive-harddisk-symbolic", PathBuf::from("/")),
         ];
         let mut places = Vec::with_capacity(place_data.len());
         for (label, icon, path) in place_data {
             let item = sidebar.add_item(icon, label);
             places.push((path, item));
         }
+        sidebar.add_heading("Devices");
         sidebar.widget().set_vexpand(true);
 
         // Main column: toolbar, column headings, listing, status, save name.
@@ -278,6 +284,8 @@ impl TupaiFilePicker {
         toolbar.append(&up_button);
         toolbar.append(&path_stack);
         toolbar.append(&search_entry);
+        let new_folder = nav_button("folder-new-symbolic", "New Folder (Ctrl+Shift+N)");
+        toolbar.append(&new_folder);
         toolbar.append(&hidden_toggle);
 
         let column_header = GtkBox::new(Orientation::Horizontal, 10);
@@ -376,6 +384,10 @@ impl TupaiFilePicker {
             accept_button,
             cancel_button,
             places,
+            sidebar,
+            devices: RefCell::new(Vec::new()),
+            volumes: gio::VolumeMonitor::get(),
+            volume_handlers: RefCell::new(Vec::new()),
             current_dir: RefCell::new(PathBuf::new()),
             history: RefCell::new(Vec::new()),
             history_index: Cell::new(0),
@@ -398,6 +410,29 @@ impl TupaiFilePicker {
             self_hold: RefCell::new(None),
         });
         inner.wire();
+        let weak = Rc::downgrade(&inner);
+        new_folder.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.new_folder();
+            }
+        });
+        inner.refresh_devices();
+        for signal in [
+            "volume-added",
+            "volume-removed",
+            "mount-added",
+            "mount-changed",
+            "mount-removed",
+        ] {
+            let weak = Rc::downgrade(&inner);
+            let id = inner.volumes.connect_local(signal, false, move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.refresh_devices();
+                }
+                None
+            });
+            inner.volume_handlers.borrow_mut().push(id);
+        }
         Self { inner }
     }
 
@@ -505,6 +540,14 @@ impl TupaiFilePicker {
     /// Closes the picker (firing cancel if nothing has fired yet).
     pub fn close(&self) {
         self.inner.request_close();
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for id in self.volume_handlers.get_mut().drain(..) {
+            self.volumes.disconnect(id);
+        }
     }
 }
 
@@ -652,6 +695,14 @@ impl Inner {
                     inner.request_close();
                     return glib::Propagation::Stop;
                 }
+                if ctrl
+                    && !alt
+                    && state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                    && matches!(keyval, Key::n | Key::N)
+                {
+                    inner.new_folder();
+                    return glib::Propagation::Stop;
+                }
                 if ctrl && !alt && keyval == Key::l {
                     inner.toggle_location();
                     return glib::Propagation::Stop;
@@ -674,6 +725,11 @@ impl Inner {
                     return glib::Propagation::Stop;
                 }
                 if matches!(keyval, Key::Return | Key::ISO_Enter | Key::KP_Enter) {
+                    if gtk::prelude::GtkWindowExt::focus(&inner.window)
+                        .is_some_and(|widget| widget.is::<Button>())
+                    {
+                        return glib::Propagation::Proceed;
+                    }
                     inner.handle_enter();
                     return glib::Propagation::Stop;
                 }
@@ -742,6 +798,155 @@ impl Inner {
         self.update_path_bar();
         self.update_nav_buttons();
         self.load_directory(path);
+    }
+
+    fn refresh_devices(self: &Rc<Self>) {
+        let aliases = mounts::load_aliases(&glib::user_config_dir());
+        let devices = mounts::list_devices(&aliases);
+        let mut rows = self.devices.borrow_mut();
+        for (_, item) in rows.drain(..) {
+            self.sidebar.remove_item(&item);
+        }
+        // Keep Root accessible even when / is an overlay filtered out of Devices.
+        if !devices
+            .iter()
+            .any(|device| device.mount.mount_point == Path::new("/"))
+        {
+            let item = self.sidebar.add_item("drive-harddisk-symbolic", "Root");
+            let weak = Rc::downgrade(self);
+            item.connect_activated(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.open_dir(PathBuf::from("/"), HistoryAction::Push);
+                }
+            });
+            rows.push((PathBuf::from("/"), item));
+        }
+        for device in devices {
+            let mount = device.mount;
+            let item = self.sidebar.add_item(
+                mounts::device_icon_for(device.kind, &mount.filesystem),
+                aliases.display_label(&mount),
+            );
+            let path = mount.mount_point.clone();
+            let weak = Rc::downgrade(self);
+            if device.mounted {
+                item.widget()
+                    .set_tooltip_text(Some(&path.to_string_lossy()));
+                item.set_selected(path == *self.current_dir.borrow());
+                item.connect_activated(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.open_dir(mount.mount_point.clone(), HistoryAction::Push);
+                    }
+                });
+            } else {
+                item.widget().set_tooltip_text(Some("Mount and open"));
+                item.connect_activated(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.open_volume(&mount);
+                    }
+                });
+            }
+            rows.push((path, item));
+        }
+    }
+
+    fn open_volume(self: &Rc<Self>, mount: &mounts::Mount) {
+        let Some(volume) = mounts::find_volume_for(mount) else {
+            self.status_label
+                .set_text("This volume is no longer available.");
+            self.status_label.set_visible(true);
+            return;
+        };
+        if let Some(path) = volume.get_mount().and_then(|m| m.root().path()) {
+            self.open_dir(path, HistoryAction::Push);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let target = volume.clone();
+        volume.mount(
+            gio::MountMountFlags::NONE,
+            Some(&gtk::MountOperation::new(Some(&self.window))),
+            gio::Cancellable::NONE,
+            move |result| {
+                let Some(inner) = weak.upgrade() else { return };
+                if let Some(path) = target.get_mount().and_then(|m| m.root().path()) {
+                    inner.open_dir(path, HistoryAction::Push);
+                } else {
+                    let message = result
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "Could not open this volume.".into());
+                    inner.status_label.set_text(&message);
+                    inner.status_label.set_visible(true);
+                }
+            },
+        );
+    }
+
+    fn new_folder(self: &Rc<Self>) {
+        let dialog = TupaiDialog::new(Some(&self.window), "New Folder", 380, 190);
+        dialog.window().set_modal(true);
+        dialog.window().set_destroy_with_parent(true);
+        let name = Entry::new();
+        name.set_placeholder_text(Some("Folder name"));
+        name.set_activates_default(true);
+        let error = Label::new(None);
+        error.set_wrap(true);
+        error.set_visible(false);
+        let body = GtkBox::new(Orientation::Vertical, 8);
+        body.set_margin_top(12);
+        body.set_margin_start(12);
+        body.set_margin_end(12);
+        body.append(&name);
+        body.append(&error);
+        dialog.content().append(&body);
+        let cancel = Button::with_label("Cancel");
+        let create = Button::with_label("Create");
+        create.add_css_class("tupai-primary");
+        dialog.add_action(&cancel);
+        dialog.add_action(&create);
+        dialog.window().set_default_widget(Some(&create));
+        let keys = EventControllerKey::new();
+        let close = dialog.window().downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(window) = close.upgrade()
+            {
+                window.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        dialog.window().add_controller(keys);
+        let window = dialog.window().downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let window = dialog.window().downgrade();
+        let parent = self.current_dir.borrow().clone();
+        name.grab_focus();
+        create.connect_clicked(move |_| {
+            let (Some(inner), Some(window)) = (weak.upgrade(), window.upgrade()) else {
+                return;
+            };
+            match create_folder(&parent, &name.text()) {
+                Ok(path) => {
+                    window.close();
+                    inner.search_entry.set_text("");
+                    inner.query.borrow_mut().clear();
+                    inner.open_dir(path, HistoryAction::Push);
+                }
+                Err(message) => {
+                    error.set_text(&message);
+                    error.set_visible(true);
+                    name.grab_focus();
+                }
+            }
+        });
+        dialog.present();
     }
 
     fn go_back(self: &Rc<Self>) {
@@ -844,7 +1049,7 @@ impl Inner {
             self.append_crumb("/", PathBuf::from("/"), &mut first);
         }
         self.path_stack.set_visible_child_name("crumbs");
-        for (place_path, item) in &self.places {
+        for (place_path, item) in self.places.iter().chain(self.devices.borrow().iter()) {
             item.set_selected(place_path == &path);
         }
     }
@@ -1492,6 +1697,16 @@ fn build_visible(
     visible
 }
 
+fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+        return Err("Enter a folder name without slashes.".into());
+    }
+    let path = parent.join(name);
+    std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 /// Joins the typed name to the current folder for SaveFile.
 fn compose_save_path(folder: &Path, name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
@@ -1522,7 +1737,7 @@ fn resolve_typed_path(base: &Path, input: &str) -> Option<PathBuf> {
     Some(lexical_normalize(&joined))
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1642,6 +1857,21 @@ mod tests {
     }
 
     #[test]
+    fn create_folder_accepts_only_a_new_child() {
+        let parent =
+            std::env::temp_dir().join(format!("tupai-folder-{}", glib::uuid_string_random()));
+        std::fs::create_dir(&parent).unwrap();
+        for invalid in ["", "  ", ".", "..", "../other", "a/b", "/"] {
+            assert!(create_folder(&parent, invalid).is_err());
+        }
+        let child = create_folder(&parent, "New folder").unwrap();
+        assert_eq!(child, parent.join("New folder"));
+        assert!(child.is_dir());
+        assert!(create_folder(&parent, "New folder").is_err());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
     fn savefile_joins_the_typed_name_to_the_current_folder() {
         let folder = Path::new("/tmp/out");
         assert_eq!(
@@ -1702,6 +1932,48 @@ mod tests {
         assert!(!callbacks.fire_accept(vec![PathBuf::from("/tmp/c")]));
         assert_eq!(cancels.get(), 1);
         assert_eq!(accepts.get(), 1);
+    }
+
+    #[gtk::test]
+    fn picker_creates_and_enters_folder_without_losing_save_name() {
+        let parent =
+            std::env::temp_dir().join(format!("tupai-save-{}", glib::uuid_string_random()));
+        std::fs::create_dir(&parent).unwrap();
+        let picker = TupaiFilePicker::new(None::<&Window>, TupaiFilePickerMode::SaveFile);
+        picker
+            .set_initial_folder(&parent)
+            .set_initial_name("notes.txt");
+        picker.present();
+        assert!(
+            picker
+                .inner
+                .places
+                .iter()
+                .any(|(path, _)| path == &glib::home_dir().join("Projects"))
+        );
+        picker.inner.new_folder();
+        let prompt = Window::list_toplevels()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<Window>().ok())
+            .find(|window| window.transient_for().as_ref() == Some(picker.window()))
+            .unwrap();
+        let entry = gtk::prelude::GtkWindowExt::focus(&prompt)
+            .unwrap()
+            .ancestor(Entry::static_type())
+            .unwrap()
+            .downcast::<Entry>()
+            .unwrap();
+        entry.set_text("Drafts");
+        prompt
+            .default_widget()
+            .unwrap()
+            .downcast::<Button>()
+            .unwrap()
+            .emit_clicked();
+        assert_eq!(*picker.inner.current_dir.borrow(), parent.join("Drafts"));
+        assert_eq!(picker.inner.name_entry.text(), "notes.txt");
+        picker.close();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[gtk::test]

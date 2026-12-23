@@ -342,6 +342,33 @@ fn sandbox_secret_tool_store_export_wipe_load_clear() {
     );
     assert_success(&store, "secret-tool store");
 
+    // keyring-rs reads a single item, unlike libsecret's bulk GetSecrets.
+    {
+        use delima_keyring::dbus_service::{DBusSecret, SERVICE_PATH};
+        use zbus::blocking::{Proxy, connection::Builder};
+        use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+        let conn = Builder::address(bus_a.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let name = "org.freedesktop.secrets";
+        let service =
+            Proxy::new(&conn, name, SERVICE_PATH, "org.freedesktop.Secret.Service").unwrap();
+        let (_, session): (OwnedValue, OwnedObjectPath) = service
+            .call("OpenSession", &("plain", Value::from("")))
+            .unwrap();
+        let query = std::collections::HashMap::from([("application", "chromium")]);
+        let (items, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+            service.call("SearchItems", &(query,)).unwrap();
+        let item = Proxy::new(&conn, name, &items[0], "org.freedesktop.Secret.Item").unwrap();
+        let reply = item.call_method("GetSecret", &session).unwrap();
+        assert_eq!(reply.body().signature().to_string(), "(oayays)");
+        let (secret,): (DBusSecret,) = reply.body().deserialize().unwrap();
+        assert_eq!(secret.session, session);
+        assert_eq!(secret.value, format!("{SECRET}\n").as_bytes());
+    }
+
     let lookup = secret_tool(&env, &bus_a, &["lookup", "application", "chromium"], None);
     assert_success(&lookup, "secret-tool lookup");
     assert_eq!(

@@ -2811,6 +2811,9 @@ impl ShellView {
             overlay.event(delima_ipc::Command::FullscreenEdgeLockChanged { locked });
         }
         self.island.set_edge_locked(locked);
+        if locked && !was_locked && self.mode() == ShellMode::FullscreenPeek {
+            self.apply(ShellEvent::CloseDrawer);
+        }
         if was_locked != locked && self.state.borrow().in_fullscreen() {
             if locked {
                 self.show_toast("Bottom Edge Locked", "Press Super to show the panel");
@@ -5263,7 +5266,12 @@ mod tests {
         let (view, appearance_path) = gtk_view();
 
         view.set_fullscreen(true);
-        view.fullscreen_edge_lock_changed(true);
+        view.apply(ShellEvent::IslandEdgeHover(true));
+        view.apply(ShellEvent::ToggleTray(TrayPage::Clipboard));
+        view.apply(ShellEvent::FullscreenEdgeLock(true));
+        assert_eq!(view.active_tray(), None);
+        view.apply(ShellEvent::IslandEdgeHover(true));
+        assert_eq!(view.state.borrow().mode(), ShellMode::Fullscreen);
         assert!(view.island.edge_locked());
         assert!(view.state.borrow().edge_locked());
         assert!(view.revealers.toast.reveals_child());

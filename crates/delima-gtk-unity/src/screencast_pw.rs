@@ -48,7 +48,7 @@ use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::serialize::PodSerializer;
 use spa::pod::{Pod, Property, Value, object, property};
 use spa::support::system::IoFlags;
-use spa::utils::{Fraction, Id, Rectangle, SpaTypes};
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
 
 /// Backend selected for the stream, reported in the startup log.
@@ -1752,7 +1752,13 @@ impl StreamParams {
             Property::new(SPA_PARAM_BUFFERS_buffers, Value::Int(4)),
             Property::new(
                 SPA_PARAM_BUFFERS_dataType,
-                Value::Int(buffer_data_type_mask(dmabuf_capable))
+                Value::Choice(spa::pod::ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: buffer_data_type_mask(dmabuf_capable),
+                        flags: Vec::new(),
+                    },
+                ))),
             ),
         ))?;
         let meta = OwnedPod::from_object(object!(
@@ -1885,6 +1891,26 @@ mod tests {
         assert_eq!(Backend::LegacyChfr.as_str(), "legacy-chfr");
     }
 
+    fn decode_flags_choice(pod: &Pod) -> i32 {
+        assert!(pod.is_choice(), "dataType must be a SPA Choice pod");
+        // `Pod::as_bytes()` stops at `8 + pod.size()`, while `PodDeserializer`
+        // consumes the 8-byte alignment padding that follows a 20-byte Int choice.
+        let mut bytes = pod.as_bytes().to_vec();
+        let rem = bytes.len() % 8;
+        if rem != 0 {
+            bytes.resize(bytes.len() + (8 - rem), 0);
+        }
+        let (_, value) =
+            spa::pod::deserialize::PodDeserializer::deserialize_any_from(&bytes)
+                .expect("deserialize dataType choice");
+        match value {
+            Value::Choice(spa::pod::ChoiceValue::Int(Choice(_, ChoiceEnum::Flags { default, .. }))) => {
+                default
+            }
+            other => panic!("expected SPA_POD_CHOICE_FLAGS_Int for dataType, got {other:?}"),
+        }
+    }
+
     #[test]
     fn stream_params_advertise_dmabuf_first_with_memfd_fallback() {
         let params = StreamParams::build(
@@ -1927,12 +1953,12 @@ mod tests {
                 .unwrap(),
             4
         );
-        let mask = buffers
-            .find_prop(Id(SPA_PARAM_BUFFERS_dataType))
-            .expect("dataType mask")
-            .value()
-            .get_int()
-            .unwrap();
+        let mask = decode_flags_choice(
+            buffers
+                .find_prop(Id(SPA_PARAM_BUFFERS_dataType))
+                .expect("dataType mask")
+                .value(),
+        );
         assert_eq!(mask, (1 << 3) | (1 << 2));
         assert_ne!(mask & (1 << 3), 0, "SPA_DATA_DmaBuf must be offered first");
         assert_ne!(
@@ -1971,12 +1997,12 @@ mod tests {
             "shm format must not advertise a DRM modifier"
         );
         let shm_buffers = shm_only.pods()[1].as_object().unwrap();
-        let shm_mask = shm_buffers
-            .find_prop(Id(SPA_PARAM_BUFFERS_dataType))
-            .expect("dataType mask")
-            .value()
-            .get_int()
-            .unwrap();
+        let shm_mask = decode_flags_choice(
+            shm_buffers
+                .find_prop(Id(SPA_PARAM_BUFFERS_dataType))
+                .expect("dataType mask")
+                .value(),
+        );
         assert_eq!(shm_mask, 1 << 2);
     }
 

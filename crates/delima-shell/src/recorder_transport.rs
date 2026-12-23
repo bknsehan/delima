@@ -429,8 +429,8 @@ struct PendingCapture {
 /// Synchronous native DMA-BUF capture transport.
 ///
 /// A dedicated worker thread drives this in [`NativeDmabufWorker`]; tests can
-/// drive it directly. Every call is non-blocking with respect to compositor
-/// events (it polls Wayland) and returns descriptors without mapping pixels.
+/// drive it directly. The worker waits on Wayland up to the frame deadline
+/// and returns descriptors without mapping pixels.
 pub struct NativeDmabufTransport {
     session: NativeCaptureSession,
     width: u32,
@@ -442,7 +442,7 @@ pub struct NativeDmabufTransport {
     damage_book: DmabufDamageBook,
     pending: Option<PendingCapture>,
     seq: u64,
-    last_request: Option<Instant>,
+    next_request: Option<Instant>,
     stopped: bool,
     skipped: u64,
 }
@@ -473,7 +473,7 @@ impl NativeDmabufTransport {
             damage_book: DmabufDamageBook::default(),
             pending: None,
             seq: 0,
-            last_request: None,
+            next_request: None,
             stopped: false,
             skipped: 0,
         };
@@ -548,15 +548,15 @@ impl NativeDmabufTransport {
     }
 
     /// Polls Wayland events and handles constraint/mode changes, stop, and
-    /// output loss. Returns `Ok(true)` when a completed frame is ready.
-    fn poll_events(&mut self) -> Result<(), String> {
+    /// output loss. Completed frames are consumed by the caller.
+    fn poll_events(&mut self, wait: Duration) -> Result<(), String> {
         self.reclaim_slots();
         if self.session.is_stopped() {
             self.stopped = true;
             self.pending = None;
             return Err("capture session stopped".to_string());
         }
-        self.session.pump_read_timeout(Duration::ZERO)?;
+        self.session.pump_read_timeout(wait)?;
         if self.session.is_stopped() {
             self.stopped = true;
             self.pending = None;
@@ -582,8 +582,8 @@ impl NativeDmabufTransport {
         if self.pending.is_some() {
             return Ok(());
         }
-        if let Some(last) = self.last_request
-            && now.saturating_duration_since(last) < self.interval
+        if let Some(due) = self.next_request
+            && now < due
         {
             return Ok(());
         }
@@ -597,7 +597,10 @@ impl NativeDmabufTransport {
         let wl_buffer = self.slots[slot_id].slot.wl_buffer();
         match self.session.start_frame(&wl_buffer, &request.damage) {
             Ok(()) => {
-                self.last_request = Some(now);
+                // Schedule against the prior deadline so small wakeup delays
+                // do not accumulate. After a stall skip missed requests.
+                let due = self.next_request.unwrap_or(now) + self.interval;
+                self.next_request = Some(if due > now { due } else { now + self.interval });
                 self.pending = Some(PendingCapture {
                     slot_id,
                     sent_damage: request.damage,
@@ -695,8 +698,9 @@ impl NativeDmabufTransport {
             return Ok(None);
         }
         let deadline = Instant::now() + timeout;
+        let mut wait = Duration::ZERO;
         loop {
-            self.poll_events()?;
+            self.poll_events(wait)?;
             if let Some(details) = self.session.take_outcome_details()
                 && let Some(frame) = self.finish_pending(details)?
             {
@@ -706,20 +710,17 @@ impl NativeDmabufTransport {
             if self.pending.is_none() {
                 self.request_capture(now)?;
             }
-            if self.pending.is_none() {
-                // A capture is not in flight (pacing, all slots leased, or a
-                // static screen with no requestable damage).
-                if now >= deadline {
-                    return Ok(None);
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(Duration::from_millis(2)));
-            } else {
-                if now >= deadline {
-                    return Ok(None);
-                }
-                thread::sleep(Duration::from_millis(1));
+            if now >= deadline {
+                return Ok(None);
             }
+            // Wait on the Wayland socket. Wake early only for the next
+            // request or to return control to the encoder to reclaim slots.
+            let wake = match (self.pending.is_some(), self.next_request) {
+                (true, _) => deadline,
+                (false, Some(due)) if due > now => deadline.min(due),
+                _ => deadline,
+            };
+            wait = wake.saturating_duration_since(Instant::now());
         }
     }
 

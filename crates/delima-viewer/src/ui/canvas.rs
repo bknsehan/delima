@@ -56,6 +56,8 @@ struct CanvasState {
     scale: f64,
     pan: (f64, f64),
     drag_origin: (f64, f64),
+    dragging: bool,
+    scroll_settle: Option<glib::SourceId>,
     viewport: (f64, f64),
     last_reported_scale: Option<f64>,
 }
@@ -86,6 +88,25 @@ impl CanvasState {
         let changed = (self.scale - scale).abs() > 1.0e-9;
         self.scale = scale;
         changed
+    }
+
+    fn scroll_zoom(&mut self, delta: f64, pointer: Option<(f64, f64)>) -> bool {
+        let base = self.current_scale();
+        let target = apply_scroll_zoom(base, delta);
+        if self.surface.is_none() || (target - base).abs() < 1.0e-9 {
+            return false;
+        }
+        // Pan is relative to the viewport center. Preserve the image point
+        // under the pointer unless an edge needs to stay centered.
+        let center = (self.viewport.0 / 2.0, self.viewport.1 / 2.0);
+        let (x, y) = pointer.unwrap_or(center);
+        let ratio = target / base;
+        self.pan.0 = (self.pan.0 + center.0 - x) * ratio + x - center.0;
+        self.pan.1 = (self.pan.1 + center.1 - y) * ratio + y - center.1;
+        self.scale = target;
+        self.fit = false;
+        self.clamp_pan_now();
+        true
     }
 
     fn clamp_pan_now(&mut self) -> bool {
@@ -121,6 +142,8 @@ impl Canvas {
             scale: 1.0,
             pan: (0.0, 0.0),
             drag_origin: (0.0, 0.0),
+            dragging: false,
+            scroll_settle: None,
             viewport: (0.0, 0.0),
             last_reported_scale: None,
         }));
@@ -172,6 +195,14 @@ impl Canvas {
                 let mut state = drag_state.borrow_mut();
                 state.drag_origin = state.pan;
             });
+            let end_state = Rc::clone(&state);
+            let end_area = area.downgrade();
+            drag.connect_drag_end(move |_, _, _| {
+                end_state.borrow_mut().dragging = false;
+                if let Some(area) = end_area.upgrade() {
+                    area.queue_draw();
+                }
+            });
             let state = Rc::clone(&state);
             let weak_area = area.downgrade();
             drag.connect_drag_update(move |_, offset_x, offset_y| {
@@ -190,6 +221,7 @@ impl Canvas {
                         state.viewport,
                     );
                     let changed = target != state.pan;
+                    state.dragging |= changed;
                     state.pan = target;
                     changed
                 };
@@ -219,33 +251,48 @@ impl Canvas {
             let state = Rc::clone(&state);
             let notify = Rc::clone(&notify);
             let weak_area = area.downgrade();
+            let pointer = Rc::new(Cell::new(None));
+            let motion = gtk::EventControllerMotion::new();
+            let enter_pointer = pointer.clone();
+            motion.connect_enter(move |_, x, y| enter_pointer.set(Some((x, y))));
+            let move_pointer = pointer.clone();
+            motion.connect_motion(move |_, x, y| move_pointer.set(Some((x, y))));
+            let leave_pointer = pointer.clone();
+            motion.connect_leave(move |_| leave_pointer.set(None));
+            area.add_controller(motion);
+
             let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
             scroll.connect_scroll(move |controller, _dx, dy| {
-                if !controller
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK)
-                {
+                // Surface deltas are pixels, wheel deltas are detents.
+                let delta = if controller.unit() == gdk::ScrollUnit::Surface {
+                    dy / 40.0
+                } else {
+                    dy
+                };
+                let mut canvas = state.borrow_mut();
+                if !canvas.scroll_zoom(delta, pointer.get()) {
                     return glib::Propagation::Proceed;
                 }
-                let changed = {
-                    let mut state = state.borrow_mut();
-                    if state.surface.is_none() {
-                        return glib::Propagation::Proceed;
-                    }
-                    let base = state.current_scale();
-                    let target = apply_scroll_zoom(base, dy);
-                    let changed = state.fit || (target - state.scale).abs() > 1.0e-9;
-                    state.scale = target;
-                    state.fit = false;
-                    let _ = state.clamp_pan_now();
-                    changed
-                };
-                if changed {
-                    if let Some(area) = weak_area.upgrade() {
-                        area.queue_draw();
-                    }
-                    notify.schedule();
+                if let Some(timer) = canvas.scroll_settle.take() {
+                    timer.remove();
                 }
+                let settled = Rc::downgrade(&state);
+                let settled_area = weak_area.clone();
+                canvas.scroll_settle = Some(glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(120),
+                    move || {
+                        if let (Some(state), Some(area)) =
+                            (settled.upgrade(), settled_area.upgrade())
+                        {
+                            state.borrow_mut().scroll_settle = None;
+                            area.queue_draw();
+                        }
+                    },
+                ));
+                if let Some(area) = weak_area.upgrade() {
+                    area.queue_draw();
+                }
+                notify.schedule();
                 glib::Propagation::Stop
             });
             area.add_controller(scroll);
@@ -484,7 +531,12 @@ fn draw_canvas(
     cr.translate(rect.0, rect.1);
     cr.scale(scale, scale);
     let pattern = cairo::SurfacePattern::create(surface);
-    pattern.set_filter(cairo::Filter::Best);
+    // Use a low-cost preview during movement, then repaint at full quality.
+    pattern.set_filter(if state.dragging || state.scroll_settle.is_some() {
+        cairo::Filter::Bilinear
+    } else {
+        cairo::Filter::Best
+    });
     pattern.set_extend(cairo::Extend::Pad);
     cr.set_source(&pattern).ok();
     cr.rectangle(0.0, 0.0, image_w, image_h);
@@ -535,4 +587,38 @@ fn draw_checkerboard(
     }
     cr.fill().ok();
     let _ = cr.restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    fn plain_scroll_anchors_zoom_and_reverses_it() {
+        let canvas = Canvas::new(false);
+        canvas.state.borrow_mut().viewport = (400.0, 300.0);
+        canvas.set_surface(
+            cairo::ImageSurface::create(cairo::Format::Rgb24, 800, 600).unwrap(),
+            false,
+        );
+        let controllers = canvas.widget().observe_controllers();
+        let motion = controllers
+            .iter::<glib::Object>()
+            .flatten()
+            .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+            .unwrap();
+        let scroll = controllers
+            .iter::<glib::Object>()
+            .flatten()
+            .find_map(|c| c.downcast::<EventControllerScroll>().ok())
+            .unwrap();
+        motion.emit_by_name::<()>("motion", &[&300.0_f64, &100.0_f64]);
+        assert!(scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &-1.0_f64]));
+        assert!((canvas.scale() - 0.55).abs() < 1e-8);
+        let (x, y) = canvas.pan_offset();
+        assert!((x + 10.0).abs() < 1e-8 && (y - 5.0).abs() < 1e-8);
+        assert!(scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));
+        assert!((canvas.scale() - 0.5).abs() < 1e-8);
+        assert_eq!(canvas.pan_offset(), (0.0, 0.0));
+    }
 }

@@ -187,6 +187,33 @@ pub fn launch_default_async(path: &Path, on_error: impl FnOnce(DefaultLaunchErro
     );
 }
 
+/// A permission bit alone is common on shared filesystems, even for documents.
+pub(crate) fn is_native_program(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    let mut header = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && (header == *b"\x7fELF" || header.starts_with(b"#!"))
+}
+
+/// Pass the absolute filename as one argument, even for names with spaces.
+pub(crate) fn launch_native(path: &Path) -> Result<(), glib::Error> {
+    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
+    if let Some(parent) = path.parent() {
+        launcher.set_cwd(parent);
+    }
+    launcher.spawn(&[path.as_os_str()]).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

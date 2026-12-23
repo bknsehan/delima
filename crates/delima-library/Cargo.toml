@@ -1,0 +1,13 @@
+[package]
+name = "delima-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gtk.workspace = true
+tempfile = "3"
+tupai = { path = "../tupai" }
+
+[lints]
+workspace = true

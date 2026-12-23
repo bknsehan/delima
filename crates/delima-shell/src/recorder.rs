@@ -873,6 +873,20 @@ fn default_mic_source() -> Option<String> {
     (!source.is_empty()).then(|| source.to_string())
 }
 
+/// Do not silently lose a requested track or record the system mix twice
+/// when the default input has been changed to a monitor.
+fn validate_audio(mode: AudioMode, env: &FfmpegEnvironment) -> Result<(), String> {
+    if matches!(mode, AudioMode::System | AudioMode::Both)
+        && env.system_audio.as_deref().is_none_or(|s| s.starts_with('@')) {
+        return Err("No default output for system audio. Choose an output or change recording audio.".into());
+    }
+    if matches!(mode, AudioMode::Mic | AudioMode::Both)
+        && env.mic_audio.as_deref().is_none_or(|s| s.starts_with('@') || delima_system::audio::is_monitor_source(s)) {
+        return Err("Choose a microphone in Audio settings or turn off microphone recording.".into());
+    }
+    Ok(())
+}
+
 fn detect_ffmpeg_environment(options: &RecordingOptions) -> FfmpegEnvironment {
     let wants_hw = matches!(
         options.encoder,
@@ -1515,6 +1529,7 @@ pub fn start_recording(options: RecordingOptions) -> Result<RecordingHandle, Str
     let options = options.normalized();
     let fps = options.fps;
     let environment = detect_ffmpeg_environment(&options);
+    validate_audio(options.audio, &environment)?;
     let dir = recordings_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
@@ -2757,6 +2772,18 @@ eDP-1 width=1280 height=720\n";
         let listing = "Encoders:\n V..... h264_vaapi   VAAPI H.264\n";
         assert!(encoders_list_has(listing, "h264_vaapi"));
         assert!(!encoders_list_has(listing, "hevc_vaapi"));
+    }
+
+    #[test]
+    fn both_requires_a_microphone_and_a_monitor() {
+        let mut env = FfmpegEnvironment::default();
+        assert!(validate_audio(AudioMode::None, &env).is_ok());
+        env.system_audio = Some("output.monitor".into());
+        assert!(validate_audio(AudioMode::Both, &env).is_err());
+        env.mic_audio = env.system_audio.clone();
+        assert!(validate_audio(AudioMode::Both, &env).is_err());
+        env.mic_audio = Some("delima.voice".into());
+        assert!(validate_audio(AudioMode::Both, &env).is_ok());
     }
 
     #[test]

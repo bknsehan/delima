@@ -862,7 +862,6 @@ fn speed_slider(title: &str) -> (GtkBox, Label, Scale) {
     scale.set_value(0.0);
     scale.set_hexpand(true);
     scale.set_draw_value(false);
-    scale.add_mark(0.0, gtk::PositionType::Bottom, Some("0"));
     section.append(&scale);
     (section, readout, scale)
 }

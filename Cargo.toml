@@ -26,6 +26,7 @@ members = [
   "crates/delima-polkit-agent",
   "crates/delima-keyring",
   "crates/delima-calc",
+  "crates/delima-library",
   "crates/delima-media",
   "crates/delima-reader",
   "crates/delima-calendar",

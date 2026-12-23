@@ -9,3 +9,10 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+native-audio = ["dep:pipewire", "dep:async-channel"]
+
+[dependencies]
+pipewire = { version = "0.10", optional = true }
+async-channel = { version = "2", optional = true }

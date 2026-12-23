@@ -137,16 +137,22 @@ impl FullscreenIsland {
         root.append(&surface);
         let edge_button = flat_button(
             "changes-prevent-symbolic",
-            "Lock bottom edge (Super+Shift+I)",
+            "Click to hide the panel and lock the bottom edge (Super+Shift+I)",
         );
         edge_button.add_css_class("tupai-edge-lock");
         root.append(&edge_button);
-        let edge_hint = Label::new(Some("Super+Shift+I: Lock edge"));
+        let edge_hint = Label::new(Some("Lock edge · Super+Shift+I"));
         edge_hint.add_css_class("tupai-dim");
         edge_hint.add_css_class("tupai-edge-hint");
         edge_hint.set_valign(Align::Center);
         edge_hint.set_can_target(false);
-        root.append(&edge_hint);
+        let edge_content = GtkBox::new(Orientation::Horizontal, 3);
+        if let Some(icon) = edge_button.child() {
+            edge_button.set_child(None::<&gtk::Widget>);
+            edge_content.append(&icon);
+        }
+        edge_content.append(&edge_hint);
+        edge_button.set_child(Some(&edge_content));
         let (rec_pill, rec_label) = build_rec_pill();
         let on_record_stop: ClickSlot = Rc::new(RefCell::new(None));
         {
@@ -307,14 +313,14 @@ impl FullscreenIsland {
         self.edge_locked.set(locked);
         set_active(&self.edge_button, locked);
         self.edge_hint.set_label(if locked {
-            "Edge Locked"
+            "Unlock edge"
         } else {
-            "Super+Shift+I: Lock edge"
+            "Lock edge · Super+Shift+I"
         });
         let tip = if locked {
-            "Bottom edge locked (Super+Shift+I or click to unlock)"
+            "Click to restore bottom-edge auto-peek (Super+Shift+I)"
         } else {
-            "Lock bottom edge (Super+Shift+I)"
+            "Click to hide the panel and lock the bottom edge (Super+Shift+I)"
         };
         self.edge_button.set_tooltip_text(Some(tip));
         self.edge_button
@@ -1055,7 +1061,7 @@ mod tests {
         };
         assert_eq!(
             island.edge_hint.label().as_str(),
-            "Super+Shift+I: Lock edge"
+            "Lock edge · Super+Shift+I"
         );
         assert!(!island.edge_locked());
 
@@ -1067,7 +1073,7 @@ mod tests {
 
         island.set_edge_locked(true);
         assert!(island.edge_locked());
-        assert_eq!(island.edge_hint.label().as_str(), "Edge Locked");
+        assert_eq!(island.edge_hint.label().as_str(), "Unlock edge");
         assert!(island.edge_button.has_css_class("tupai-island-active"));
         assert!(
             island
@@ -1081,7 +1087,7 @@ mod tests {
         assert!(!island.edge_locked());
         assert_eq!(
             island.edge_hint.label().as_str(),
-            "Super+Shift+I: Lock edge"
+            "Lock edge · Super+Shift+I"
         );
         assert!(!island.edge_button.has_css_class("tupai-island-active"));
     }

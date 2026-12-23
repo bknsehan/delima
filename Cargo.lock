@@ -862,6 +862,7 @@ name = "delima-files"
 version = "1.1.0"
 dependencies = [
  "delima-ipc",
+ "delima-system",
  "gtk4",
  "tupai",
 ]
@@ -927,6 +928,15 @@ dependencies = [
  "tupai",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "delima-library"
+version = "1.1.0"
+dependencies = [
+ "gtk4",
+ "tempfile",
+ "tupai",
 ]
 
 [[package]]
@@ -1009,6 +1019,10 @@ dependencies = [
 [[package]]
 name = "delima-system"
 version = "1.1.0"
+dependencies = [
+ "async-channel",
+ "pipewire",
+]
 
 [[package]]
 name = "delima-system-monitor"

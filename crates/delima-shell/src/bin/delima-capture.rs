@@ -164,7 +164,7 @@ impl CaptureController {
             .unwrap_or(0) as u32;
         audio_dropdown.set_selected(audio_index);
         audio_dropdown.set_valign(Align::Center);
-        audio_dropdown.set_tooltip_text(Some("Audio source mixed into the recording"));
+        audio_dropdown.set_tooltip_text(Some("System + Mic records everything playing on the default output, including game and call audio, plus your default microphone."));
         settings_card.add(&setting_row("Audio", &audio_dropdown));
 
         let encoder_dropdown = DropDown::from_strings(&["Auto (VA-API)", "Software (x264)"]);

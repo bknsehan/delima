@@ -3,12 +3,28 @@
 //! All parsing and command building is in [`delima_system::audio`]; this module
 //! only decides *when* to talk to the host.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{LastValue, run_command};
+use super::{Command, LastValue, run_command};
 use crate::quick_state::{AudioDeviceRow, QuickState};
-use delima_system::audio::{self, AudioTool};
+use delima_system::audio::{self, AppMixer, AudioTool};
+
+thread_local! {
+    /// Monotonic token for `pactl list sink-inputs` reads so a slow response
+    /// cannot overwrite rows from a newer read.
+    static APPS_REFRESH_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Per-application serialized mute queue so rapid clicks never race
+    /// unordered subprocesses.
+    static APP_MUTE_QUEUE: RefCell<HashMap<String, AppMuteState>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Default)]
+struct AppMuteState {
+    in_flight: bool,
+    pending: Option<bool>,
+}
 
 /// Reads the default sink's volume and mute and adopts both into `quick`.
 ///
@@ -366,9 +382,265 @@ pub fn available() -> bool {
     !super::mock_backends() && audio::available()
 }
 
+/// Whether per-application playback rows can be listed and controlled.
+#[must_use]
+pub fn app_streams_available() -> bool {
+    !super::mock_backends() && audio::app_streams_available()
+}
+
+pub fn cancel_apps_refresh() {
+    APPS_REFRESH_SEQ.with(|seq| seq.set(seq.get().wrapping_add(1)));
+}
+
+/// Reads every playback stream and replaces the shared application mixer.
+///
+/// The read is the only truth: a stream that restarted has a new index and an
+/// external mixer change shows up here, so the shell never keeps a stale level
+/// of its own. An unchanged read keeps the current rows without a notification.
+pub fn refresh_apps(quick: &QuickState) {
+    let Some(command) = audio::list_app_streams_command() else {
+        return;
+    };
+    let seq = APPS_REFRESH_SEQ.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
+        next
+    });
+    let quick = quick.clone();
+    run_command(&command, move |result| {
+        let current = APPS_REFRESH_SEQ.with(Cell::get);
+        if seq != current {
+            return;
+        }
+        let Ok(text) = result else {
+            return;
+        };
+        let mut mixer = AppMixer::new();
+        mixer.replace_streams(&audio::parse_pactl_streams(&text));
+        // Unconditional: `set_app_mixer` deduplicates, and a host that stopped
+        // reporting streams must clear the old rows instead of leaving them
+        // for applications that no longer play.
+        quick.set_app_mixer(mixer);
+    });
+}
+
+/// Rows the Audio page shows before its first live read.
+///
+/// Only a mocked run uses the sample applications; a live host (even without
+/// `pactl`) never invents fake rows.
+#[must_use]
+pub fn app_rows(quick: &QuickState) -> Vec<delima_system::audio::AppVolume> {
+    let rows = quick.apps();
+    if !rows.is_empty() {
+        return rows;
+    }
+    if super::mock_backends() {
+        audio::mock_app_streams()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Applies a volume change to every stream of one application.
+///
+/// `ids` comes from the shared mixer at click time, so one app with three
+/// streams receives three writes and a restarted stream is already covered by
+/// the refreshed id list.
+pub fn set_app_volume(
+    quick: &QuickState,
+    app_name: &str,
+    percent: u8,
+    on_done: impl FnOnce() + 'static,
+) {
+    let mixer = quick.app_mixer();
+    let Some(row) = mixer.find_ignoring_case(app_name) else {
+        on_done();
+        return;
+    };
+    let percent = percent.min(audio::MAX_APP_PERCENT);
+    let mut commands: Vec<Command> = Vec::new();
+    for id in &row.stream_ids {
+        if let Some(command) = audio::set_app_volume_command(id, percent) {
+            commands.push(command);
+        }
+    }
+    if commands.is_empty() {
+        on_done();
+        return;
+    }
+    // One shared completion slot: an app with several streams writes them
+    // concurrently and reports done once, after the last write returns.
+    let remaining = Rc::new(Cell::new(commands.len()));
+    let done: Rc<RefCell<Option<Box<dyn FnOnce()>>>> =
+        Rc::new(RefCell::new(Some(Box::new(on_done))));
+    for command in commands {
+        let remaining = remaining.clone();
+        let done = done.clone();
+        run_command(&command, move |result| {
+            if let Err(message) = result {
+                eprintln!("delima-shell: application volume write failed: {message}");
+            }
+            remaining.set(remaining.get().saturating_sub(1));
+            if remaining.get() == 0
+                && let Some(finish) = done.borrow_mut().take()
+            {
+                finish();
+            }
+        });
+    }
+}
+
+/// Sets one application's mute state on every stream it owns.
+///
+/// Sends the desired `1`/`0` per stream instead of a toggle, matching the
+/// master contract, so a stale row cannot invert the application's mute.
+/// Writes for the same application are serialized (latest requested state
+/// wins), and `on_done` runs after the final queued write finishes.
+pub fn set_app_mute(
+    quick: &QuickState,
+    app_name: &str,
+    muted: bool,
+    on_done: impl FnOnce() + 'static,
+) {
+    let key = app_name.to_ascii_lowercase();
+    let should_start = APP_MUTE_QUEUE.with(|queue| {
+        let mut map = queue.borrow_mut();
+        let entry = map.entry(key.clone()).or_default();
+        if entry.in_flight {
+            entry.pending = Some(muted);
+            false
+        } else {
+            entry.in_flight = true;
+            entry.pending = None;
+            true
+        }
+    });
+    if !should_start {
+        return;
+    }
+    run_app_mute_step(quick.clone(), key, app_name.to_string(), muted, Rc::new(RefCell::new(Some(Box::new(on_done)))));
+}
+
+fn run_app_mute_step(
+    quick: QuickState,
+    key: String,
+    app_name: String,
+    muted: bool,
+    on_done: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
+) {
+    let mixer = quick.app_mixer();
+    let commands: Vec<Command> = mixer
+        .find_ignoring_case(&app_name)
+        .map(|row| {
+            row.stream_ids
+                .iter()
+                .filter_map(|id| audio::set_app_mute_command(id, muted))
+                .collect()
+        })
+        .unwrap_or_default();
+    let finish = move || {
+        let next = APP_MUTE_QUEUE.with(|queue| {
+            let mut map = queue.borrow_mut();
+            if let Some(entry) = map.get_mut(&key) {
+                if let Some(pending) = entry.pending.take() {
+                    return Some(pending);
+                }
+                map.remove(&key);
+            }
+            None
+        });
+        if let Some(next_muted) = next {
+            run_app_mute_step(quick, key, app_name, next_muted, on_done);
+        } else if let Some(done) = on_done.borrow_mut().take() {
+            done();
+        }
+    };
+    if commands.is_empty() {
+        finish();
+        return;
+    }
+    let remaining = Rc::new(Cell::new(commands.len()));
+    let finish_slot: Rc<RefCell<Option<Box<dyn FnOnce()>>>> =
+        Rc::new(RefCell::new(Some(Box::new(finish))));
+    for command in commands {
+        let remaining = remaining.clone();
+        let finish_slot = finish_slot.clone();
+        run_command(&command, move |result| {
+            if let Err(message) = result {
+                eprintln!("delima-shell: application mute write failed: {message}");
+            }
+            remaining.set(remaining.get().saturating_sub(1));
+            if remaining.get() == 0
+                && let Some(done) = finish_slot.borrow_mut().take()
+            {
+                done();
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_streams_are_never_reported_on_a_mocked_host() {
+        if super::super::mock_backends() {
+            assert!(!app_streams_available());
+        }
+    }
+
+    #[test]
+    fn app_rows_never_invent_mock_rows_on_a_live_host() {
+        let quick = QuickState::new();
+        let rows = app_rows(&quick);
+        if super::super::mock_backends() {
+            assert!(!rows.is_empty());
+        } else {
+            assert!(rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_app_row_writes_every_own_stream_and_nothing_else() {
+        let streams = [
+            audio::AppStream {
+                id: "11".to_string(),
+                app_name: "Firefox".to_string(),
+                media_name: "tab".to_string(),
+                percent: 100,
+                muted: false,
+                corked: false,
+            },
+            audio::AppStream {
+                id: "12".to_string(),
+                app_name: "Firefox".to_string(),
+                media_name: "tab".to_string(),
+                percent: 100,
+                muted: false,
+                corked: false,
+            },
+            audio::AppStream {
+                id: "13".to_string(),
+                app_name: "Prism Player".to_string(),
+                media_name: "track".to_string(),
+                percent: 80,
+                muted: false,
+                corked: false,
+            },
+        ];
+        let mixer = audio::group_streams(&streams);
+        let firefox = mixer
+            .iter()
+            .find(|row| row.app_name == "Firefox")
+            .expect("row");
+        // Every stream of the app, and only those, receives the write.
+        assert_eq!(firefox.stream_ids, ["11", "12"]);
+        assert!(
+            !firefox.stream_ids.contains(&"13".to_string()),
+            "a write must never reach another application's stream"
+        );
+    }
 
     #[test]
     fn the_volume_tracker_dedupes_repeated_slider_values() {

@@ -13,7 +13,7 @@ delima-greeter = { path = "../delima-greeter" }
 delima-ipc = { path = "../delima-ipc" }
 delima-native-capture = { path = "../delima-native-capture" }
 delima_gst_ffi = { path = "../delima-gst-ffi" }
-delima-system = { path = "../delima-system" }
+delima-system = { path = "../delima-system", features = ["native-audio"] }
 gtk.workspace = true
 
 [features]

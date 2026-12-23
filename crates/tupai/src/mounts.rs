@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::path::normalize;
+use crate::file_dialog::lexical_normalize as normalize;
 use gtk::gio::prelude::FileExt;
 use gtk::glib::object::Cast;
 
@@ -797,21 +797,45 @@ fn collect_volume_entries(monitor: &gtk::gio::VolumeMonitor) -> Vec<VolumeEntry>
     entries
 }
 
+/// The symbolic icon for a device, honouring its Removable/Internal/Optical/
+/// Network classification.
+pub fn device_icon_for(kind: DeviceKind, filesystem: &str) -> &'static str {
+    match kind {
+        DeviceKind::Internal => "drive-harddisk-symbolic",
+        DeviceKind::Optical => "media-optical-symbolic",
+        DeviceKind::Network => "folder-remote-symbolic",
+        DeviceKind::Removable => match filesystem {
+            "iso9660" | "udf" => "media-optical-symbolic",
+            "vfat" | "exfat" | "ntfs" | "ntfs3" | "msdos" | "fuseblk" => {
+                "drive-harddisk-usb-symbolic"
+            }
+            _ => "drive-removable-media-symbolic",
+        },
+    }
+}
+
 /// Reads live devices: `/proc/mounts` merged with GIO volumes/mounts, with
 /// usage queried for mounted entries.
 #[must_use]
 pub fn read_devices(aliases: &DeviceAliases) -> Vec<Device> {
-    let contents = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let proc_mounts = parse_mounts(&contents);
-    let monitor = gtk::gio::VolumeMonitor::get();
-    let volumes = collect_volume_entries(&monitor);
-    let mut devices = merge_devices(proc_mounts, &volumes, aliases);
+    let mut devices = list_devices(aliases);
     for device in &mut devices {
         if device.mounted && !device.mount.mount_point.as_os_str().is_empty() {
             device.usage = usage_for(&device.mount.mount_point);
         }
     }
     devices
+}
+
+/// The picker needs the same devices as Files, without querying free space.
+pub(crate) fn list_devices(aliases: &DeviceAliases) -> Vec<Device> {
+    let contents = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let monitor = gtk::gio::VolumeMonitor::get();
+    merge_devices(
+        parse_mounts(&contents),
+        &collect_volume_entries(&monitor),
+        aliases,
+    )
 }
 
 /// Finds the GIO volume backing a sidebar row (mounted or not).

@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+use delima_system::audio::{AppMixer, AppVolume};
 use delima_system::bluetooth::BluetoothDevice;
 use delima_system::network::NetworkDeviceStatus;
 
@@ -69,6 +70,8 @@ struct QuickInner {
     bt_devices: RefCell<Vec<BluetoothQuickDevice>>,
     /// MPRIS2 playback state of the followed player.
     media: RefCell<MediaState>,
+    /// Per-application playback levels, shared by every shell surface.
+    apps: RefCell<AppMixer>,
     notifying: Cell<bool>,
     pending_notify: Cell<bool>,
     listeners: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -242,6 +245,7 @@ impl QuickState {
                 bt_powered: Cell::new(false),
                 bt_devices: RefCell::new(Vec::new()),
                 media: RefCell::new(MediaState::default()),
+                apps: RefCell::new(AppMixer::new()),
                 notifying: Cell::new(false),
                 pending_notify: Cell::new(false),
                 listeners: RefCell::new(Vec::new()),
@@ -420,6 +424,89 @@ impl QuickState {
         }
         *self.inner.media.borrow_mut() = media;
         self.notify();
+    }
+
+    /// Per-application playback rows shared by the panel, the island and the
+    /// tray popover they open.
+    #[must_use]
+    pub fn apps(&self) -> Vec<AppVolume> {
+        self.inner.apps.borrow().rows().to_vec()
+    }
+
+    /// The application mixer as one value, for callers that need the stream
+    /// indexes behind a row.
+    #[must_use]
+    pub fn app_mixer(&self) -> AppMixer {
+        self.inner.apps.borrow().clone()
+    }
+
+    /// Replaces the application mixer from a host read.
+    ///
+    /// Notifies only when a row visibly changed, so an idle poll that reports
+    /// the same playback does not repaint every surface.
+    pub fn set_app_mixer(&self, mixer: AppMixer) {
+        if !self.inner.apps.borrow_mut().replace_rows(mixer.rows().to_vec()) {
+            return;
+        }
+        self.notify();
+    }
+
+    /// Replaces the application rows, keeping the mixer's deduplication.
+    pub fn set_apps(&self, rows: Vec<AppVolume>) {
+        if !self.inner.apps.borrow_mut().replace_rows(rows) {
+            return;
+        }
+        self.notify();
+    }
+
+    /// One application's row, if it is still playing.
+    #[must_use]
+    pub fn app(&self, app_name: &str) -> Option<AppVolume> {
+        self.inner.apps.borrow().find_ignoring_case(app_name).cloned()
+    }
+
+    /// Sets one row's level optimistically while the host write is in flight.
+    ///
+    /// The next host read is still the truth; this keeps the slider and the
+    /// percentage from snapping back between the drag and the read-back.
+    pub fn set_app_percent(&self, app_name: &str, percent: u8) {
+        let rows = {
+            let mixer = self.inner.apps.borrow();
+            let mut rows = mixer.rows().to_vec();
+            let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.app_name.eq_ignore_ascii_case(app_name))
+            else {
+                return;
+            };
+            let percent = percent.min(100);
+            if row.percent == percent {
+                return;
+            }
+            row.percent = percent;
+            rows
+        };
+        self.set_apps(rows);
+    }
+
+    /// Sets one row's mute flag optimistically while the write is in flight.
+    pub fn set_app_muted(&self, app_name: &str, muted: bool) {
+        let rows = {
+            let mixer = self.inner.apps.borrow();
+            let mut rows = mixer.rows().to_vec();
+            let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.app_name.eq_ignore_ascii_case(app_name))
+            else {
+                return;
+            };
+            if row.muted == muted {
+                return;
+            }
+            row.muted = muted;
+            rows
+        };
+        self.set_apps(rows);
     }
 
     /// Adopts a host volume without echoing it back as a write.
@@ -755,6 +842,39 @@ mod tests {
         assert_eq!(state.audio_output(), 1);
         assert!(state.is_muted(), "a device switch is not an unmute");
         assert_eq!(state.volume_percent(), 33);
+    }
+
+    #[test]
+    fn application_rows_are_shared_and_notify_once_per_visible_change() {
+        let state = QuickState::new();
+        let hits = Rc::new(Cell::new(0));
+        let counter = hits.clone();
+        state.connect_changed(move || counter.set(counter.get() + 1));
+
+        state.set_apps(delima_system::audio::mock_app_streams());
+        assert_eq!(state.apps().len(), 2);
+        assert_eq!(hits.get(), 1);
+        // An identical host read is silent, so a poll never repaints.
+        state.set_apps(delima_system::audio::mock_app_streams());
+        assert_eq!(hits.get(), 1);
+        // The shared row is what the popover and Settings both read.
+        assert_eq!(
+            state.app("orbit radio").map(|row| row.percent),
+            Some(45)
+        );
+        assert_eq!(state.app_mixer().find("Prism Player").map(|row| row.percent), Some(72));
+
+        // A per-app level write touches only that row.
+        state.set_app_percent("Orbit Radio", 20);
+        assert_eq!(hits.get(), 2);
+        assert_eq!(state.app("Prism Player").map(|row| row.percent), Some(72));
+        assert_eq!(state.volume_percent(), 72, "the master volume is separate");
+
+        state.set_app_muted("Orbit Radio", true);
+        assert_eq!(hits.get(), 3);
+        assert!(state.app("Orbit Radio").expect("row").muted);
+        assert!(!state.app("Prism Player").expect("row").muted);
+        assert!(!state.is_muted(), "an app mute never mutes the master sink");
     }
 
     #[test]

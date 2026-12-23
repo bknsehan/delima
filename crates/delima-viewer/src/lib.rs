@@ -383,7 +383,7 @@ pub fn slider_to_zoom(value: f64) -> f64 {
     clamp_scale((ln_min + (value / 100.0) * (ln_max - ln_min)).exp())
 }
 
-/// Applies a Ctrl+scroll wheel delta to a zoom factor.
+/// Applies a vertical scroll delta to a zoom factor.
 ///
 /// Negative deltas (wheel up) zoom in; positive deltas zoom out.
 #[must_use]

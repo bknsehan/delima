@@ -235,6 +235,9 @@ fn start_ipc_bridge(view: &Rc<shell_view::ShellView>) {
                     ipc::Command::CloseWorkspaceOverview => {
                         view.apply(crate::shell_state::ShellEvent::CloseWorkspaceOverview)
                     }
+                    ipc::Command::FullscreenEdgeLockChanged { locked } => {
+                        view.apply(crate::shell_state::ShellEvent::FullscreenEdgeLock(locked))
+                    }
                     ipc::Command::IslandEdgeHover(hovered) => {
                         view.apply(crate::shell_state::ShellEvent::IslandEdgeHover(hovered))
                     }

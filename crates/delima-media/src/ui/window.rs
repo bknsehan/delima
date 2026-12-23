@@ -56,32 +56,29 @@ fn session_seed() -> u64 {
 ///
 /// Idle auto-hide applies in both windowed and fullscreen modes, but only
 /// while video is actively playing. Paused, stopped, error, empty and
-/// audio-only states always show the controls, as do hover and recent input.
+/// audio-only states always show the controls, as do active interactions and recent input.
 fn controls_should_be_visible(
     playing: bool,
     has_video: bool,
-    controls_hovered: bool,
+    interacting: bool,
     elapsed: Duration,
 ) -> bool {
-    !playing || !has_video || controls_hovered || elapsed < CONTROLS_IDLE_TIMEOUT
+    !playing || !has_video || interacting || elapsed < CONTROLS_IDLE_TIMEOUT
 }
 
-/// Whether `widget` or one of its descendants contains a mapped popover.
-fn has_open_popover<W: IsA<gtk::Widget> + Clone>(widget: &W) -> bool {
-    let mut pending = vec![widget.clone().upcast::<gtk::Widget>()];
-    while let Some(current) = pending.pop() {
-        if current.is::<gtk::Popover>() && current.get_visible() {
+/// Keep menus and held buttons or sliders usable even when the pointer stops.
+fn controls_in_use(widget: &gtk::Widget) -> bool {
+    if (widget.is::<gtk::Popover>() && widget.is_mapped())
+        || widget.state_flags().contains(gtk::StateFlags::ACTIVE)
+    {
+        return true;
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if controls_in_use(&current) {
             return true;
         }
-        let children = current.observe_children();
-        for index in 0..children.n_items() {
-            if let Some(child) = children
-                .item(index)
-                .and_then(|object| object.downcast::<gtk::Widget>().ok())
-            {
-                pending.push(child);
-            }
-        }
+        child = current.next_sibling();
     }
     false
 }
@@ -125,7 +122,7 @@ pub struct MediaWindow {
     controls_revealer: Revealer,
     syncing: Cell<bool>,
     fullscreen: Cell<bool>,
-    controls_hovered: Cell<bool>,
+    controls_motion: EventControllerMotion,
     cursor_hidden: Cell<bool>,
     last_activity: Cell<Instant>,
     tick_source: RefCell<Option<glib::SourceId>>,
@@ -453,7 +450,7 @@ impl MediaWindow {
             controls_revealer,
             syncing: Cell::new(false),
             fullscreen: Cell::new(false),
-            controls_hovered: Cell::new(false),
+            controls_motion: EventControllerMotion::new(),
             cursor_hidden: Cell::new(false),
             last_activity: Cell::new(Instant::now()),
             tick_source: RefCell::new(None),
@@ -719,45 +716,20 @@ impl MediaWindow {
 
         let weak = Rc::downgrade(self);
         let motion = EventControllerMotion::new();
-        motion.connect_enter({
-            let weak = weak.clone();
-            move |_, _, _| {
-                if let Some(window) = weak.upgrade() {
-                    window.touch_activity();
-                }
-            }
-        });
-        motion.connect_motion(move |_, _, _| {
-            if let Some(window) = weak.upgrade() {
+        motion.set_propagation_phase(PropagationPhase::Capture);
+        // GTK can re-pick the pointer as video frames and controls redraw.
+        // Only a position change should restart the inactivity timer.
+        let last_position = Cell::new(None);
+        motion.connect_motion(move |_, x, y| {
+            if last_position.replace(Some((x, y))) != Some((x, y))
+                && let Some(window) = weak.upgrade()
+            {
                 window.touch_activity();
             }
         });
         self.window.window().add_controller(motion);
-
-        let weak = Rc::downgrade(self);
-        let controls_motion = EventControllerMotion::new();
-        controls_motion.connect_enter({
-            let weak = weak.clone();
-            move |_, _, _| {
-                if let Some(window) = weak.upgrade() {
-                    window.set_controls_hovered(true);
-                }
-            }
-        });
-        controls_motion.connect_motion({
-            let weak = weak.clone();
-            move |_, _, _| {
-                if let Some(window) = weak.upgrade() {
-                    window.set_controls_hovered(true);
-                }
-            }
-        });
-        controls_motion.connect_leave(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.set_controls_hovered(false);
-            }
-        });
-        self.controls_revealer.add_controller(controls_motion);
+        self.controls_revealer
+            .add_controller(self.controls_motion.clone());
 
         let weak = Rc::downgrade(self);
         self.window.window().connect_close_request(move |_| {
@@ -1320,27 +1292,20 @@ impl MediaWindow {
         self.update_auto_hide_controls();
     }
 
-    fn set_controls_hovered(&self, hovered: bool) {
-        let changed = self.controls_hovered.replace(hovered) != hovered;
-        if hovered {
-            self.touch_activity();
-        } else if changed {
-            self.update_auto_hide_controls();
-        }
-    }
-
     fn update_auto_hide_controls(&self) {
         let (playing, has_video) = {
             let player = self.player.borrow();
-            (player.status() == PlaybackStatus::Playing, player.has_video())
+            (
+                player.status() == PlaybackStatus::Playing,
+                player.has_video(),
+            )
         };
-        let hovered = self.controls_hovered.get() || has_open_popover(&self.controls_revealer);
-        let visible = controls_should_be_visible(
-            playing,
-            has_video,
-            hovered,
-            self.last_activity.get().elapsed(),
-        );
+        let elapsed = self.last_activity.get().elapsed();
+        let fullscreen = self.fullscreen.get() || self.window.window().is_fullscreen();
+        let interacting = (!fullscreen && self.controls_motion.contains_pointer())
+            || (elapsed >= CONTROLS_IDLE_TIMEOUT
+                && controls_in_use(self.controls_revealer.upcast_ref()));
+        let visible = controls_should_be_visible(playing, has_video, interacting, elapsed);
         if self.controls_revealer.reveals_child() != visible {
             self.controls_revealer.set_reveal_child(visible);
         }
@@ -1896,6 +1861,40 @@ mod tests {
         assert!(controls_should_be_visible(false, true, false, idle));
         assert!(controls_should_be_visible(true, false, false, idle));
         assert!(controls_should_be_visible(true, true, false, recent));
+    }
+
+    #[gtk::test]
+    fn fullscreen_idle_hides_until_real_motion_or_pause() {
+        let (window, _fixture) = build_window("fullscreen-idle");
+        window.player.borrow_mut().prepared(true, true, 60_000);
+        window.player.borrow_mut().play();
+        window.toggle_fullscreen();
+        let motion = window
+            .window
+            .window()
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .find_map(|c| c.downcast::<EventControllerMotion>().ok())
+            .unwrap();
+        motion.emit_by_name::<()>("motion", &[&30.0_f64, &42.0_f64]);
+        window
+            .last_activity
+            .set(Instant::now() - CONTROLS_IDLE_TIMEOUT);
+        motion.emit_by_name::<()>("motion", &[&30.0_f64, &42.0_f64]);
+        window.update_auto_hide_controls();
+        assert!(!window.controls_revealer.reveals_child());
+        assert!(!window.controls_revealer.can_target());
+        motion.emit_by_name::<()>("motion", &[&31.0_f64, &42.0_f64]);
+        assert!(window.controls_revealer.reveals_child());
+        window
+            .last_activity
+            .set(Instant::now() - CONTROLS_IDLE_TIMEOUT);
+        window.player.borrow_mut().pause();
+        window.update_auto_hide_controls();
+        assert!(window.controls_revealer.reveals_child());
+        window.shutdown();
+        window.window.window().close();
     }
 
     #[gtk::test]

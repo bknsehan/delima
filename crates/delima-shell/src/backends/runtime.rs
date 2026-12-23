@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
+use delima_system::audio::{APP_WRITE_INTERVAL, VolumeWrites};
 
 use crate::backends::{audio, backlight, bluetooth, mpris, network, power, sni};
 use crate::quick_state::{MediaState, PowerMode, QuickState, WifiRow};
@@ -47,6 +48,23 @@ pub struct Runtime {
     bluetooth_refresh: super::Debouncer,
     /// Coalesces a slider drag into one read-back once it settles.
     audio_refresh: super::Debouncer,
+    writes: Rc<RefCell<VolumeWrites>>,
+    playback: RefCell<Option<Rc<delima_system::playback::Playback>>>,
+}
+
+fn write_next(quick: QuickState, writes: Rc<RefCell<VolumeWrites>>, key: String) {
+    gtk::glib::timeout_add_local_once(APP_WRITE_INTERVAL, move || {
+        let Some(level) = writes.borrow_mut().take(&key) else { return };
+        let next = quick.clone();
+        let name = key.clone();
+        audio::set_app_volume(&quick, &name, level, move || {
+            if writes.borrow_mut().pending(&key) {
+                write_next(next, writes, key);
+            } else {
+                audio::refresh_apps(&next);
+            }
+        });
+    });
 }
 
 impl Runtime {
@@ -73,6 +91,8 @@ impl Runtime {
             bluetooth_signals: Rc::new(RefCell::new(None)),
             bluetooth_refresh: super::Debouncer::new(Duration::from_millis(120)),
             audio_refresh: super::Debouncer::new(Duration::from_millis(200)),
+            writes: Default::default(),
+            playback: Default::default(),
         });
         runtime.start_media();
         runtime.start_bluetooth_signals();
@@ -144,10 +164,91 @@ impl Runtime {
         }
     }
 
-    /// Reads the host's audio volume, mute state and output devices.
+    /// Reads global volume, mute and devices. Playback streams subscribe separately.
     pub fn refresh_audio(&self) {
         audio::refresh(&self.quick, &self.volume, &self.mute);
         audio::refresh_devices(&self.quick);
+    }
+
+    /// Subscribe while the application mixer is visible. Keep the Pulse
+    /// fallback separate so a late read cannot replace native node IDs.
+    pub fn watch_apps(self: &Rc<Self>, fallback: impl FnOnce() + 'static) {
+        if super::mock_backends() {
+            fallback();
+            return;
+        }
+        let (playback, updates) = delima_system::playback::Playback::connect();
+        let playback = Rc::new(playback);
+        let active = Rc::downgrade(&playback);
+        self.playback.replace(Some(playback));
+        let weak = Rc::downgrade(self);
+        gtk::glib::spawn_future_local(async move {
+            while let Ok(streams) = updates.recv().await {
+                let Some(runtime) = weak.upgrade() else {
+                    return;
+                };
+                if active.upgrade().is_none() {
+                    return;
+                }
+                runtime
+                    .quick
+                    .set_apps(delima_system::audio::group_streams(&streams));
+            }
+            if active.upgrade().is_some()
+                && let Some(runtime) = weak.upgrade()
+            {
+                runtime.stop_apps();
+                runtime.quick.set_apps(Vec::new());
+                fallback();
+            }
+        });
+    }
+
+    /// Stop a live subscription and invalidate outstanding fallback reads.
+    pub fn stop_apps(&self) {
+        self.playback.borrow_mut().take();
+        audio::cancel_apps_refresh();
+    }
+
+    pub fn watching_apps(&self) -> bool {
+        self.playback.borrow().is_some()
+    }
+
+    /// Reads only the per-application rows.
+    ///
+    /// Called when the Audio page opens and after an application write, so a
+    /// restarted stream or an external mixer change is adopted without also
+    /// re-probing every device.
+    pub fn refresh_apps(&self) {
+        audio::refresh_apps(&self.quick);
+    }
+
+    /// Applies one application's level to every stream it owns.
+    ///
+    /// Keep playback responsive throughout a drag with one writer per app.
+    pub fn set_app_volume(&self, app_name: &str, percent: u8) {
+        self.quick.set_app_percent(app_name, percent);
+        if let Some(playback) = self.playback.borrow().as_ref() {
+            playback.volume(app_name, percent);
+            return;
+        }
+        let key = app_name.to_ascii_lowercase();
+        if self.writes.borrow_mut().submit(&key, percent) {
+            write_next(self.quick.clone(), self.writes.clone(), key);
+        }
+    }
+
+    /// Applies one application's mute state to every stream it owns.
+    pub fn set_app_mute(&self, app_name: &str, muted: bool) {
+        self.quick.set_app_muted(app_name, muted);
+        if let Some(playback) = self.playback.borrow().as_ref() {
+            playback.mute(app_name, muted);
+            return;
+        }
+        let refresh_quick = self.quick.clone();
+        audio::set_app_mute(&self.quick, app_name, muted, move || {
+            audio::refresh_apps(&refresh_quick);
+        });
     }
 
     /// Applies a volume change made by any surface.

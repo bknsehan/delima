@@ -1242,7 +1242,8 @@ impl ItemIface {
         no_prompt()
     }
 
-    async fn get_secret(&self, session: OwnedObjectPath) -> fdo::Result<DBusSecret> {
+    // zbus flattens the outer tuple into reply arguments. Keep Secret as one struct.
+    async fn get_secret(&self, session: OwnedObjectPath) -> fdo::Result<(DBusSecret,)> {
         let mut guard = lock_state(&self.daemon)?;
         guard.refresh()?;
         let cipher = guard
@@ -1261,6 +1262,7 @@ impl ItemIface {
             .item(&self.collection, &self.item_id)
             .ok_or_else(|| fdo::Error::Failed("item does not exist".to_string()))?;
         seal_for_session(&cipher, &session, item.secret.expose(), &item.content_type)
+            .map(|secret| (secret,))
     }
 
     async fn set_secret(

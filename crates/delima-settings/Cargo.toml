@@ -12,7 +12,7 @@ tupai = { path = "../tupai" }
 delima-greeter = { path = "../delima-greeter" }
 delima-gtk-unity = { path = "../delima-gtk-unity" }
 delima-ipc = { path = "../delima-ipc" }
-delima-system = { path = "../delima-system" }
+delima-system = { path = "../delima-system", features = ["native-audio"] }
 gtk.workspace = true
 
 [lints]
