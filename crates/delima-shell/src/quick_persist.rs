@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backends::runtime::Runtime;
 
-use super::{PowerMode, QuickState};
+use super::{OskGamepadButton, OskMouseButton, OskTabletButton, PowerMode, QuickState};
 
 /// Resolves `quick.conf` from the environment values it depends on.
 fn quick_path_from(
@@ -59,6 +59,13 @@ pub struct PersistedQuick {
     /// `set_default_sink`/`set_default_source` before the device list is read.
     pub audio_output_id: String,
     pub audio_input_id: String,
+    /// On-screen keyboard explicit triggers; all off by default.
+    pub osk_controller: bool,
+    pub osk_controller_button: OskGamepadButton,
+    pub osk_mouse: bool,
+    pub osk_mouse_button: OskMouseButton,
+    pub osk_tablet: bool,
+    pub osk_tablet_button: OskTabletButton,
 }
 
 impl Default for PersistedQuick {
@@ -76,6 +83,12 @@ impl Default for PersistedQuick {
             audio_input: 0,
             audio_output_id: String::new(),
             audio_input_id: String::new(),
+            osk_controller: false,
+            osk_controller_button: OskGamepadButton::Select,
+            osk_mouse: false,
+            osk_mouse_button: OskMouseButton::Middle,
+            osk_tablet: false,
+            osk_tablet_button: OskTabletButton::Barrel1,
         }
     }
 }
@@ -96,6 +109,12 @@ pub fn snapshot(quick: &QuickState) -> PersistedQuick {
         audio_input: quick.audio_input(),
         audio_output_id: quick.audio_output_id(),
         audio_input_id: quick.audio_input_id(),
+        osk_controller: quick.osk_controller(),
+        osk_controller_button: quick.osk_controller_button(),
+        osk_mouse: quick.osk_mouse(),
+        osk_mouse_button: quick.osk_mouse_button(),
+        osk_tablet: quick.osk_tablet(),
+        osk_tablet_button: quick.osk_tablet_button(),
     }
 }
 
@@ -132,6 +151,21 @@ pub fn serialize(state: &PersistedQuick) -> String {
     out.push_str(&format!("audio_input = {}\n", state.audio_input));
     out.push_str(&format!("audio_output_id = {}\n", state.audio_output_id));
     out.push_str(&format!("audio_input_id = {}\n", state.audio_input_id));
+    out.push_str(&format!("osk_controller = {}\n", state.osk_controller));
+    out.push_str(&format!(
+        "osk_controller_button = {}\n",
+        state.osk_controller_button.as_str()
+    ));
+    out.push_str(&format!("osk_mouse = {}\n", state.osk_mouse));
+    out.push_str(&format!(
+        "osk_mouse_button = {}\n",
+        state.osk_mouse_button.as_str()
+    ));
+    out.push_str(&format!("osk_tablet = {}\n", state.osk_tablet));
+    out.push_str(&format!(
+        "osk_tablet_button = {}\n",
+        state.osk_tablet_button.as_str()
+    ));
     out
 }
 
@@ -180,6 +214,21 @@ pub fn parse(text: &str) -> Result<PersistedQuick, ()> {
             "audio_input" => state.audio_input = value.parse::<usize>().map_err(|_| ())?,
             "audio_output_id" => state.audio_output_id = value.to_string(),
             "audio_input_id" => state.audio_input_id = value.to_string(),
+            "osk_controller" => state.osk_controller = parse_bool(value)?,
+            // An unknown or malformed binding falls back to the default for
+            // that binding alone instead of rejecting the whole file.
+            "osk_controller_button" => {
+                state.osk_controller_button =
+                    OskGamepadButton::from_name(value).unwrap_or_default();
+            }
+            "osk_mouse" => state.osk_mouse = parse_bool(value)?,
+            "osk_mouse_button" => {
+                state.osk_mouse_button = OskMouseButton::from_name(value).unwrap_or_default();
+            }
+            "osk_tablet" => state.osk_tablet = parse_bool(value)?,
+            "osk_tablet_button" => {
+                state.osk_tablet_button = OskTabletButton::from_name(value).unwrap_or_default();
+            }
             // Unknown keys are ignored for forward compatibility.
             _ => {}
         }
@@ -374,6 +423,14 @@ pub fn restore<B: RestoreBackends + ?Sized>(
     // No backend exists for night light: persist and restore the UI value only.
     quick.set_dnd(saved.dnd);
     quick.set_night_light(saved.night_light);
+
+    // On-screen keyboard triggers are shell-local UI settings with no backend.
+    quick.set_osk_controller(saved.osk_controller);
+    quick.set_osk_controller_button(saved.osk_controller_button);
+    quick.set_osk_mouse(saved.osk_mouse);
+    quick.set_osk_mouse_button(saved.osk_mouse_button);
+    quick.set_osk_tablet(saved.osk_tablet);
+    quick.set_osk_tablet_button(saved.osk_tablet_button);
 }
 
 #[cfg(test)]
@@ -428,6 +485,12 @@ mod tests {
         quick.set_volume(37.5);
         quick.set_brightness(64.0);
         quick.set_bluetooth_state(true, true, Vec::new());
+        quick.set_osk_controller(true);
+        quick.set_osk_controller_button(OskGamepadButton::Start);
+        quick.set_osk_mouse(true);
+        quick.set_osk_mouse_button(OskMouseButton::Right);
+        quick.set_osk_tablet(true);
+        quick.set_osk_tablet_button(OskTabletButton::Barrel2);
         let saved = snapshot(&quick);
         (quick, saved)
     }
@@ -446,6 +509,12 @@ mod tests {
         assert_eq!(saved.audio_input, 1);
         assert_eq!(saved.audio_output_id, "sink-1");
         assert_eq!(saved.audio_input_id, "src-1");
+        assert!(saved.osk_controller);
+        assert_eq!(saved.osk_controller_button, OskGamepadButton::Start);
+        assert!(saved.osk_mouse);
+        assert_eq!(saved.osk_mouse_button, OskMouseButton::Right);
+        assert!(saved.osk_tablet);
+        assert_eq!(saved.osk_tablet_button, OskTabletButton::Barrel2);
 
         save(&path, &saved).unwrap();
         assert_eq!(load(&path), saved);
@@ -481,6 +550,50 @@ mod tests {
         assert_eq!(parsed.volume, 55.0);
         assert_eq!(parsed.wifi, true, "unmentioned fields keep defaults");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osk_bindings_round_trip_through_serialize_and_parse() {
+        let mut saved = PersistedQuick::default();
+        saved.osk_controller = true;
+        saved.osk_controller_button = OskGamepadButton::DPadLeft;
+        saved.osk_mouse = true;
+        saved.osk_mouse_button = OskMouseButton::Extra;
+        saved.osk_tablet = true;
+        saved.osk_tablet_button = OskTabletButton::Barrel2;
+        let text = serialize(&saved);
+        assert!(text.contains("osk_controller_button = dpad_left"));
+        assert!(text.contains("osk_mouse_button = extra"));
+        assert!(text.contains("osk_tablet_button = barrel2"));
+        assert_eq!(parse(&text), Ok(saved));
+    }
+
+    #[test]
+    fn invalid_or_unknown_osk_bindings_fall_back_to_defaults_without_panicking() {
+        let parsed = parse(
+            "osk_controller = true\n\
+             osk_controller_button = not_a_button\n\
+             osk_mouse = true\n\
+             osk_mouse_button = 999\n\
+             osk_tablet = true\n\
+             osk_tablet_button = sideways\n",
+        )
+        .expect("an unknown binding must not reject the whole file");
+        assert!(parsed.osk_controller);
+        assert_eq!(parsed.osk_controller_button, OskGamepadButton::Select);
+        assert!(parsed.osk_mouse);
+        assert_eq!(parsed.osk_mouse_button, OskMouseButton::Middle);
+        assert!(parsed.osk_tablet);
+        assert_eq!(parsed.osk_tablet_button, OskTabletButton::Barrel1);
+        assert_eq!(parsed.dnd, PersistedQuick::default().dnd);
+
+        let unknown_key = parse(
+            "osk_controller_button = whatever\n\
+             osk_future_binding = none\n\
+             debug = true\n",
+        )
+        .expect("unknown keys stay ignored");
+        assert_eq!(unknown_key.osk_controller_button, OskGamepadButton::Select);
     }
 
     #[test]
@@ -708,6 +821,18 @@ mod tests {
         assert!(load(&path).bt_powered);
         quick.set_bluetooth_powered(false);
         assert!(!load(&path).bt_powered);
+        quick.set_osk_controller(true);
+        assert!(load(&path).osk_controller);
+        quick.set_osk_controller_button(OskGamepadButton::North);
+        assert_eq!(load(&path).osk_controller_button, OskGamepadButton::North);
+        quick.set_osk_mouse(true);
+        assert!(load(&path).osk_mouse);
+        quick.set_osk_mouse_button(OskMouseButton::Side);
+        assert_eq!(load(&path).osk_mouse_button, OskMouseButton::Side);
+        quick.set_osk_tablet(true);
+        assert!(load(&path).osk_tablet);
+        quick.set_osk_tablet_button(OskTabletButton::Barrel2);
+        assert_eq!(load(&path).osk_tablet_button, OskTabletButton::Barrel2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

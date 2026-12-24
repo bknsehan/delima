@@ -12,6 +12,7 @@ use gtk::{
 };
 
 use crate::desktop_apps::DesktopApp;
+use crate::ipc::ControlModeWire;
 use crate::pin_state::PinState;
 use crate::recorder::{format_rec_elapsed, format_rec_label};
 use crate::shell_config::PanelSize;
@@ -1320,6 +1321,17 @@ pub(crate) fn update_notification_badge(badge: &Label, trigger: &Button, count: 
 
 type ScrollSlot<T> = Rc<RefCell<Option<Rc<dyn Fn(T)>>>>;
 
+/// Dispatches a non-primary button from the keyboard indicator so the panel's
+/// always-primary click path cannot also toggle on the same press.
+fn dispatch_osk_pointer(slot: &ScrollSlot<u32>, button: u32) {
+    if button == gtk::gdk::BUTTON_PRIMARY {
+        return;
+    }
+    if let Some(callback) = slot.borrow().as_ref() {
+        callback(button);
+    }
+}
+
 /// Bottom panel pinned to the desktop.
 #[derive(Clone)]
 pub struct BottomPanel {
@@ -1328,6 +1340,10 @@ pub struct BottomPanel {
     launcher: GtkBox,
     layout_button: Button,
     layout_label: Label,
+    keyboard_button: Button,
+    keyboard_label: Label,
+    osk_visible: Rc<Cell<bool>>,
+    gamepad_mode: Rc<Cell<ControlModeWire>>,
     tray: GtkBox,
     workspace: GtkBox,
     workspace_area: DrawingArea,
@@ -1363,6 +1379,8 @@ pub struct BottomPanel {
     on_pan_scroll: ScrollSlot<i32>,
     on_tray_click: ScrollSlot<TrayPage>,
     on_layout_click: ScrollSlot<()>,
+    on_osk_click: ScrollSlot<()>,
+    on_osk_pointer: ScrollSlot<u32>,
     on_sidepanel_click: ScrollSlot<()>,
     /// Full screenshot on click; the right-click menu drives every capture mode.
     on_screenshot_click: ScrollSlot<bool>,
@@ -1451,6 +1469,41 @@ impl BottomPanel {
             });
         }
 
+        let keyboard_label = Label::new(None);
+        keyboard_label.add_css_class("tupai-osk-state");
+        let keyboard_button = Button::new();
+        keyboard_button.add_css_class("tupai-indicator");
+        keyboard_button.add_css_class("tupai-osk-indicator");
+        keyboard_button.set_valign(Align::Center);
+        keyboard_button.set_child(Some(&keyboard_label));
+        let keyboard_tip = tupai::i18n::tr("osk.indicator.tooltip");
+        keyboard_button.set_tooltip_text(Some(&keyboard_tip));
+        keyboard_button.update_property(&[gtk::accessible::Property::Label(&keyboard_tip)]);
+        keyboard_label.set_label(&crate::osk::panel_indicator_text(
+            false,
+            ControlModeWire::Normal,
+        ));
+
+        let on_osk_click: ScrollSlot<()> = Rc::new(RefCell::new(None));
+        {
+            let slot = on_osk_click.clone();
+            keyboard_button.connect_clicked(move |_| {
+                if let Some(cb) = slot.borrow().as_ref() {
+                    cb(());
+                }
+            });
+        }
+        let on_osk_pointer: ScrollSlot<u32> = Rc::new(RefCell::new(None));
+        {
+            let slot = on_osk_pointer.clone();
+            let click = gtk::GestureClick::new();
+            click.set_button(0);
+            click.connect_pressed(move |gesture, _, _, _| {
+                dispatch_osk_pointer(&slot, gesture.current_button());
+            });
+            keyboard_button.add_controller(click);
+        }
+
         let (sidepanel_icon, badge) = notification_badge_slot();
 
         let sidepanel_button = Button::new();
@@ -1517,6 +1570,7 @@ impl BottomPanel {
         indicators.append(&layout_button);
         indicators.append(&tray);
         indicators.append(&workspace);
+        indicators.append(&keyboard_button);
         indicators.append(&sidepanel_button);
 
         center.set_start_widget(Some(&clock_button));
@@ -1658,6 +1712,10 @@ impl BottomPanel {
             launcher,
             layout_button,
             layout_label,
+            keyboard_button,
+            keyboard_label,
+            osk_visible: Rc::new(Cell::new(false)),
+            gamepad_mode: Rc::new(Cell::new(ControlModeWire::Normal)),
             tray,
             workspace,
             workspace_area,
@@ -1681,6 +1739,8 @@ impl BottomPanel {
             on_pan_scroll,
             on_tray_click,
             on_layout_click,
+            on_osk_click,
+            on_osk_pointer,
             on_sidepanel_click,
             on_screenshot_click: Rc::new(RefCell::new(None)),
             on_record_click: Rc::new(RefCell::new(None)),
@@ -1781,7 +1841,9 @@ impl BottomPanel {
             || picked.is_ancestor(&self.layout_button);
         let on_workspace = *picked == *self.workspace.upcast_ref::<gtk::Widget>()
             || picked.is_ancestor(&self.workspace);
-        on_layout || on_workspace
+        let on_keyboard = *picked == *self.keyboard_button.upcast_ref::<gtk::Widget>()
+            || picked.is_ancestor(&self.keyboard_button);
+        on_layout || on_workspace || on_keyboard
     }
 
     /// True when `picked` is bare panel chrome, not a control living on it.
@@ -1930,6 +1992,60 @@ impl BottomPanel {
     /// Registers the click handler for the keyboard layout pill.
     pub fn set_layout_click(&self, on_click: impl Fn() + 'static) {
         *self.on_layout_click.borrow_mut() = Some(Rc::new(move |()| on_click()));
+    }
+
+    /// Updates the on-screen keyboard indicator (open/closed and gamepad mode).
+    pub fn set_osk_visible(&self, visible: bool) {
+        self.osk_visible.set(visible);
+        if visible {
+            self.keyboard_button.add_css_class("tupai-osk-on");
+        } else {
+            self.keyboard_button.remove_css_class("tupai-osk-on");
+        }
+        self.keyboard_label
+            .set_label(&crate::osk::panel_indicator_text(
+                visible,
+                self.gamepad_mode.get(),
+            ));
+    }
+
+    /// Updates the gamepad control mode shown by the keyboard indicator.
+    pub fn set_gamepad_mode(&self, mode: ControlModeWire) {
+        self.gamepad_mode.set(mode);
+        self.keyboard_label
+            .set_label(&crate::osk::panel_indicator_text(
+                self.osk_visible.get(),
+                mode,
+            ));
+    }
+
+    /// Registers the always-available primary click on the keyboard indicator.
+    pub fn set_osk_click(&self, on_click: impl Fn() + 'static) {
+        *self.on_osk_click.borrow_mut() = Some(Rc::new(move |()| on_click()));
+    }
+
+    /// Registers the configured non-primary mouse trigger on the indicator.
+    pub fn set_osk_pointer_click(&self, on_click: impl Fn(u32) + 'static) {
+        *self.on_osk_pointer.borrow_mut() = Some(Rc::new(on_click));
+    }
+
+    fn dispatch_osk_pointer_button(&self, button: u32) {
+        dispatch_osk_pointer(&self.on_osk_pointer, button);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn osk_indicator_text(&self) -> String {
+        self.keyboard_label.label().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activate_osk_indicator_for_test(&self) {
+        self.keyboard_button.emit_by_name::<()>("clicked", &[]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pointer_osk_indicator_for_test(&self, button: u32) {
+        self.dispatch_osk_pointer_button(button);
     }
 
     pub fn widget(&self) -> &GtkBox {
@@ -3361,6 +3477,48 @@ mod tests {
             .expect("workspace indicator middle-click");
         middle.emit_by_name::<()>("released", &[&1i32, &0.0f64, &0.0f64]);
         assert_eq!(hits.get(), 1, "middle-click dispatches SnapDominant");
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn keyboard_indicator_reports_state_mode_and_mouse_trigger() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+
+        let clicks = Rc::new(Cell::new(0));
+        let click_counter = clicks.clone();
+        panel.set_osk_click(move || click_counter.set(click_counter.get() + 1));
+        panel.activate_osk_indicator_for_test();
+        assert_eq!(clicks.get(), 1, "primary click always toggles");
+
+        let pointers = Rc::new(RefCell::new(Vec::new()));
+        let pointer_log = pointers.clone();
+        panel.set_osk_pointer_click(move |button| pointer_log.borrow_mut().push(button));
+        panel.pointer_osk_indicator_for_test(gtk::gdk::BUTTON_MIDDLE);
+        panel.pointer_osk_indicator_for_test(gtk::gdk::BUTTON_PRIMARY);
+        assert_eq!(
+            *pointers.borrow(),
+            vec![gtk::gdk::BUTTON_MIDDLE],
+            "only non-primary buttons reach the configurable mouse trigger"
+        );
+
+        panel.set_osk_visible(true);
+        assert!(
+            panel
+                .osk_indicator_text()
+                .contains(&tupai::i18n::tr("osk.state.on"))
+        );
+        panel.set_gamepad_mode(ControlModeWire::Armed);
+        assert!(
+            panel
+                .osk_indicator_text()
+                .contains(&tupai::i18n::tr("osk.gamepad.mode.armed"))
+        );
+        panel.set_osk_visible(false);
+        let text = panel.osk_indicator_text();
+        assert!(text.contains(&tupai::i18n::tr("osk.state.off")));
+        assert!(text.contains(&tupai::i18n::tr("osk.gamepad.mode.armed")));
         clock.stop();
     }
 

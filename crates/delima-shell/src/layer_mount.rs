@@ -103,6 +103,8 @@ pub struct NativeParts {
     pub side_panel: gtk::Widget,
     /// Wallpaper widget, if one was built.
     pub wallpaper: Option<gtk::Widget>,
+    /// On-screen keyboard widget (`delima-osk`).
+    pub osk: gtk::Widget,
 }
 
 /// Handles for the mounted windows.
@@ -135,6 +137,9 @@ pub struct NativeWindows {
     pub sidepanel_window: gtk::Window,
     sidepanel: PopupCtl,
     sidepanel_visible: Rc<Cell<bool>>,
+    /// On-screen keyboard surface (`Layer::Overlay`, `delima-osk`).
+    pub osk_window: gtk::Window,
+    osk: OskCtl,
     /// Wallpaper surface (`Layer::Background`).
     pub wallpaper_window: Option<gtk::Window>,
 }
@@ -169,6 +174,11 @@ impl NativeWindows {
     /// Shows or immediately collapses the dedicated `"delima-osd"` surface.
     pub fn set_osd_visible(&self, visible: bool) {
         self.osd.set(visible);
+    }
+
+    /// Shows or collapses the bottom-anchored `"delima-osk"` keyboard surface.
+    pub fn set_osk_visible(&self, visible: bool) {
+        self.osk.set(visible);
     }
 
     /// Shows the compact `"delima-toast"` surface sized to the toast content,
@@ -209,6 +219,7 @@ impl NativeWindows {
     /// keeps sitting exactly above the bar instead of using the old height.
     pub fn set_panel_height(&self, height: i32) {
         self.panel.set_height(height);
+        self.osk.set_panel_height(height);
         if self.overlay.expanded.get() {
             self.overlay.apply_panel_clearance();
         }
@@ -413,6 +424,7 @@ impl NativeWindows {
             self.osd_window.clone(),
             self.tray_window.clone(),
             self.sidepanel_window.clone(),
+            self.osk_window.clone(),
         ];
         if let Some(wallpaper) = self.wallpaper_window.as_ref() {
             windows.push(wallpaper.clone());
@@ -859,6 +871,60 @@ impl HudVisibility {
             }
         }
     }
+}
+
+/// On-screen keyboard surface controller (`delima-osk`).
+///
+/// Bottom-anchored with exclusive zone `0` so showing it never shifts other
+/// windows, and `KeyboardMode::None` so clicking a key never steals focus.
+/// While hidden it collapses to `1x1` with an empty input region.
+#[derive(Clone)]
+struct OskCtl {
+    window: gtk::Window,
+    stack: gtk::Stack,
+    content: gtk::Widget,
+    visible: Rc<Cell<bool>>,
+}
+
+impl OskCtl {
+    fn set(&self, visible: bool) {
+        self.visible.set(visible);
+        if visible {
+            self.stack.set_visible_child_name(PAGE_ACTIVE);
+            self.window.set_resizable(true);
+            let (min_w, nat_w, _, _) = self.content.measure(gtk::Orientation::Horizontal, -1);
+            let width = nat_w.max(min_w).max(1);
+            let (min_h, nat_h, _, _) = self.content.measure(gtk::Orientation::Vertical, width);
+            let height = nat_h.max(min_h).max(1);
+            self.window.set_size_request(width, height);
+            self.window.set_default_size(width, height);
+            self.window.set_opacity(1.0);
+            if !self.window.is_visible() {
+                self.window.present();
+            }
+            apply_input_region(&self.window, true);
+            self.window.queue_resize();
+            self.window.queue_draw();
+        } else {
+            self.stack.set_visible_child_name(PAGE_COLLAPSED);
+            apply_input_region(&self.window, false);
+            self.window.set_size_request(1, 1);
+            self.window.set_default_size(1, 1);
+            self.window.set_opacity(1.0);
+            self.window.queue_resize();
+            self.window.queue_draw();
+        }
+    }
+
+    fn set_panel_height(&self, height: i32) {
+        self.window
+            .set_margin(Edge::Bottom, osk_bottom_margin(height));
+    }
+}
+
+/// Bottom margin that keeps the keyboard clear of the panel.
+fn osk_bottom_margin(panel_height: i32) -> i32 {
+    panel_height.max(0) + 8
 }
 
 /// Visual-only HUD surface controller (`delima-alt-tab`, `delima-osd`).
@@ -1483,9 +1549,39 @@ pub fn mount(
     };
     install_input_region_invariant(&osd_window, &Rc::new(Cell::new(false)));
 
+    // ---- Overlay: on-screen keyboard (`delima-osk`) ----------------------
+    // Bottom-anchored with exclusive zone 0 and KeyboardMode::None: the
+    // keyboard never shifts windows and never steals focus from the app being
+    // typed into. Hidden it collapses to 1x1 with an empty input region.
+    let osk_window = gtk::Window::builder()
+        .application(application)
+        .decorated(false)
+        .build();
+    osk_window.add_css_class("delima-layer");
+    osk_window.add_css_class("delima-native");
+    osk_window.set_default_size(1, 1);
+    osk_window.set_size_request(1, 1);
+    let osk_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    osk_content.set_halign(gtk::Align::Center);
+    osk_content.set_valign(gtk::Align::End);
+    osk_content.append(&parts.osk);
+    let osk_stack = collapsible_stack(&osk_content, PAGE_COLLAPSED);
+    osk_window.set_child(Some(&osk_stack));
+    configure(
+        &osk_window,
+        Layer::Overlay,
+        &[Edge::Bottom],
+        0,
+        KeyboardMode::None,
+        "delima-osk",
+    );
+    osk_window.set_margin(Edge::Bottom, osk_bottom_margin(panel_height));
+    let osk_visible = Rc::new(Cell::new(false));
+    install_input_region_invariant(&osk_window, &osk_visible);
+
     // Deterministic Layer::Overlay z-order (bottom -> top):
     //   delima-overlay < delima-toast < delima-tray-popover < delima-sidepanel
-    //   < delima-osd < delima-alt-tab
+    //   < delima-osk < delima-osd < delima-alt-tab
     // Presenting all collapsed at startup ensures the Alt+Tab HUD and OSD sit
     // above every other shell surface.
     overlay_window.present();
@@ -1503,6 +1599,8 @@ pub fn mount(
     apply_input_region(&osd_window, false);
     alt_tab_window.present();
     apply_input_region(&alt_tab_window, false);
+    osk_window.present();
+    apply_input_region(&osk_window, false);
 
     let panel = PanelCtl {
         window: panel_window.clone(),
@@ -1562,6 +1660,13 @@ pub fn mount(
         },
         sidepanel_window,
         sidepanel_visible,
+        osk: OskCtl {
+            window: osk_window.clone(),
+            stack: osk_stack,
+            content: osk_content.upcast(),
+            visible: osk_visible,
+        },
+        osk_window,
         wallpaper_window,
     }
 }
@@ -1893,6 +1998,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn osk_bottom_margin_clears_the_panel() {
+        assert_eq!(osk_bottom_margin(0), 8);
+        assert_eq!(osk_bottom_margin(38), 46);
+        assert_eq!(osk_bottom_margin(-5), 8);
     }
 
     #[test]
