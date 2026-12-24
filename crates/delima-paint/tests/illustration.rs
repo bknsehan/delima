@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use delima_paint::document::BlendMode;
 use delima_paint::draft::DraftStore;
 use delima_paint::effects::ImageEffects;
-use delima_paint::model::{BrushMode, FillReference, GradientMode, PaintState, Tool};
+use delima_paint::model::{BrushMode, FillReference, GradientMode, LassoMode, PaintState, Tool};
 use delima_paint::png::{decode_png, ExportOptions};
 use delima_paint::renderer::composite_with_effects;
 use delima_paint::Rgba8;
@@ -522,4 +522,34 @@ fn blend_modes_produce_distinct_expected_results() {
         assert!(pixel.r > 100 && pixel.r < 200, "{mode:?} -> {pixel:?}");
     }
     let _ = base;
+}
+
+#[test]
+fn floating_selection_transform_and_polygon_lasso_workflow() {
+    let tmp = TempDir::new("floating-transform");
+    let mut state = PaintState::blank(100, 80, tmp.store()).unwrap();
+    let layer = state.active_layer().unwrap();
+    paint_dot(&mut state, 30.5, 40.5, 3.0, Rgba8::new(230, 40, 40, 255));
+    assert!(state.set_selection_rect(24.0, 34.0, 38.0, 48.0));
+    assert!(state.copy_selection().is_some());
+    let depth = state.document().undo_depth();
+    assert!(state.paste_selection().unwrap());
+    state.begin_transform().unwrap();
+    state.update_transform(20.0, 0.0, 1.0, 0.0).unwrap();
+    assert!(state.apply_transform().unwrap());
+    assert_eq!(state.document().undo_depth(), depth + 1);
+    // Paste origin (40, 50) + relative dot (6, 6) + transform dx 20.
+    assert!(state.document().pixel(layer, 66, 56).unwrap().a > 0);
+    state.undo().unwrap();
+    assert_eq!(state.document().pixel(layer, 66, 56), Some(Rgba8::TRANSPARENT));
+
+    state.clear_selection();
+    state.set_lasso_mode(LassoMode::Polygon);
+    assert!(!state.polygon_lasso_click(10.0, 10.0, false));
+    assert!(!state.polygon_lasso_click(30.0, 10.0, false));
+    assert!(!state.polygon_lasso_click(30.0, 30.0, false));
+    assert!(state.polygon_lasso_click(10.0, 10.0, false));
+    let mask = state.selection_mask().unwrap();
+    assert!(mask.contains(20, 20));
+    assert!(!mask.contains(5, 5));
 }

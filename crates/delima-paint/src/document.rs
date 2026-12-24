@@ -1496,7 +1496,7 @@ fn resize_grid(
     grid
 }
 
-fn transform_grid(
+pub(crate) fn transform_grid(
     baseline: &TileGrid,
     width: u32,
     height: u32,

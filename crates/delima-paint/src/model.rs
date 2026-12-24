@@ -6,18 +6,21 @@
 //! into continuous document-space samples and renders the dirty tiles returned
 //! by the core stroke engine.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::document::{BlendMode, Document, DocumentError, LayerId};
+use crate::document::{BlendMode, Document, DocumentError, LayerId, transform_grid};
 use crate::draft::{DraftRecord, DraftStore, draft_key_for_path};
 use crate::effects::ImageEffects;
 use crate::format::{self, FormatError};
 use crate::pixel::Rgba8;
 use crate::png::{self, ExportOptions};
 use crate::render::composite_region;
-use crate::selection::{SelectionMask, SelectionShape};
+use crate::selection::{
+    AUTO_CATCH_MAX_ITERATIONS, AUTO_CATCH_MAX_VISITED_PIXELS, AutoCatchResult, SelectionMask,
+    SelectionShape, auto_catch_region,
+};
 use crate::storage::{self, StorageError};
 use crate::stroke::{Brush, StabilizationMode, StrokeMode, StrokeSample, StrokeSession};
 use crate::tile::{TILE_BYTES, TILE_SIZE, Tile, TileCoord, TileGrid};
@@ -188,6 +191,7 @@ pub enum Tool {
     SelectFreehand,
     Gradient,
     Transform,
+    Move,
     Pan,
 }
 
@@ -207,6 +211,13 @@ pub const TOOL_SELECT_FREEHAND: &str = "select-freehand";
 pub const TOOL_GRADIENT: &str = "gradient";
 /// Tool rail id for [`Tool::Transform`].
 pub const TOOL_TRANSFORM: &str = "transform";
+/// Tool rail id for [`Tool::Move`].
+pub const TOOL_MOVE: &str = "move";
+/// Deterministic paste offset in document pixels.
+pub const PASTE_OFFSET: i32 = 16;
+/// Click radius (document pixels) that closes a polygon lasso when clicking
+/// the first vertex.
+pub const POLYGON_LASSO_CLOSE_RADIUS: f32 = 8.0;
 
 impl Tool {
     /// Stable tool id.
@@ -220,6 +231,7 @@ impl Tool {
             Self::SelectFreehand => TOOL_SELECT_FREEHAND,
             Self::Gradient => TOOL_GRADIENT,
             Self::Transform => TOOL_TRANSFORM,
+            Self::Move => TOOL_MOVE,
             Self::Pan => TOOL_PAN,
         }
     }
@@ -235,6 +247,7 @@ impl Tool {
             TOOL_SELECT_FREEHAND => Some(Self::SelectFreehand),
             TOOL_GRADIENT => Some(Self::Gradient),
             TOOL_TRANSFORM => Some(Self::Transform),
+            TOOL_MOVE => Some(Self::Move),
             TOOL_PAN => Some(Self::Pan),
             _ => None,
         }
@@ -251,6 +264,7 @@ impl Tool {
             Self::SelectFreehand => "Freehand Select",
             Self::Gradient => "Gradient",
             Self::Transform => "Transform",
+            Self::Move => "Move",
             Self::Pan => "Pan",
         }
     }
@@ -564,6 +578,59 @@ struct TransformGesture {
     angle: f32,
 }
 
+/// Lasso selection input mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LassoMode {
+    Freehand,
+    Polygon,
+}
+
+/// In-memory clipboard for a copied selection (document pixel space).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionClipboard {
+    /// Clipboard crop width in pixels.
+    pub width: u32,
+    /// Clipboard crop height in pixels.
+    pub height: u32,
+    /// Top-left document position the crop was copied from.
+    pub origin_x: u32,
+    /// Top-left document position the crop was copied from.
+    pub origin_y: u32,
+    /// Row-major straight RGBA8 pixels; pixels outside the selection mask are
+    /// transparent.
+    pub pixels: Vec<Rgba8>,
+}
+
+struct FloatingSelection {
+    layer: LayerId,
+    /// Layer pixels before the floating selection was lifted/previewed.
+    baseline: TileGrid,
+    /// Layer pixels under the floating buffer (selection hole cleared for a
+    /// lifted duplicate, otherwise identical to `baseline`).
+    underlay: TileGrid,
+    pixels: Vec<Rgba8>,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    dx: f32,
+    dy: f32,
+    scale: f32,
+    angle: f32,
+}
+
+struct MoveGesture {
+    layer: LayerId,
+    floating: bool,
+    start_x: f32,
+    start_y: f32,
+    base_dx: f32,
+    base_dy: f32,
+    baseline: Option<TileGrid>,
+    selection: Option<SelectionMask>,
+    dirty_tiles: BTreeSet<TileCoord>,
+}
+
 /// Complete editing state for one Paint window.
 pub struct PaintState {
     document: Document,
@@ -587,6 +654,11 @@ pub struct PaintState {
     gradient_mode: GradientMode,
     selection: Option<SelectionMask>,
     selection_shape: Option<SelectionShape>,
+    clipboard: Option<SelectionClipboard>,
+    floating: Option<FloatingSelection>,
+    move_gesture: Option<MoveGesture>,
+    lasso_mode: LassoMode,
+    polygon_lasso: Vec<(f32, f32)>,
     transform: Option<TransformGesture>,
     project_path: Option<PathBuf>,
     source_image_path: Option<PathBuf>,
@@ -633,6 +705,11 @@ impl PaintState {
             gradient_mode: GradientMode::Linear,
             selection: None,
             selection_shape: None,
+            clipboard: None,
+            floating: None,
+            move_gesture: None,
+            lasso_mode: LassoMode::Freehand,
+            polygon_lasso: Vec::new(),
             transform: None,
             project_path: None,
             source_image_path: None,
@@ -670,6 +747,11 @@ impl PaintState {
             gradient_mode: GradientMode::Linear,
             selection: None,
             selection_shape: None,
+            clipboard: None,
+            floating: None,
+            move_gesture: None,
+            lasso_mode: LassoMode::Freehand,
+            polygon_lasso: Vec::new(),
             transform: None,
             project_path: Some(path.to_path_buf()),
             source_image_path: None,
@@ -736,6 +818,11 @@ impl PaintState {
             gradient_mode: GradientMode::Linear,
             selection: None,
             selection_shape: None,
+            clipboard: None,
+            floating: None,
+            move_gesture: None,
+            lasso_mode: LassoMode::Freehand,
+            polygon_lasso: Vec::new(),
             transform: None,
             project_path: None,
             source_image_path,
@@ -804,6 +891,11 @@ impl PaintState {
             gradient_mode: GradientMode::Linear,
             selection: None,
             selection_shape: None,
+            clipboard: None,
+            floating: None,
+            move_gesture: None,
+            lasso_mode: LassoMode::Freehand,
+            polygon_lasso: Vec::new(),
             transform: None,
             project_path,
             source_image_path: None,
@@ -919,7 +1011,7 @@ impl PaintState {
     /// Whether a drawing gesture is currently in its transaction.
     #[must_use]
     pub fn is_stroking(&self) -> bool {
-        self.gesture.is_some()
+        self.gesture.is_some() || self.move_gesture.is_some()
     }
 
     #[must_use]
@@ -992,6 +1084,44 @@ impl PaintState {
         self.selection.is_some()
     }
 
+    /// Whether a floating selection is currently lifted above the active layer.
+    #[must_use]
+    pub fn has_floating_selection(&self) -> bool {
+        self.floating.is_some()
+    }
+
+    /// Current in-memory clipboard, if any.
+    #[must_use]
+    pub fn selection_clipboard(&self) -> Option<&SelectionClipboard> {
+        self.clipboard.as_ref()
+    }
+
+    /// Current lasso input mode.
+    #[must_use]
+    pub fn lasso_mode(&self) -> LassoMode {
+        self.lasso_mode
+    }
+
+    /// Selects freehand or polygon lasso input.
+    pub fn set_lasso_mode(&mut self, mode: LassoMode) {
+        if self.lasso_mode != mode {
+            self.polygon_lasso.clear();
+        }
+        self.lasso_mode = mode;
+    }
+
+    /// Vertices accumulated for an in-progress polygon lasso.
+    #[must_use]
+    pub fn polygon_lasso_vertices(&self) -> &[(f32, f32)] {
+        &self.polygon_lasso
+    }
+
+    /// Whether a polygon lasso is currently being drawn.
+    #[must_use]
+    pub fn is_drawing_polygon_lasso(&self) -> bool {
+        !self.polygon_lasso.is_empty()
+    }
+
     #[must_use]
     pub fn image_effects(&self) -> ImageEffects {
         self.document.image_effects()
@@ -999,7 +1129,7 @@ impl PaintState {
 
     #[must_use]
     pub fn is_transforming(&self) -> bool {
-        self.transform.is_some()
+        self.transform.is_some() || self.floating.is_some()
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
@@ -1154,7 +1284,11 @@ impl PaintState {
     }
 
     fn require_idle(&self) -> Result<(), PaintError> {
-        if self.gesture.is_some() || self.transform.is_some() {
+        if self.gesture.is_some()
+            || self.move_gesture.is_some()
+            || self.transform.is_some()
+            || self.floating.is_some()
+        {
             Err(PaintError::Busy)
         } else {
             Ok(())
@@ -1210,6 +1344,9 @@ impl PaintState {
         tilt_y: f32,
         mode_override: Option<BrushMode>,
     ) -> Result<StrokeUpdate, PaintError> {
+        if self.tool == Tool::Move {
+            return self.begin_move_gesture(x, y);
+        }
         let mode = match self.tool {
             Tool::Brush => match mode_override.unwrap_or(self.brush_mode) {
                 BrushMode::Paint => StrokeMode::Paint,
@@ -1217,7 +1354,11 @@ impl PaintState {
             },
             _ => return Ok(StrokeUpdate::default()),
         };
-        if self.gesture.is_some() || self.transform.is_some() {
+        if self.gesture.is_some()
+            || self.move_gesture.is_some()
+            || self.transform.is_some()
+            || self.floating.is_some()
+        {
             return Err(PaintError::Busy);
         }
         let layer = self.ensure_active_layer()?;
@@ -1284,6 +1425,9 @@ impl PaintState {
         tilt_x: f32,
         tilt_y: f32,
     ) -> Result<StrokeUpdate, PaintError> {
+        if self.move_gesture.is_some() {
+            return self.update_move_gesture(x, y);
+        }
         if self.gesture.is_none() {
             return Ok(StrokeUpdate::default());
         }
@@ -1339,6 +1483,9 @@ impl PaintState {
         tilt_x: f32,
         tilt_y: f32,
     ) -> Result<StrokeUpdate, PaintError> {
+        if self.move_gesture.is_some() {
+            return self.finish_move_gesture(x, y);
+        }
         if self.gesture.is_none() {
             return Ok(StrokeUpdate::default());
         }
@@ -1397,6 +1544,22 @@ impl PaintState {
     /// The returned dirty tiles are every tile previewed during the gesture
     /// and must be refreshed to remove the cancelled stroke from the canvas.
     pub fn pointer_cancel(&mut self) -> Result<StrokeUpdate, PaintError> {
+        if let Some(mut move_gesture) = self.move_gesture.take() {
+            if move_gesture.floating {
+                if let Some(floating) = self.floating.as_mut() {
+                    floating.dx = move_gesture.base_dx;
+                    floating.dy = move_gesture.base_dy;
+                }
+                let dirty = self.render_floating_preview()?;
+                move_gesture.dirty_tiles.extend(dirty);
+            } else if self.document.is_in_transaction() {
+                self.document.rollback_transaction()?;
+            }
+            return Ok(StrokeUpdate {
+                dirty_tiles: move_gesture.dirty_tiles.into_iter().collect(),
+                dabs: 0,
+            });
+        }
         let dirty_tiles = self
             .gesture
             .as_ref()
@@ -1668,6 +1831,656 @@ impl PaintState {
         had
     }
 
+    fn crop_selection(&self) -> Option<SelectionClipboard> {
+        let mask = self.selection.as_ref()?;
+        if mask.is_empty() {
+            return None;
+        }
+        let (x0, y0, x1, y1) = mask.bounds()?;
+        let layer = self.active_layer?;
+        let paint = self.document.layer(layer).is_some_and(|layer| layer.is_paint());
+        if !paint {
+            return None;
+        }
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let mut pixels = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if mask.contains(x, y) {
+                    pixels.push(self.document.pixel(layer, x, y).unwrap_or(Rgba8::TRANSPARENT));
+                } else {
+                    pixels.push(Rgba8::TRANSPARENT);
+                }
+            }
+        }
+        Some(SelectionClipboard {
+            width,
+            height,
+            origin_x: x0,
+            origin_y: y0,
+            pixels,
+        })
+    }
+
+    /// Copies the active selection from the active layer into the in-memory
+    /// clipboard. Returns `None` (a no-op) when the selection is empty.
+    pub fn copy_selection(&mut self) -> Option<SelectionClipboard> {
+        let clipboard = self.crop_selection()?;
+        self.clipboard = Some(clipboard.clone());
+        Some(clipboard)
+    }
+
+    /// Copies the active selection and clears its pixels from the active layer
+    /// in one undoable transaction. Leaves the source empty.
+    pub fn cut_selection(&mut self) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        let Some(clipboard) = self.crop_selection() else {
+            return Ok(false);
+        };
+        self.clipboard = Some(clipboard);
+        let layer = self.ensure_active_layer()?;
+        if self.document.layer(layer).is_some_and(|layer| layer.alpha_lock()) {
+            return Ok(true);
+        }
+        let mask = self.selection.clone();
+        let dirty: Vec<TileCoord> = self.document.edit(|d| {
+            let grid = d.paint_tiles_mut(layer)?;
+            let mut dirty = BTreeSet::new();
+            if let Some(mask) = &mask
+                && let Some((x0, y0, x1, y1)) = mask.bounds()
+            {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if !mask.contains(x, y) || grid.pixel(x, y) == Rgba8::TRANSPARENT {
+                            continue;
+                        }
+                        let coord = TileCoord::from_pixel(x, y);
+                        grid.tile_mut_or_insert(coord)
+                            .set(x % TILE_SIZE, y % TILE_SIZE, Rgba8::TRANSPARENT);
+                        dirty.insert(coord);
+                    }
+                }
+                for &coord in &dirty {
+                    if grid.tile(coord).is_some_and(|tile| tile.is_empty()) {
+                        grid.remove_tile(coord);
+                    }
+                }
+            }
+            Ok(dirty.into_iter().collect())
+        })?;
+        if !dirty.is_empty() {
+            self.dirty = true;
+        }
+        Ok(true)
+    }
+
+    /// Pastes the in-memory clipboard as a floating selection above the active
+    /// layer, offset deterministically by [`PASTE_OFFSET`]. No-op without a
+    /// prior copy.
+    pub fn paste_selection(&mut self) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        let Some(clipboard) = self.clipboard.clone() else {
+            return Ok(false);
+        };
+        if clipboard.width == 0 || clipboard.height == 0 {
+            return Ok(false);
+        }
+        let layer = self.ensure_active_layer()?;
+        let doc_width = self.document.width() as i32;
+        let doc_height = self.document.height() as i32;
+        let max_x = (doc_width - clipboard.width as i32).max(0);
+        let max_y = (doc_height - clipboard.height as i32).max(0);
+        let origin_x = (clipboard.origin_x as i32 + PASTE_OFFSET).clamp(0, max_x);
+        let origin_y = (clipboard.origin_y as i32 + PASTE_OFFSET).clamp(0, max_y);
+        self.begin_floating(layer, &clipboard, origin_x, origin_y, false)?;
+        Ok(true)
+    }
+
+    /// Lifts a duplicate of the active selection into a floating selection
+    /// above the active layer, clearing the lifted pixels from the layer
+    /// underneath until the floating selection is committed or cancelled.
+    pub fn duplicate_selection(&mut self) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        let Some(clipboard) = self.crop_selection() else {
+            return Ok(false);
+        };
+        let layer = self.ensure_active_layer()?;
+        let origin_x = clipboard.origin_x as i32;
+        let origin_y = clipboard.origin_y as i32;
+        self.begin_floating(layer, &clipboard, origin_x, origin_y, true)?;
+        Ok(true)
+    }
+
+    fn begin_floating(
+        &mut self,
+        layer: LayerId,
+        clipboard: &SelectionClipboard,
+        origin_x: i32,
+        origin_y: i32,
+        lift: bool,
+    ) -> Result<(), PaintError> {
+        self.require_idle()?;
+        self.document.begin_transaction()?;
+        let baseline = match self.document.paint_tiles(layer) {
+            Ok(grid) => grid.clone(),
+            Err(error) => {
+                let _ = self.document.rollback_transaction();
+                return Err(error.into());
+            }
+        };
+        let mut underlay = baseline.clone();
+        if lift && !self.document.layer(layer).is_some_and(|layer| layer.alpha_lock()) {
+            let mut touched = BTreeSet::new();
+            for cy in 0..clipboard.height {
+                for cx in 0..clipboard.width {
+                    let pixel =
+                        clipboard.pixels[(cy as usize) * (clipboard.width as usize) + cx as usize];
+                    if pixel.a == 0 {
+                        continue;
+                    }
+                    let dx = origin_x + cx as i32;
+                    let dy = origin_y + cy as i32;
+                    if dx < 0 || dy < 0 {
+                        continue;
+                    }
+                    let x = dx as u32;
+                    let y = dy as u32;
+                    if x >= self.document.width() || y >= self.document.height() {
+                        continue;
+                    }
+                    if underlay.pixel(x, y) == Rgba8::TRANSPARENT {
+                        continue;
+                    }
+                    let coord = TileCoord::from_pixel(x, y);
+                    underlay
+                        .tile_mut_or_insert(coord)
+                        .set(x % TILE_SIZE, y % TILE_SIZE, Rgba8::TRANSPARENT);
+                    touched.insert(coord);
+                }
+            }
+            for coord in touched {
+                if underlay.tile(coord).is_some_and(|tile| tile.is_empty()) {
+                    underlay.remove_tile(coord);
+                }
+            }
+        }
+        self.floating = Some(FloatingSelection {
+            layer,
+            baseline,
+            underlay,
+            pixels: clipboard.pixels.clone(),
+            width: clipboard.width,
+            height: clipboard.height,
+            origin_x,
+            origin_y,
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            angle: 0.0,
+        });
+        if let Err(error) = self.render_floating_preview() {
+            self.floating = None;
+            let _ = self.document.rollback_transaction();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn render_floating_preview(&mut self) -> Result<Vec<TileCoord>, PaintError> {
+        let Some(layer) = self.floating.as_ref().map(|floating| floating.layer) else {
+            return Ok(Vec::new());
+        };
+        let old = self.document.paint_tiles(layer)?.clone();
+        let doc_width = self.document.width();
+        let doc_height = self.document.height();
+        let alpha_lock = self.document.layer(layer).is_some_and(|layer| layer.alpha_lock());
+        let preview = {
+            let floating = self.floating.as_ref().expect("checked");
+            let mut preview = floating.underlay.clone();
+            let scale = floating.scale.clamp(0.01, 64.0);
+            let radians = floating.angle.to_radians();
+            let (sin_a, cos_a) = radians.sin_cos();
+            let center_x = floating.origin_x as f32 + floating.width as f32 / 2.0;
+            let center_y = floating.origin_y as f32 + floating.height as f32 / 2.0;
+            let inv_scale = 1.0 / scale;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let right = floating.origin_x as f32 + floating.width as f32;
+            let bottom = floating.origin_y as f32 + floating.height as f32;
+            for (px, py) in [
+                (floating.origin_x as f32, floating.origin_y as f32),
+                (right, floating.origin_y as f32),
+                (right, bottom),
+                (floating.origin_x as f32, bottom),
+            ] {
+                let u = (px - center_x) * scale;
+                let v = (py - center_y) * scale;
+                let tx = u * cos_a - v * sin_a + center_x + floating.dx;
+                let ty = u * sin_a + v * cos_a + center_y + floating.dy;
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx);
+                max_y = max_y.max(ty);
+            }
+            let start_x = (min_x.floor() as i32 - 1).max(0) as u32;
+            let start_y = (min_y.floor() as i32 - 1).max(0) as u32;
+            let end_x = ((max_x.ceil() as i32 + 1).max(0) as u32).min(doc_width);
+            let end_y = ((max_y.ceil() as i32 + 1).max(0) as u32).min(doc_height);
+            for y in start_y..end_y {
+                for x in start_x..end_x {
+                    let mx = x as f32 + 0.5 - center_x - floating.dx;
+                    let my = y as f32 + 0.5 - center_y - floating.dy;
+                    let rx = (mx * cos_a + my * sin_a) * inv_scale + center_x;
+                    let ry = (-mx * sin_a + my * cos_a) * inv_scale + center_y;
+                    let fx = rx - floating.origin_x as f32;
+                    let fy = ry - floating.origin_y as f32;
+                    if fx < 0.0
+                        || fy < 0.0
+                        || fx > floating.width as f32
+                        || fy > floating.height as f32
+                    {
+                        continue;
+                    }
+                    let src = sample_buffer_bilinear(
+                        &floating.pixels,
+                        floating.width,
+                        floating.height,
+                        fx,
+                        fy,
+                    );
+                    if src.a == 0 {
+                        continue;
+                    }
+                    let dst = preview.pixel(x, y);
+                    let out = if alpha_lock {
+                        if dst.a == 0 {
+                            continue;
+                        }
+                        let blended = src.over(dst);
+                        Rgba8::new(blended.r, blended.g, blended.b, dst.a)
+                    } else {
+                        src.over(dst)
+                    };
+                    if out != dst {
+                        preview
+                            .tile_mut_or_insert(TileCoord::from_pixel(x, y))
+                            .set(x % TILE_SIZE, y % TILE_SIZE, out);
+                    }
+                }
+            }
+            preview
+        };
+        self.document.replace_paint_tiles(layer, preview)?;
+        Ok(diff_tile_coords(&old, self.document.paint_tiles(layer)?))
+    }
+
+    /// Commits the floating selection into the active layer as one undo step.
+    /// Returns `false` without creating history when the preview is identical
+    /// to the pre-lift pixels (an identity transform).
+    pub fn commit_floating_selection(&mut self) -> Result<bool, PaintError> {
+        if self.gesture.is_some() || self.move_gesture.is_some() || self.transform.is_some() {
+            return Err(PaintError::Busy);
+        }
+        let Some(floating) = self.floating.take() else {
+            return Ok(false);
+        };
+        let current = self.document.paint_tiles(floating.layer)?.clone();
+        if grids_equal(&current, &floating.baseline) {
+            if self.document.is_in_transaction() {
+                self.document.rollback_transaction()?;
+            }
+            return Ok(false);
+        }
+        self.document.commit_transaction()?;
+        self.dirty = true;
+        Ok(true)
+    }
+
+    /// Cancels the floating selection and restores the pre-lift pixels.
+    pub fn cancel_floating_selection(&mut self) -> Result<bool, PaintError> {
+        if self.gesture.is_some() || self.move_gesture.is_some() {
+            return Err(PaintError::Busy);
+        }
+        let Some(_floating) = self.floating.take() else {
+            return Ok(false);
+        };
+        if self.document.is_in_transaction() {
+            self.document.rollback_transaction()?;
+        }
+        Ok(true)
+    }
+
+    /// Adds a polygon-lasso vertex. Returns `true` when the polygon closes into
+    /// a selection (click on the first vertex, or double-click).
+    pub fn polygon_lasso_click(&mut self, x: f32, y: f32, double_click: bool) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        if self.polygon_lasso.is_empty() {
+            self.polygon_lasso.push((x, y));
+            return false;
+        }
+        if double_click {
+            if self.polygon_lasso.len() == 2 {
+                let last = *self.polygon_lasso.last().expect("checked");
+                if (last.0 - x).abs() > f32::EPSILON || (last.1 - y).abs() > f32::EPSILON {
+                    self.polygon_lasso.push((x, y));
+                }
+            }
+            if self.polygon_lasso.len() >= 3 {
+                return self.close_polygon_lasso();
+            }
+            return false;
+        }
+        if self.polygon_lasso.len() >= 3 {
+            let (first_x, first_y) = self.polygon_lasso[0];
+            let dx = x - first_x;
+            let dy = y - first_y;
+            if dx * dx + dy * dy <= POLYGON_LASSO_CLOSE_RADIUS * POLYGON_LASSO_CLOSE_RADIUS {
+                return self.close_polygon_lasso();
+            }
+        }
+        self.polygon_lasso.push((x, y));
+        false
+    }
+
+    /// Double-click completion for the polygon lasso.
+    pub fn polygon_lasso_double_click(&mut self, x: f32, y: f32) -> bool {
+        self.polygon_lasso_click(x, y, true)
+    }
+
+    /// Enter completion for the polygon lasso.
+    pub fn polygon_lasso_enter(&mut self) -> bool {
+        if self.polygon_lasso.len() >= 3 {
+            self.close_polygon_lasso()
+        } else {
+            self.polygon_lasso.clear();
+            false
+        }
+    }
+
+    /// Esc cancellation for the polygon lasso.
+    pub fn polygon_lasso_escape(&mut self) -> bool {
+        if self.polygon_lasso.is_empty() {
+            false
+        } else {
+            self.polygon_lasso.clear();
+            true
+        }
+    }
+
+    fn close_polygon_lasso(&mut self) -> bool {
+        let points = std::mem::take(&mut self.polygon_lasso);
+        if points.len() < 3 {
+            return false;
+        }
+        self.set_selection_polygon(&points)
+    }
+
+    /// Auto-catches the contiguous visible region at `(x, y)` within the
+    /// current fill tolerance and builds a selection mask from its traced
+    /// contour. Samples the visible composite of all layers.
+    pub fn auto_catch_selection(&mut self, x: f32, y: f32) -> Result<bool, PaintError> {
+        Ok(self.auto_catch_selection_detailed(x, y)?.is_some())
+    }
+
+    /// Same as [`Self::auto_catch_selection`], returning the bounded trace
+    /// statistics (visited pixels, iterations and truncation flag).
+    pub fn auto_catch_selection_detailed(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<AutoCatchResult>, PaintError> {
+        self.require_idle()?;
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Ok(None);
+        }
+        let width = self.document.width();
+        let height = self.document.height();
+        let seed_x = x.floor() as u32;
+        let seed_y = y.floor() as u32;
+        if seed_x >= width || seed_y >= height {
+            return Ok(None);
+        }
+        let tolerance = self.fill_tolerance;
+        let document = &self.document;
+        let mut cache: HashMap<TileCoord, Vec<Rgba8>> = HashMap::new();
+        let result = auto_catch_region(
+            width,
+            height,
+            seed_x,
+            seed_y,
+            tolerance,
+            AUTO_CATCH_MAX_VISITED_PIXELS,
+            AUTO_CATCH_MAX_ITERATIONS,
+            |px, py| {
+                let coord = TileCoord::from_pixel(px, py);
+                let x0 = u32::from(coord.tx) * TILE_SIZE;
+                let y0 = u32::from(coord.ty) * TILE_SIZE;
+                let tile_width = TILE_SIZE.min(width - x0);
+                let tile_height = TILE_SIZE.min(height - y0);
+                let tile = cache.entry(coord).or_insert_with(|| {
+                    composite_region(document, x0, y0, tile_width, tile_height)
+                        .unwrap_or_default()
+                });
+                tile[((py - y0) as usize) * (tile_width as usize) + (px - x0) as usize]
+            },
+        );
+        if result.mask.is_empty() {
+            self.clear_selection();
+            return Ok(None);
+        }
+        let contour = result
+            .contours
+            .iter()
+            .max_by_key(|loop_points| loop_points.len())
+            .cloned();
+        self.selection_shape = contour
+            .filter(|loop_points| loop_points.len() >= 3)
+            .map(SelectionShape::Polygon);
+        self.selection = Some(result.mask.clone());
+        Ok(Some(result))
+    }
+
+    fn begin_move_gesture(&mut self, x: f32, y: f32) -> Result<StrokeUpdate, PaintError> {
+        if self.gesture.is_some() || self.move_gesture.is_some() || self.transform.is_some() {
+            return Err(PaintError::Busy);
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return Ok(StrokeUpdate::default());
+        }
+        if let Some(floating) = self.floating.as_ref() {
+            let base_dx = floating.dx;
+            let base_dy = floating.dy;
+            let layer = floating.layer;
+            self.move_gesture = Some(MoveGesture {
+                layer,
+                floating: true,
+                start_x: x,
+                start_y: y,
+                base_dx,
+                base_dy,
+                baseline: None,
+                selection: None,
+                dirty_tiles: BTreeSet::new(),
+            });
+            return Ok(StrokeUpdate::default());
+        }
+        let layer = self.ensure_active_layer()?;
+        if self.document.layer(layer).is_some_and(|layer| layer.alpha_lock()) {
+            return Ok(StrokeUpdate::default());
+        }
+        let baseline = match self.document.paint_tiles(layer) {
+            Ok(grid) => grid.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        self.document.begin_transaction()?;
+        self.move_gesture = Some(MoveGesture {
+            layer,
+            floating: false,
+            start_x: x,
+            start_y: y,
+            base_dx: 0.0,
+            base_dy: 0.0,
+            baseline: Some(baseline),
+            selection: self.selection.clone(),
+            dirty_tiles: BTreeSet::new(),
+        });
+        Ok(StrokeUpdate::default())
+    }
+
+    fn update_move_gesture(&mut self, x: f32, y: f32) -> Result<StrokeUpdate, PaintError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Ok(StrokeUpdate::default());
+        }
+        let (floating, dx, dy) = {
+            let Some(gesture) = self.move_gesture.as_ref() else {
+                return Ok(StrokeUpdate::default());
+            };
+            let dx = if gesture.floating {
+                gesture.base_dx + (x - gesture.start_x)
+            } else {
+                x - gesture.start_x
+            };
+            let dy = if gesture.floating {
+                gesture.base_dy + (y - gesture.start_y)
+            } else {
+                y - gesture.start_y
+            };
+            (gesture.floating, dx, dy)
+        };
+        let dirty = if floating {
+            if let Some(selection) = self.floating.as_mut() {
+                selection.dx = dx;
+                selection.dy = dy;
+            }
+            self.render_floating_preview()?
+        } else {
+            self.render_layer_move(dx, dy)?
+        };
+        if let Some(gesture) = self.move_gesture.as_mut() {
+            gesture.dirty_tiles.extend(dirty.iter().copied());
+        }
+        Ok(StrokeUpdate {
+            dirty_tiles: dirty,
+            dabs: 0,
+        })
+    }
+
+    fn render_layer_move(&mut self, dx: f32, dy: f32) -> Result<Vec<TileCoord>, PaintError> {
+        let (layer, baseline, selection) = {
+            let Some(gesture) = self.move_gesture.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let Some(baseline) = gesture.baseline.as_ref() else {
+                return Ok(Vec::new());
+            };
+            (gesture.layer, baseline.clone(), gesture.selection.clone())
+        };
+        let width = self.document.width();
+        let height = self.document.height();
+        let old = self.document.paint_tiles(layer)?.clone();
+        let mut lifted = TileGrid::new();
+        let mut underlay = baseline.clone();
+        if let Some(mask) = &selection {
+            if let Some((x0, y0, x1, y1)) = mask.bounds() {
+                let mut touched = BTreeSet::new();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if !mask.contains(x, y) {
+                            continue;
+                        }
+                        let pixel = baseline.pixel(x, y);
+                        if pixel.a == 0 {
+                            continue;
+                        }
+                        lifted
+                            .tile_mut_or_insert(TileCoord::from_pixel(x, y))
+                            .set(x % TILE_SIZE, y % TILE_SIZE, pixel);
+                        if underlay.pixel(x, y) != Rgba8::TRANSPARENT {
+                            let coord = TileCoord::from_pixel(x, y);
+                            underlay
+                                .tile_mut_or_insert(coord)
+                                .set(x % TILE_SIZE, y % TILE_SIZE, Rgba8::TRANSPARENT);
+                            touched.insert(coord);
+                        }
+                    }
+                }
+                for coord in touched {
+                    if underlay.tile(coord).is_some_and(|tile| tile.is_empty()) {
+                        underlay.remove_tile(coord);
+                    }
+                }
+            }
+        } else {
+            lifted = baseline;
+            underlay = TileGrid::new();
+        }
+        let moved = transform_grid(&lifted, width, height, dx, dy, 1.0, 0.0);
+        let mut preview = underlay;
+        for coord in moved.sorted_coords() {
+            let Some(tile) = moved.tile(coord) else {
+                continue;
+            };
+            let tx = u32::from(coord.tx) * TILE_SIZE;
+            let ty = u32::from(coord.ty) * TILE_SIZE;
+            let tile_w = TILE_SIZE.min(width.saturating_sub(tx));
+            let tile_h = TILE_SIZE.min(height.saturating_sub(ty));
+            for ly in 0..tile_h {
+                for lx in 0..tile_w {
+                    let src = tile.get(lx, ly);
+                    if src.a == 0 {
+                        continue;
+                    }
+                    let x = tx + lx;
+                    let y = ty + ly;
+                    let dst = preview.pixel(x, y);
+                    let out = src.over(dst);
+                    if out != dst {
+                        preview
+                            .tile_mut_or_insert(TileCoord::from_pixel(x, y))
+                            .set(x % TILE_SIZE, y % TILE_SIZE, out);
+                    }
+                }
+            }
+        }
+        self.document.replace_paint_tiles(layer, preview)?;
+        Ok(diff_tile_coords(&old, self.document.paint_tiles(layer)?))
+    }
+
+    fn finish_move_gesture(&mut self, x: f32, y: f32) -> Result<StrokeUpdate, PaintError> {
+        let update = self.update_move_gesture(x, y)?;
+        let Some(gesture) = self.move_gesture.take() else {
+            return Ok(StrokeUpdate::default());
+        };
+        if gesture.floating {
+            return Ok(StrokeUpdate {
+                dirty_tiles: gesture.dirty_tiles.into_iter().collect(),
+                dabs: 0,
+            });
+        }
+        if gesture.dirty_tiles.is_empty() {
+            if self.document.is_in_transaction() {
+                let _ = self.document.rollback_transaction();
+            }
+            return Ok(StrokeUpdate::default());
+        }
+        if let Err(error) = self.document.commit_transaction() {
+            let _ = self.document.rollback_transaction();
+            return Err(error.into());
+        }
+        self.dirty = true;
+        let mut dirty: BTreeSet<TileCoord> = gesture.dirty_tiles;
+        dirty.extend(update.dirty_tiles);
+        Ok(StrokeUpdate {
+            dirty_tiles: dirty.into_iter().collect(),
+            dabs: 0,
+        })
+    }
+
     /// Samples the visible composite at a document pixel (for the eyedropper).
     pub fn sample_color(&self, x: f32, y: f32) -> Result<Option<Rgba8>, PaintError> {
         if x < 0.0 || y < 0.0 {
@@ -1922,7 +2735,16 @@ impl PaintState {
     }
 
     /// Starts an interactive transform preview on the active paint layer.
+    ///
+    /// When a floating selection exists it is already the transform target;
+    /// this is then a no-op that keeps the floating transaction open.
     pub fn begin_transform(&mut self) -> Result<(), PaintError> {
+        if self.floating.is_some() {
+            if self.gesture.is_some() || self.move_gesture.is_some() {
+                return Err(PaintError::Busy);
+            }
+            return Ok(());
+        }
         self.require_idle()?;
         let layer = self.ensure_active_layer()?;
         self.document.begin_transaction()?;
@@ -1955,6 +2777,19 @@ impl PaintState {
         if !dx.is_finite() || !dy.is_finite() || !scale.is_finite() || !angle.is_finite() {
             return Err(PaintError::Busy);
         }
+        if self.floating.is_some() {
+            if self.gesture.is_some() || self.move_gesture.is_some() {
+                return Err(PaintError::Busy);
+            }
+            if let Some(floating) = self.floating.as_mut() {
+                floating.dx = dx;
+                floating.dy = dy;
+                floating.scale = scale.clamp(0.05, 16.0);
+                floating.angle = angle.clamp(-360.0, 360.0);
+            }
+            self.render_floating_preview()?;
+            return Ok(());
+        }
         let (layer, baseline) = {
             let Some(transform) = self.transform.as_mut() else {
                 return Err(PaintError::Busy);
@@ -1979,6 +2814,9 @@ impl PaintState {
 
     /// Current transform preview parameters `(dx, dy, scale, angle)`.
     pub fn transform_params(&self) -> Option<(f32, f32, f32, f32)> {
+        if let Some(floating) = self.floating.as_ref() {
+            return Some((floating.dx, floating.dy, floating.scale, floating.angle));
+        }
         self.transform
             .as_ref()
             .map(|t| (t.dx, t.dy, t.scale, t.angle))
@@ -1999,7 +2837,13 @@ impl PaintState {
     }
 
     /// Commits the transform as one undo step. Identity transforms rollback.
+    ///
+    /// With a floating selection this commits the floating selection using the
+    /// same pixel-change check as [`Self::commit_floating_selection`].
     pub fn apply_transform(&mut self) -> Result<bool, PaintError> {
+        if self.floating.is_some() {
+            return self.commit_floating_selection();
+        }
         let Some(transform) = self.transform.take() else {
             return Ok(false);
         };
@@ -2019,7 +2863,11 @@ impl PaintState {
     }
 
     /// Cancels the active transform preview and restores the baseline layer.
+    /// With a floating selection this cancels the floating selection.
     pub fn cancel_transform(&mut self) -> Result<bool, PaintError> {
+        if self.floating.is_some() {
+            return self.cancel_floating_selection();
+        }
         let Some(_transform) = self.transform.take() else {
             return Ok(false);
         };
@@ -2126,6 +2974,87 @@ impl PaintState {
     }
 }
 
+fn sample_buffer_bilinear(
+    pixels: &[Rgba8],
+    width: u32,
+    height: u32,
+    fx: f32,
+    fy: f32,
+) -> Rgba8 {
+    if width == 0
+        || height == 0
+        || pixels.len() < (width as usize).saturating_mul(height as usize)
+        || fx < 0.0
+        || fy < 0.0
+        || fx > width as f32
+        || fy > height as f32
+    {
+        return Rgba8::TRANSPARENT;
+    }
+    let cx = fx - 0.5;
+    let cy = fy - 0.5;
+    let x0 = cx.floor() as i32;
+    let y0 = cy.floor() as i32;
+    let tx = cx - cx.floor();
+    let ty = cy - cy.floor();
+    let mut out = [0.0f32; 4];
+    for (oy, wy) in [(0, 1.0 - ty), (1, ty)] {
+        let sy = y0 + oy;
+        if sy < 0 || sy >= height as i32 {
+            continue;
+        }
+        for (ox, wx) in [(0, 1.0 - tx), (1, tx)] {
+            let sx = x0 + ox;
+            if sx < 0 || sx >= width as i32 {
+                continue;
+            }
+            let weight = wx * wy;
+            if weight <= 0.0 {
+                continue;
+            }
+            let p = pixels[(sy as usize) * (width as usize) + sx as usize];
+            let a = f32::from(p.a) / 255.0;
+            out[0] += f32::from(p.r) * a * weight;
+            out[1] += f32::from(p.g) * a * weight;
+            out[2] += f32::from(p.b) * a * weight;
+            out[3] += a * weight;
+        }
+    }
+    if out[3] <= 1.0e-6 {
+        Rgba8::TRANSPARENT
+    } else {
+        let inv = 1.0 / out[3];
+        Rgba8::new(
+            (out[0] * inv).round().clamp(0.0, 255.0) as u8,
+            (out[1] * inv).round().clamp(0.0, 255.0) as u8,
+            (out[2] * inv).round().clamp(0.0, 255.0) as u8,
+            (out[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+}
+
+fn diff_tile_coords(old: &TileGrid, new: &TileGrid) -> Vec<TileCoord> {
+    let mut coords = BTreeSet::new();
+    coords.extend(old.sorted_coords());
+    coords.extend(new.sorted_coords());
+    let mut changed = Vec::new();
+    for coord in coords {
+        let same = match (old.tile(coord), new.tile(coord)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.pixels() == b.pixels(),
+            _ => false,
+        };
+        if !same {
+            changed.push(coord);
+        }
+    }
+    changed
+}
+
+fn grids_equal(a: &TileGrid, b: &TileGrid) -> bool {
+    diff_tile_coords(a, b).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2140,6 +3069,7 @@ mod tests {
             Tool::SelectFreehand,
             Tool::Gradient,
             Tool::Transform,
+            Tool::Move,
             Tool::Pan,
         ] {
             assert_eq!(Tool::from_id(tool.id()), Some(tool));
