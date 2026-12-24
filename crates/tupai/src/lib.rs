@@ -13,6 +13,7 @@ mod css;
 mod dialog;
 mod drawing_color;
 pub mod file_dialog;
+pub mod i18n;
 pub mod mounts;
 mod headerbar;
 mod icons;
@@ -33,6 +34,7 @@ pub use dialog::{TupaiDialog, caption as dialog_caption, scrolled as dialog_scro
 pub use drawing_color::{DrawingColor, TupaiColorButton, TupaiColorPicker};
 pub use file_dialog::*;
 pub use headerbar::{GLASS_CLASS, TupaiHeaderBar};
+pub use i18n::{tr, tr_args};
 pub use inspector::{TupaiInspector, TupaiInspectorSection};
 pub use palette::TupaiPalette;
 pub use sidebar::{SidebarItem, TupaiSidebar};

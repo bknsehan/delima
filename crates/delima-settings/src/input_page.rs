@@ -14,20 +14,26 @@ use delima_ipc::InputConfigRecord;
 use delima_settings::ipc::{BridgeStatus, CompositorBridge, fallback_input_config};
 use gtk::prelude::*;
 use gtk::{Align, Box as GtkBox, Button, DropDown, Entry, Label, Orientation, Scale, SpinButton};
+use tupai::i18n::{self, tr, tr_args};
 use tupai::{ThemeManager, TupaiCard, TupaiSwitch, style};
 
 use crate::ui::{card, heading, key_value, label, padded, row};
 
 /// Compose key options matching `delima-compositor`'s `input.conf` keys.
 const COMPOSE_OPTIONS: [(&str, &str); 7] = [
-    ("None", "none"),
-    ("Right Alt", "ralt"),
-    ("Caps Lock", "caps"),
-    ("Menu Key", "menu"),
-    ("Left Super", "lwin"),
-    ("Right Super", "rwin"),
-    ("Scroll Lock", "scroll"),
+    ("input.compose.none", "none"),
+    ("input.compose.ralt", "ralt"),
+    ("input.compose.caps", "caps"),
+    ("input.compose.menu", "menu"),
+    ("input.compose.lwin", "lwin"),
+    ("input.compose.rwin", "rwin"),
+    ("input.compose.scroll", "scroll"),
 ];
+
+/// Languages offered by the Settings language selector.
+const LANGUAGE_CODES: [&str; 3] = ["en", "id", "es"];
+/// Catalog keys naming each offered language (endonyms in every catalog).
+const LANGUAGE_KEYS: [&str; 3] = ["language.en", "language.id", "language.es"];
 
 /// Popular layouts shown first in the quick-add dropdown.
 const POPULAR_LAYOUT_CODES: [&str; 15] = [
@@ -82,14 +88,19 @@ pub(crate) fn pointer(theme: &ThemeManager, bridge: &CompositorBridge) -> GtkBox
 }
 fn build_page(theme: &ThemeManager, bridge: &CompositorBridge, mouse: bool) -> GtkBox {
     let page = padded();
-    heading(
-        &page,
-        if mouse {
-            "Pointer speed, touchpad gestures and pen tablet."
-        } else {
-            "Keyboard layouts, input methods, region and clock."
-        },
-    );
+    populate_page(&page, theme, bridge, mouse);
+    page
+}
+
+/// Builds (or rebuilds after a language switch) the page contents in `page`.
+fn populate_page(page: &GtkBox, theme: &ThemeManager, bridge: &CompositorBridge, mouse: bool) {
+    clear_box(page);
+    let subtitle = if mouse {
+        "Pointer speed, touchpad gestures and pen tablet.".to_string()
+    } else {
+        tr("input.subtitle")
+    };
+    heading(page, &subtitle);
 
     let state = Rc::new(InputPage::new(bridge.clone()));
     page.append(state.banner_card.widget());
@@ -98,7 +109,22 @@ fn build_page(theme: &ThemeManager, bridge: &CompositorBridge, mouse: bool) -> G
     } else {
         page.append(state.keyboard_card.widget());
         page.append(ime_card().widget());
-        page.append(region_clock_card(theme).widget());
+        let on_language_changed: Rc<dyn Fn()> = {
+            let weak = page.downgrade();
+            let theme = theme.clone();
+            let bridge = bridge.clone();
+            Rc::new(move || {
+                let weak = weak.clone();
+                let theme = theme.clone();
+                let bridge = bridge.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    if let Some(page) = weak.upgrade() {
+                        populate_page(&page, &theme, &bridge, false);
+                    }
+                });
+            })
+        };
+        page.append(region_clock_card(theme, on_language_changed).widget());
     }
 
     state.refresh_from_bridge();
@@ -124,8 +150,6 @@ fn build_page(theme: &ThemeManager, bridge: &CompositorBridge, mouse: bool) -> G
             state.refresh_from_bridge();
         });
     }
-
-    page
 }
 
 struct InputPage {
@@ -168,28 +192,25 @@ struct InputPage {
 
 impl InputPage {
     fn new(bridge: CompositorBridge) -> Self {
-        let banner_card = card("Input Backend", None);
+        let banner_card = card(&tr("input.banner.title"), None);
         let banner_label = label("", Some("tupai-caption"));
         banner_card.add(&banner_label);
 
         let keyboard_card = card(
-            "Keyboard Layouts & Input Method",
-            Some(
-                "Configured XKB layouts, compose key, and repeat timing. \
-                 Super+Space cycles layouts when more than 1 layout is active.",
-            ),
+            &tr("input.keyboard.title"),
+            Some(&tr("input.keyboard.subtitle")),
         );
         let layout_list_box = GtkBox::new(Orientation::Vertical, 6);
         keyboard_card.add(&layout_list_box);
 
         let switch_row = row(8);
-        let next_layout_btn = Button::with_label("Next Layout (Super+Space)");
+        let next_layout_btn = Button::with_label(&tr("input.next_layout"));
         next_layout_btn.add_css_class(style::SECONDARY);
         switch_row.append(&next_layout_btn);
         keyboard_card.add(&switch_row);
 
         let add_section = GtkBox::new(Orientation::Vertical, 6);
-        add_section.append(&label("Add Layout", Some("tupai-caption")));
+        add_section.append(&label(&tr("input.add_layout"), Some("tupai-caption")));
         let preset_row = row(8);
         let available_layouts = available_layouts();
         let preset_labels: Vec<String> = available_layouts
@@ -199,44 +220,48 @@ impl InputPage {
         let preset_label_refs: Vec<&str> = preset_labels.iter().map(String::as_str).collect();
         let preset_dropdown = DropDown::from_strings(&preset_label_refs);
         preset_row.append(&preset_dropdown);
-        let add_preset_btn = Button::with_label("Add Preset");
+        let add_preset_btn = Button::with_label(&tr("input.add_preset"));
         add_preset_btn.add_css_class(style::SECONDARY);
         preset_row.append(&add_preset_btn);
         add_section.append(&preset_row);
 
         let custom_row = row(8);
         let custom_code_entry = Entry::new();
-        custom_code_entry.set_placeholder_text(Some("XKB code (e.g. us, pl)"));
+        custom_code_entry.set_placeholder_text(Some(&tr("input.xkb_code_placeholder")));
         custom_code_entry.set_width_chars(16);
         custom_row.append(&custom_code_entry);
 
         let custom_variant_entry = Entry::new();
-        custom_variant_entry.set_placeholder_text(Some("Variant (optional)"));
+        custom_variant_entry.set_placeholder_text(Some(&tr("input.variant_placeholder")));
         custom_variant_entry.set_width_chars(16);
         custom_row.append(&custom_variant_entry);
 
-        let add_custom_btn = Button::with_label("Add Custom");
+        let add_custom_btn = Button::with_label(&tr("input.add_custom"));
         add_custom_btn.add_css_class(style::FLAT);
         custom_row.append(&add_custom_btn);
         add_section.append(&custom_row);
         keyboard_card.add(&add_section);
 
         let compose_box = GtkBox::new(Orientation::Vertical, 4);
-        compose_box.append(&label("Compose Key", Some("tupai-caption")));
-        let compose_labels: Vec<&str> = COMPOSE_OPTIONS.iter().map(|(label, _)| *label).collect();
-        let compose_dropdown = DropDown::from_strings(&compose_labels);
+        compose_box.append(&label(&tr("input.compose_key"), Some("tupai-caption")));
+        let compose_labels: Vec<String> = COMPOSE_OPTIONS
+            .iter()
+            .map(|(key, _)| tr(key))
+            .collect();
+        let compose_label_refs: Vec<&str> = compose_labels.iter().map(String::as_str).collect();
+        let compose_dropdown = DropDown::from_strings(&compose_label_refs);
         compose_dropdown.set_halign(Align::Start);
         compose_box.append(&compose_dropdown);
         keyboard_card.add(&compose_box);
 
         let repeat_row = row(12);
-        repeat_row.append(&label("Repeat Delay (ms)", Some("tupai-popover-key")));
+        repeat_row.append(&label(&tr("input.repeat_delay"), Some("tupai-popover-key")));
         let delay_spin = SpinButton::with_range(1.0, 5000.0, 25.0);
         delay_spin.set_digits(0);
         delay_spin.set_width_chars(5);
         repeat_row.append(&delay_spin);
 
-        repeat_row.append(&label("Repeat Rate (Hz)", Some("tupai-popover-key")));
+        repeat_row.append(&label(&tr("input.repeat_rate"), Some("tupai-popover-key")));
         let rate_spin = SpinButton::with_range(1.0, 200.0, 1.0);
         rate_spin.set_digits(0);
         rate_spin.set_width_chars(4);
@@ -321,16 +346,10 @@ impl InputPage {
 
     fn refresh_from_bridge(self: &Rc<Self>) {
         let status = self.bridge.status();
-        self.banner_label.set_label(match status {
-            BridgeStatus::Connected => {
-                "Connected to delima-compositor; changes apply live and persist to ~/.config/delima/input.conf."
-            }
-            BridgeStatus::Mocked => {
-                "Mocked run: compositor IPC disabled; showing read-only default input settings."
-            }
-            BridgeStatus::Disconnected => {
-                "Compositor socket not reachable; showing read-only local fallback from input.conf/defaults."
-            }
+        self.banner_label.set_label(&match status {
+            BridgeStatus::Connected => tr("input.banner.connected"),
+            BridgeStatus::Mocked => tr("input.banner.mocked"),
+            BridgeStatus::Disconnected => tr("input.banner.disconnected"),
         });
         self.banner_card
             .widget()
@@ -360,9 +379,9 @@ impl InputPage {
         rec.active_layout = layout_state.active;
         *self.record.borrow_mut() = rec.clone();
         self.render_layout_list(&rec);
-        self.keyboard_status.set_label(&format!(
-            "Active layout: {} ({})",
-            layout_state.name, layout_state.code
+        self.keyboard_status.set_label(&tr_args(
+            "input.active_layout_status",
+            &[("name", &layout_state.name), ("code", &layout_state.code)],
         ));
     }
 
@@ -463,16 +482,20 @@ impl InputPage {
             };
             text_col.append(&label(&title, Some("tupai-value")));
             text_col.append(&label(
-                if is_active {
-                    "Active layout"
+                &tr(if is_active {
+                    "input.layout_active"
                 } else {
-                    "Configured layout"
-                },
+                    "input.layout_configured"
+                }),
                 Some("tupai-caption"),
             ));
             row_box.append(&text_col);
 
-            let activate_btn = Button::with_label(if is_active { "Active" } else { "Activate" });
+            let activate_btn = Button::with_label(&tr(if is_active {
+                "input.layout_active_btn"
+            } else {
+                "input.layout_activate_btn"
+            }));
             activate_btn.set_valign(Align::Center);
             if is_active {
                 activate_btn.add_css_class(style::PRIMARY);
@@ -488,12 +511,12 @@ impl InputPage {
             }
             row_box.append(&activate_btn);
 
-            let remove_btn = Button::with_label("Remove");
+            let remove_btn = Button::with_label(&tr("input.layout_remove_btn"));
             remove_btn.set_valign(Align::Center);
             remove_btn.add_css_class(style::DESTRUCTIVE);
             remove_btn.set_sensitive(live && can_remove);
             if !can_remove {
-                remove_btn.set_tooltip_text(Some("At least one keyboard layout must remain"));
+                remove_btn.set_tooltip_text(Some(&tr("input.layout_remove_tooltip")));
             }
             {
                 let this = Rc::clone(self);
@@ -511,9 +534,8 @@ impl InputPage {
         if self.apply_btn.tooltip_text().is_some() {
             return;
         }
-        self.apply_btn.set_tooltip_text(Some(
-            "Apply and save input settings to ~/.config/delima/input.conf",
-        ));
+        self.apply_btn
+            .set_tooltip_text(Some(&tr("input.apply_tooltip")));
         self.refresh_btn
             .set_tooltip_text(Some("Re-query current input configuration from compositor"));
 
@@ -522,7 +544,7 @@ impl InputPage {
             self.next_layout_btn.connect_clicked(move |_| {
                 if this.bridge.switch_keyboard_layout() {
                     this.keyboard_status
-                        .set_label("Switched to next keyboard layout.");
+                        .set_label(&tr("input.switched_next"));
                 }
             });
         }
@@ -550,7 +572,7 @@ impl InputPage {
                 if code.is_empty() || code.contains([',', ' ']) {
                     this.custom_code_entry.add_css_class("tupai-invalid");
                     this.keyboard_status
-                        .set_label("Enter a single XKB layout code (for example `us` or `jp`).");
+                        .set_label(&tr("input.invalid_xkb_code"));
                     return;
                 }
                 this.custom_code_entry.remove_css_class("tupai-invalid");
@@ -740,10 +762,12 @@ impl InputPage {
         let rec = self.record.borrow().clone();
         if self.bridge.apply_input_config(rec) {
             self.keyboard_status
-                .set_label("Saved to ~/.config/delima/input.conf and applied live.");
+                .set_label(&tr("input.saved_live"));
             self.pointer_status
                 .set_label("Saved to ~/.config/delima/input.conf and applied live.");
         } else {
+            self.keyboard_status
+                .set_label(&tr("input.apply_failed"));
             self.pointer_status
                 .set_label("Failed to send ApplyInputConfig to compositor.");
         }
@@ -753,44 +777,104 @@ impl InputPage {
 /// IME / Multilingual Input Card probing `fcitx5`, `ibus`, and IM env vars.
 fn ime_card() -> TupaiCard {
     let card = card(
-        "IME & Multilingual Input",
-        Some(
-            "Probes installed input method frameworks and environment variables. \
-             delima-compositor provides native zwp_text_input_v3 and zwp_input_method_v2 \
-             support (Fcitx5 ready).",
-        ),
+        &tr("input.ime.title"),
+        Some(&tr("input.ime.subtitle")),
     );
     let fcitx5 = delima_system::tool_available("fcitx5");
     let ibus = delima_system::tool_available("ibus");
     card.add(&key_value(
-        "Fcitx5",
-        if fcitx5 {
-            "Installed (ready)"
+        &tr("input.ime.fcitx5"),
+        &tr(if fcitx5 {
+            "input.ime.installed_ready"
         } else {
-            "Not installed"
-        },
+            "input.ime.not_installed"
+        }),
     ));
     card.add(&key_value(
-        "IBus",
-        if ibus { "Installed" } else { "Not installed" },
+        &tr("input.ime.ibus"),
+        &tr(if ibus {
+            "input.ime.installed"
+        } else {
+            "input.ime.not_installed"
+        }),
     ));
     card.add(&key_value("GTK_IM_MODULE", &env_or_unset("GTK_IM_MODULE")));
     card.add(&key_value("QT_IM_MODULE", &env_or_unset("QT_IM_MODULE")));
     card
 }
 
-/// Region & Clock Card with locale readout and live 24-hour clock switch.
-fn region_clock_card(theme: &ThemeManager) -> TupaiCard {
+fn language_name(code: &str) -> String {
+    match code {
+        "en" => tr("language.en"),
+        "id" => tr("language.id"),
+        "es" => tr("language.es"),
+        other => other.to_string(),
+    }
+}
+
+fn active_language_label(code: &str) -> String {
+    let name = language_name(code);
+    tr_args("input.active_language", &[("language", &name)])
+}
+
+fn language_dropdown(active: &str) -> DropDown {
+    let labels: Vec<String> = LANGUAGE_KEYS.iter().map(|key| tr(key)).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let dropdown = DropDown::from_strings(&refs);
+    let index = LANGUAGE_CODES
+        .iter()
+        .position(|code| *code == active)
+        .unwrap_or(0);
+    dropdown.set_selected(index as u32);
+    dropdown
+}
+
+/// Region & Clock Card with language selection, active language readout and
+/// live 24-hour clock switch.
+fn region_clock_card(theme: &ThemeManager, on_language_changed: Rc<dyn Fn()>) -> TupaiCard {
     let card = card(
-        "Region & Clock",
-        Some("Locale readout and live 12-hour / 24-hour shell clock formatting."),
+        &tr("input.region.title"),
+        Some(&tr("input.region.subtitle")),
     );
-    card.add(&key_value("LANG", &env_or_default("LANG")));
-    card.add(&key_value("LC_TIME", &env_or_default("LC_TIME")));
+    let active_language = i18n::current_language();
+    let language_row = GtkBox::new(Orientation::Horizontal, 10);
+    let language_key = label(&tr("input.language"), Some("tupai-popover-key"));
+    language_key.set_width_chars(22);
+    language_row.append(&language_key);
+    let dropdown = language_dropdown(&active_language);
+    language_row.append(&dropdown);
+    card.add(&language_row);
+    let active_label = label(
+        &active_language_label(&active_language),
+        Some("tupai-caption"),
+    );
+    card.add(&active_label);
+    {
+        let active_label = active_label.clone();
+        dropdown.connect_selected_notify(move |dropdown| {
+            let Some(code) = LANGUAGE_CODES.get(dropdown.selected() as usize) else {
+                return;
+            };
+            match i18n::write_locale_conf(code) {
+                Ok(_) => {
+                    let language = i18n::reload();
+                    active_label.set_label(&active_language_label(&language));
+                    on_language_changed();
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    active_label.set_label(&tr_args(
+                        "input.locale_write_failed",
+                        &[("error", &message)],
+                    ));
+                }
+            }
+        });
+    }
 
     let line = GtkBox::new(Orientation::Horizontal, 8);
     line.set_halign(Align::Fill);
-    let title = label("24-Hour Clock", None);
+    let title = label(&tr("input.clock_24h"), None);
     title.set_wrap(false);
     title.set_hexpand(true);
     line.append(&title);
@@ -798,7 +882,7 @@ fn region_clock_card(theme: &ThemeManager) -> TupaiCard {
     line.append(switch.widget());
     card.add(&line);
 
-    let hint = label(clock_hint(theme.clock_24h()), Some("tupai-caption"));
+    let hint = label(&clock_hint(theme.clock_24h()), Some("tupai-caption"));
     card.add(&hint);
 
     let syncing = Rc::new(Cell::new(false));
@@ -811,13 +895,13 @@ fn region_clock_card(theme: &ThemeManager) -> TupaiCard {
                 return;
             }
             theme.set_clock_24h(enabled);
-            hint.set_label(clock_hint(enabled));
+            hint.set_label(&clock_hint(enabled));
         });
     }
     let watched = theme.clone();
     theme.connect_appearance_changed(move || {
         let enabled = watched.clock_24h();
-        hint.set_label(clock_hint(enabled));
+        hint.set_label(&clock_hint(enabled));
         if switch.is_active() == enabled {
             return;
         }
@@ -828,26 +912,19 @@ fn region_clock_card(theme: &ThemeManager) -> TupaiCard {
     card
 }
 
-fn clock_hint(clock_24h: bool) -> &'static str {
-    if clock_24h {
-        "24-hour format (e.g. 14:30) — synced live via appearance.conf."
+fn clock_hint(clock_24h: bool) -> String {
+    tr(if clock_24h {
+        "input.clock_hint_24"
     } else {
-        "12-hour format (e.g. 2:30 PM) — synced live via appearance.conf."
-    }
+        "input.clock_hint_12"
+    })
 }
 
 fn env_or_unset(name: &str) -> String {
     std::env::var(name)
         .ok()
         .filter(|val| !val.trim().is_empty())
-        .unwrap_or_else(|| "Unset".to_string())
-}
-
-fn env_or_default(name: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .filter(|val| !val.trim().is_empty())
-        .unwrap_or_else(|| "System default".to_string())
+        .unwrap_or_else(|| tr("input.ime.unset"))
 }
 
 fn speed_slider(title: &str) -> (GtkBox, Label, Scale) {
@@ -1057,6 +1134,20 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    static I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn i18n_lock() -> std::sync::MutexGuard<'static, ()> {
+        I18N_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn english_lock() -> std::sync::MutexGuard<'static, ()> {
+        let guard = i18n_lock();
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
+        guard
+    }
+
     fn temp_conf(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1108,6 +1199,7 @@ mod tests {
         if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
             return;
         }
+        let _guard = english_lock();
         let conf = temp_conf("scroll");
         let theme = ThemeManager::install_with_path(conf.clone());
         let bridge = CompositorBridge::connect_to(PathBuf::from("/tmp/nonexistent-delima.sock"));
@@ -1202,9 +1294,10 @@ mod tests {
         if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
             return;
         }
+        let _guard = english_lock();
         let path = temp_conf("clock");
         let theme = ThemeManager::install_with_path(path.clone());
-        let card = region_clock_card(&theme);
+        let card = region_clock_card(&theme, Rc::new(|| {}));
 
         fn find_switch(widget: &gtk::Widget) -> Option<gtk::Switch> {
             if let Some(sw) = widget.downcast_ref::<gtk::Switch>() {
@@ -1246,6 +1339,7 @@ mod tests {
         if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
             return;
         }
+        let _guard = english_lock();
         let bridge = CompositorBridge::connect_to(PathBuf::from("/tmp/nonexistent-delima.sock"));
         let state = Rc::new(InputPage::new(bridge));
         state.refresh_from_bridge();
@@ -1258,6 +1352,7 @@ mod tests {
         if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
             return;
         }
+        let _guard = english_lock();
         let conf = temp_conf("page");
         let theme = ThemeManager::install_with_path(conf.clone());
         let bridge = CompositorBridge::connect_to(PathBuf::from("/tmp/nonexistent-delima.sock"));
@@ -1295,5 +1390,39 @@ mod tests {
         }
         window.close();
         let _ = std::fs::remove_file(conf);
+    }
+
+    #[test]
+    fn language_selector_labels_and_active_readout_translate() {
+        let _guard = english_lock();
+        let dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("locale")];
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("id", &dirs));
+        assert_eq!(language_name("id"), "Bahasa Indonesia");
+        assert_eq!(active_language_label("id"), "Bahasa aktif: Bahasa Indonesia");
+        assert_eq!(clock_hint(true), "Format 24 jam (mis. 14:30) — disinkronkan langsung melalui appearance.conf.");
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("es", &dirs));
+        assert_eq!(active_language_label("es"), "Idioma activo: Español");
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
+        assert_eq!(active_language_label("en"), "Active language: English");
+    }
+
+    #[gtk::test]
+    fn language_dropdown_selects_the_active_language() {
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let _guard = english_lock();
+        let dropdown = language_dropdown("id");
+        assert_eq!(dropdown.selected(), 1);
+        let dropdown = language_dropdown("es");
+        assert_eq!(dropdown.selected(), 2);
+        let dropdown = language_dropdown("en");
+        assert_eq!(dropdown.selected(), 0);
     }
 }

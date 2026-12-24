@@ -353,30 +353,39 @@ impl Page {
         }
     }
 
-    /// Sidebar label.
+    /// Stable catalog key backing [`Self::title`].
+    #[must_use]
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Self::Wallpaper => "settings.page.wallpaper",
+            Self::Desktop => "settings.page.desktop",
+            Self::Mouse => "settings.page.mouse",
+            Self::Shortcuts => "settings.page.shortcuts",
+            Self::Privacy => "settings.page.privacy",
+            Self::Appearance => "settings.page.appearance",
+            Self::Accounts => "settings.page.accounts",
+            Self::DefaultApps => "settings.page.default_apps",
+            Self::Display => "settings.page.display",
+            Self::Audio => "settings.page.audio",
+            Self::Network => "settings.page.network",
+            Self::Bluetooth => "settings.page.bluetooth",
+            Self::Input => "settings.page.input",
+            Self::Power => "settings.page.power",
+            Self::Workspaces => "settings.page.workspaces",
+            Self::Greeter => "settings.page.greeter",
+            Self::Waydroid => "settings.page.waydroid",
+            Self::Win => "settings.page.win",
+            Self::About => "settings.page.about",
+        }
+    }
+
+    /// Sidebar label, localised through the active Tupai catalog.
+    ///
+    /// The return type stays `&'static str` so existing callers keep compiling;
+    /// `tupai::i18n::tr_static` interns each distinct translation once.
     #[must_use]
     pub fn title(self) -> &'static str {
-        match self {
-            Self::Wallpaper => "Wallpaper",
-            Self::Desktop => "Desktop & Panel",
-            Self::Mouse => "Mouse & Touchpad",
-            Self::Shortcuts => "Keyboard Shortcuts",
-            Self::Privacy => "Privacy & Clipboard",
-            Self::Appearance => "Appearance",
-            Self::Accounts => "Accounts",
-            Self::DefaultApps => "Default Apps",
-            Self::Display => "Display",
-            Self::Audio => "Audio",
-            Self::Network => "Network",
-            Self::Bluetooth => "Bluetooth",
-            Self::Input => "Language & Keyboard",
-            Self::Power => "Power",
-            Self::Workspaces => "Workspaces",
-            Self::Greeter => "Login Screen",
-            Self::Waydroid => "Waydroid",
-            Self::Win => "Windows Applications",
-            Self::About => "About System",
-        }
+        tupai::i18n::tr_static(self.title_key())
     }
 
     /// Sidebar icon name.
@@ -428,9 +437,12 @@ impl Page {
         if value == "workspaces & shortcuts" {
             return Some(Self::Workspaces);
         }
-        Self::ALL
-            .into_iter()
-            .find(|page| page.id() == value || page.title().eq_ignore_ascii_case(&value))
+        Self::ALL.into_iter().find(|page| {
+            page.id() == value
+                || page.title().eq_ignore_ascii_case(&value)
+                || tupai::i18n::english(page.title_key())
+                    .is_some_and(|title| title.eq_ignore_ascii_case(&value))
+        })
     }
 
     /// Parses a `--page` value (alias of [`Page::parse`] for CLI callers).
@@ -530,8 +542,20 @@ pub fn resolve_page(requested: Option<&str>, waydroid: bool, win: bool) -> Page 
 }
 
 #[cfg(test)]
+pub(crate) fn i18n_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn english_lock() -> std::sync::MutexGuard<'static, ()> {
+        let guard = i18n_test_lock();
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
+        guard
+    }
 
     #[test]
     fn page_ids_are_unique_and_parse_both_ways() {
@@ -592,6 +616,7 @@ mod tests {
     }
     #[test]
     fn display_and_input_route_directly_with_expected_metadata() {
+        let _guard = english_lock();
         assert_eq!(resolve_page(Some("display"), false, false), Page::Display);
         assert_eq!(resolve_page(Some("Display"), false, false), Page::Display);
         assert_eq!(resolve_page(Some("input"), false, false), Page::Input);
@@ -609,6 +634,7 @@ mod tests {
 
     #[test]
     fn default_apps_page_routes_from_cli_and_metadata() {
+        let _guard = english_lock();
         assert_eq!(Page::from_cli("apps"), Some(Page::DefaultApps));
         assert_eq!(Page::parse("Default Apps"), Some(Page::DefaultApps));
         assert_eq!(resolve_page(Some("apps"), false, false), Page::DefaultApps);
@@ -633,6 +659,7 @@ mod tests {
 
     #[test]
     fn audio_and_network_carry_their_own_icons_and_titles() {
+        let _guard = english_lock();
         assert_eq!(Page::Audio.id(), "audio");
         assert_eq!(Page::Audio.title(), "Audio");
         assert_eq!(Page::Audio.icon(), "audio-speakers-symbolic");
@@ -646,6 +673,7 @@ mod tests {
 
     #[test]
     fn bluetooth_page_routes_directly_with_expected_metadata() {
+        let _guard = english_lock();
         assert_eq!(
             resolve_page(Some("bluetooth"), false, false),
             Page::Bluetooth
@@ -666,6 +694,7 @@ mod tests {
 
     #[test]
     fn accounts_page_routes_directly_with_expected_metadata() {
+        let _guard = english_lock();
         assert_eq!(resolve_page(Some("accounts"), false, false), Page::Accounts);
         assert_eq!(resolve_page(Some("Accounts"), false, false), Page::Accounts);
         assert_eq!(Page::Accounts.id(), "accounts");
@@ -678,6 +707,7 @@ mod tests {
 
     #[test]
     fn greeter_page_routes_directly_with_expected_metadata() {
+        let _guard = english_lock();
         assert_eq!(resolve_page(Some("greeter"), false, false), Page::Greeter);
         assert_eq!(
             resolve_page(Some("Login Screen"), false, false),
@@ -731,6 +761,7 @@ mod tests {
 
     #[test]
     fn keywords_match_every_page_and_support_title_and_term_queries() {
+        let _guard = english_lock();
         for page in Page::ALL {
             assert!(
                 !page.keywords().is_empty(),
@@ -793,5 +824,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Page::Display]
         );
+    }
+
+    #[test]
+    fn page_titles_follow_the_active_catalog_and_keep_cli_parsing() {
+        let _guard = english_lock();
+        let dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("locale")];
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("id", &dirs));
+        assert_eq!(Page::Input.title(), "Bahasa & Keyboard");
+        assert_eq!(Page::Display.title(), "Layar");
+        assert_eq!(Page::parse("Language & Keyboard"), Some(Page::Input));
+        assert_eq!(Page::parse("Bahasa & Keyboard"), Some(Page::Input));
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("es", &dirs));
+        assert_eq!(Page::Input.title(), "Idioma y teclado");
+        assert_eq!(Page::Display.title(), "Pantalla");
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
+        assert_eq!(Page::Input.title(), "Language & Keyboard");
     }
 }
