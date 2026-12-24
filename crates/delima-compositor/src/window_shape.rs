@@ -611,36 +611,65 @@ pub fn will_clip(
         .any(|corner| !corner.is_empty() && geometry.overlaps(corner))
 }
 
+/// Reusable scratch buffers for [`corner_trimmed_opaque_regions_into`].
+///
+/// The renderer keeps one of these across frames so trimming a window's
+/// opaque regions never allocates a fresh vector for every corner subtraction.
+#[derive(Default)]
+pub struct CornerRegionScratch {
+    out: Vec<Rectangle<i32, Physical>>,
+    remaining: Vec<Rectangle<i32, Physical>>,
+}
+
+impl CornerRegionScratch {
+    /// The trimmed regions produced by the last call.
+    #[must_use]
+    pub fn regions(&self) -> &[Rectangle<i32, Physical>] {
+        &self.out
+    }
+
+    /// Capacities of the reusable `(out, remaining)` buffers.
+    #[cfg(test)]
+    #[must_use]
+    pub fn capacities(&self) -> (usize, usize) {
+        (self.out.capacity(), self.remaining.capacity())
+    }
+}
+
 /// Trims element-local opaque regions to the window outline and excludes the
 /// four corner squares.
 ///
 /// Without this, `OutputDamageTracker` would cull whatever sits behind the
 /// rounded corners because the game surface claims those pixels as opaque.
-#[must_use]
-pub fn corner_trimmed_opaque_regions(
+/// Results are written to `scratch`, which is reused across frames.
+pub fn corner_trimmed_opaque_regions_into(
+    scratch: &mut CornerRegionScratch,
     regions: impl IntoIterator<Item = Rectangle<i32, Physical>>,
     element_geometry: Rectangle<i32, Physical>,
     outline: Rectangle<i32, Physical>,
     radius_px: f32,
-) -> Vec<Rectangle<i32, Physical>> {
-    let corners: Vec<_> = corner_squares(outline, radius_px)
-        .into_iter()
-        .filter(|corner| !corner.is_empty())
-        .collect();
-    let mut out = Vec::new();
+) {
+    scratch.out.clear();
+    let squares = corner_squares(outline, radius_px);
     for mut region in regions {
         region.loc += element_geometry.loc;
         let Some(clipped) = region.intersection(outline) else {
             continue;
         };
-        for mut piece in Rectangle::subtract_rects_many([clipped], corners.iter().copied()) {
+        let mut remaining = std::mem::take(&mut scratch.remaining);
+        remaining.clear();
+        remaining.push(clipped);
+        scratch.remaining = Rectangle::subtract_rects_many_in_place(
+            remaining,
+            squares.iter().copied().filter(|corner| !corner.is_empty()),
+        );
+        for mut piece in scratch.remaining.iter().copied() {
             piece.loc -= element_geometry.loc;
             if !piece.is_empty() {
-                out.push(piece);
+                scratch.out.push(piece);
             }
         }
     }
-    out
 }
 
 /// Signed distance to a rounded rectangle: `0` on the outline, negative
@@ -926,11 +955,13 @@ mod tests {
 
     #[test]
     fn opaque_regions_keep_interior_and_drop_corner_squares() {
+        let mut scratch = CornerRegionScratch::default();
         let outline = Rectangle::<i32, Physical>::from_size((100, 100).into());
         let whole = Rectangle::<i32, Physical>::from_size((100, 100).into());
-        let trimmed = corner_trimmed_opaque_regions([whole], whole, outline, 10.0);
+        corner_trimmed_opaque_regions_into(&mut scratch, [whole], whole, outline, 10.0);
+        let trimmed = scratch.regions();
         let corners = corner_squares(outline, 10.0);
-        for region in &trimmed {
+        for region in trimmed {
             for corner in corners {
                 assert!(
                     corner.is_empty() || !region.overlaps(corner),
@@ -942,21 +973,21 @@ mod tests {
         assert_eq!(area, 100 * 100 - 4 * 10 * 10);
 
         let interior = Rectangle::new((20, 20).into(), (10, 10).into());
-        assert_eq!(
-            corner_trimmed_opaque_regions([interior], whole, outline, 10.0),
-            vec![interior]
-        );
+        corner_trimmed_opaque_regions_into(&mut scratch, [interior], whole, outline, 10.0);
+        assert_eq!(scratch.regions(), &[interior]);
 
         // Regions are returned relative to the element geometry.
         let geometry = Rectangle::new((10, 10).into(), (100, 100).into());
+        corner_trimmed_opaque_regions_into(
+            &mut scratch,
+            [Rectangle::new((30, 30).into(), (10, 10).into())],
+            geometry,
+            outline,
+            10.0,
+        );
         assert_eq!(
-            corner_trimmed_opaque_regions(
-                [Rectangle::new((30, 30).into(), (10, 10).into())],
-                geometry,
-                outline,
-                10.0
-            ),
-            vec![Rectangle::new((30, 30).into(), (10, 10).into())]
+            scratch.regions(),
+            &[Rectangle::new((30, 30).into(), (10, 10).into())]
         );
     }
 

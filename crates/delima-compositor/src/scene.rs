@@ -10,7 +10,9 @@
 //! fullscreen windows out on the primary plane and move the cursor without
 //! re-rendering the scene.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
@@ -41,7 +43,7 @@ use tracing::{info, warn};
 use crate::appearance::Appearance;
 use crate::snapping::Rect;
 use crate::state::{State, VisibleWindow, send_frames};
-use crate::window_shape::{ClipSurfaceUniforms, FrameParams, FrameUniforms};
+use crate::window_shape::{ClipSurfaceUniforms, CornerRegionScratch, FrameParams, FrameUniforms};
 
 /// Desktop backdrop color (dark, neutral, low-cost).
 pub const BACKDROP: Color32F = Color32F::new(0.078, 0.084, 0.098, 1.0);
@@ -498,6 +500,15 @@ struct ClipKey {
     border_color: [u8; 4],
 }
 
+/// One sampled SSD titlebar texture, cached until its source buffer changes.
+struct CachedSsdTexture {
+    element_id: Id,
+    commit: CommitCounter,
+    format: Fourcc,
+    size: Size<i32, Buffer>,
+    texture: GlesTexture,
+}
+
 /// Cached framed-window textures plus a counter of offscreen bakes.
 ///
 /// The counter lives with the cache because the bake happens inside the free
@@ -519,6 +530,10 @@ pub(crate) struct WindowFrameCache {
     /// Base surface commits seen per `(window, output origin)`, so the border
     /// is repainted when content under the hairline changes.
     border_commits: HashMap<(Option<usize>, i32, i32), Vec<CommitCounter>>,
+    /// Scratch buffers for trimming opaque regions each frame.
+    corner_scratch: Rc<RefCell<CornerRegionScratch>>,
+    /// Sampled SSD titlebar textures for direct clipped draws, per window.
+    ssd_textures: HashMap<usize, CachedSsdTexture>,
 }
 
 impl std::ops::Deref for WindowFrameCache {
@@ -546,6 +561,8 @@ impl WindowFrameCache {
             clip_keys: HashMap::new(),
             border_ids: HashMap::new(),
             border_commits: HashMap::new(),
+            corner_scratch: Rc::new(RefCell::new(CornerRegionScratch::default())),
+            ssd_textures: HashMap::new(),
         }
     }
 
@@ -606,28 +623,94 @@ impl WindowFrameCache {
     fn record_offscreen_bake(&mut self) {
         self.offscreen_bakes = self.offscreen_bakes.saturating_add(1);
     }
+
+    /// Drops every cache entry whose window id is not live.
+    fn prune(&mut self, is_live: &mut impl FnMut(usize) -> bool) {
+        self.entries
+            .retain(|key, _| key.is_none_or(|id| is_live(id)));
+        self.clip_keys
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.border_ids
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.border_commits
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.ssd_textures.retain(|id, _| is_live(*id));
+    }
 }
 
-/// Returns the full texture dimensions and Y-inversion of a surface-backed
-/// element. Solid single-pixel buffers return `None`: they cannot use the
-/// texture-shader override and must stay on the FBO fallback if they need
-/// corner clipping.
-fn element_texture_footprint(
+/// Returns the sampled texture and its dimensions/Y-inversion for a
+/// surface-backed element. Solid single-pixel buffers return `None`: they
+/// cannot use the texture shader and must stay on the FBO fallback if they
+/// need corner clipping.
+fn element_clip_texture(
     element: &UiElement,
     renderer: &mut GlesRenderer,
-) -> Option<(Size<i32, Buffer>, bool)> {
+    window_id: usize,
+    frame_cache: Option<&mut WindowFrameCache>,
+) -> Option<(Size<i32, Buffer>, bool, GlesTexture)> {
     match element {
         UiElement::Surface(surface) => match surface.texture() {
             WaylandSurfaceTexture::Texture(texture) => {
-                Some((texture.size(), texture.is_y_inverted()))
+                Some((texture.size(), texture.is_y_inverted(), texture.clone()))
             }
             WaylandSurfaceTexture::SolidColor(_) => None,
         },
-        UiElement::Ssd(memory) => match memory.underlying_storage(renderer) {
-            Some(UnderlyingStorage::Memory(buffer)) => Some((buffer.size(), false)),
-            _ => None,
-        },
+        UiElement::Ssd(memory) => {
+            let texture = memory_element_texture(renderer, window_id, memory, frame_cache)?;
+            Some((texture.size(), false, texture))
+        }
         _ => None,
+    }
+}
+
+/// Reuses a sampled copy of an SSD titlebar texture across frames.
+///
+/// Smithay does not expose the texture inside
+/// [`MemoryRenderBufferRenderElement`], so the direct clip path imports the
+/// same memory buffer itself and caches it by window until the titlebar's
+/// element identity, commit or footprint changes.
+fn memory_element_texture(
+    renderer: &mut GlesRenderer,
+    window_id: usize,
+    element: &MemoryRenderBufferRenderElement<GlesRenderer>,
+    frame_cache: Option<&mut WindowFrameCache>,
+) -> Option<GlesTexture> {
+    let Some(UnderlyingStorage::Memory(buffer)) = element.underlying_storage(renderer) else {
+        return None;
+    };
+    let format = buffer.format();
+    let size = buffer.size();
+    let commit = element.current_commit();
+    let element_id = element.id().clone();
+    let Some(cache) = frame_cache else {
+        return renderer.import_memory(buffer, format, size, false).ok();
+    };
+    if let Some(cached) = cache.ssd_textures.get(&window_id)
+        && cached.element_id == element_id
+        && cached.commit == commit
+        && cached.format == format
+        && cached.size == size
+    {
+        return Some(cached.texture.clone());
+    }
+    match renderer.import_memory(buffer, format, size, false) {
+        Ok(texture) => {
+            cache.ssd_textures.insert(
+                window_id,
+                CachedSsdTexture {
+                    element_id,
+                    commit,
+                    format,
+                    size,
+                    texture: texture.clone(),
+                },
+            );
+            Some(texture)
+        }
+        Err(error) => {
+            warn!(%error, window_id, "ssd clip texture import failed");
+            None
+        }
     }
 }
 
@@ -650,6 +733,7 @@ fn clipped_window_elements(
     clip_program: &GlesTexProgram,
     border_program: Option<&GlesTexProgram>,
     border_texture: Option<&GlesTexture>,
+    corner_scratch: Rc<RefCell<CornerRegionScratch>>,
     mut frame_cache: Option<&mut WindowFrameCache>,
     track_clip_damage: bool,
 ) -> Option<Vec<UiElement>> {
@@ -673,17 +757,23 @@ fn clipped_window_elements(
 
     // Validate every element before mutating the clip cache, so a fallback
     // cannot consume the next frame's "clip changed" damage.
-    let mut footprints = Vec::with_capacity(base.len());
+    let mut prepared: Vec<Option<(Size<i32, Buffer>, bool, GlesTexture)>> =
+        Vec::with_capacity(base.len());
     for element in &base {
         let geometry = element.geometry(1.0.into());
         if geometry.size.w <= 0
             || geometry.size.h <= 0
             || !crate::window_shape::will_clip(geometry, outline, params.radius_px)
         {
-            footprints.push(None);
+            prepared.push(None);
             continue;
         }
-        footprints.push(Some(element_texture_footprint(element, renderer)?));
+        prepared.push(Some(element_clip_texture(
+            element,
+            renderer,
+            id,
+            frame_cache.as_deref_mut(),
+        )?));
     }
 
     let border_color = state.appearance().tokens().border;
@@ -735,17 +825,19 @@ fn clipped_window_elements(
             base_changed,
         ))));
     }
-    for (element, footprint) in base.into_iter().zip(footprints) {
-        match footprint {
-            Some((texture_size, y_inverted)) => {
+    for (element, prepared) in base.into_iter().zip(prepared) {
+        match prepared {
+            Some((texture_size, y_inverted, texture)) => {
                 out.push(UiElement::Clipped(Box::new(ClippedSurfaceElement::new(
                     element,
                     clip_program.clone(),
+                    texture,
                     outline,
                     params.radius_px,
                     texture_size,
                     y_inverted,
                     clip_changed,
+                    Rc::clone(&corner_scratch),
                 ))));
             }
             None => out.push(element),
@@ -768,11 +860,13 @@ pub fn window_ui_elements_at_origin(
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
 ) -> Vec<UiElement> {
+    let output_scale = output_scale_at(state, origin);
     window_ui_elements_at_origin_internal(
         state,
         window,
         renderer,
         origin,
+        output_scale,
         frame_size,
         frame_program,
         frame_cache,
@@ -786,6 +880,7 @@ fn window_ui_elements_at_origin_internal(
     window: &VisibleWindow,
     renderer: &mut GlesRenderer,
     origin: Point<i32, Logical>,
+    output_scale: f64,
     _frame_size: Size<i32, Physical>,
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
@@ -803,6 +898,7 @@ fn window_ui_elements_at_origin_internal(
             1.0,
             None,
             origin,
+            output_scale,
             frame_program,
             frame_cache,
             track_clip_damage,
@@ -833,6 +929,7 @@ fn window_ui_elements_at_origin_internal(
         animation.alpha,
         mapping,
         origin,
+        output_scale,
         frame_program,
         frame_cache,
         track_clip_damage,
@@ -861,6 +958,7 @@ pub fn window_ui_elements_inner(
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
 ) -> Vec<UiElement> {
+    let output_scale = output_scale_at(state, origin);
     window_ui_elements_inner_impl(
         state,
         window,
@@ -869,6 +967,7 @@ pub fn window_ui_elements_inner(
         alpha,
         None,
         origin,
+        output_scale,
         frame_program,
         frame_cache,
         true,
@@ -884,6 +983,7 @@ fn window_ui_elements_inner_impl(
     alpha: f32,
     mapping: Option<(Rect, Rect)>,
     origin: Point<i32, Logical>,
+    output_scale: f64,
     frame_program: Option<&GlesTexProgram>,
     mut frame_cache: Option<&mut WindowFrameCache>,
     track_clip_damage: bool,
@@ -899,7 +999,6 @@ fn window_ui_elements_inner_impl(
     let animated =
         mapping.is_some() || (scale - 1.0).abs() >= 1e-9 || (alpha - 1.0).abs() >= 1e-6;
     let location = window.location - origin;
-    let output_scale = state.output().current_scale().fractional_scale();
     let appearance = state.appearance();
     let params = crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
         appearance.window_shape,
@@ -918,6 +1017,10 @@ fn window_ui_elements_inner_impl(
     let border_texture = frame_cache
         .as_ref()
         .and_then(|cache| cache.border_texture.clone());
+    let corner_scratch = frame_cache
+        .as_ref()
+        .map(|cache| Rc::clone(&cache.corner_scratch))
+        .unwrap_or_else(|| Rc::new(RefCell::new(CornerRegionScratch::default())));
     let mut elements: Option<Vec<UiElement>> = None;
     if params.needs_frame()
         && let Some(id) = window.id
@@ -950,6 +1053,7 @@ fn window_ui_elements_inner_impl(
                     clip_program,
                     border_program.as_ref(),
                     border_texture.as_ref(),
+                    corner_scratch,
                     frame_cache.as_deref_mut(),
                     track_clip_damage,
                 )
@@ -1414,12 +1518,16 @@ fn outline_for_draw(
 pub struct ClippedSurfaceElement {
     inner: UiElement,
     program: GlesTexProgram,
+    /// Sampled texture drawn through the clip shader without an override Vec.
+    texture: GlesTexture,
     outline: Rectangle<i32, Physical>,
     radius_px: f32,
     texture_size: Size<i32, Buffer>,
     y_inverted: bool,
     /// Outline or radius changed since the previous frame: force full damage.
     clip_changed: bool,
+    /// Shared corner-trimming scratch buffers, owned by the frame cache.
+    corner_scratch: Rc<RefCell<CornerRegionScratch>>,
 }
 
 impl ClippedSurfaceElement {
@@ -1427,20 +1535,24 @@ impl ClippedSurfaceElement {
     pub(crate) fn new(
         inner: UiElement,
         program: GlesTexProgram,
+        texture: GlesTexture,
         outline: Rectangle<i32, Physical>,
         radius_px: f32,
         texture_size: Size<i32, Buffer>,
         y_inverted: bool,
         clip_changed: bool,
+        corner_scratch: Rc<RefCell<CornerRegionScratch>>,
     ) -> Self {
         Self {
             inner,
             program,
+            texture,
             outline,
             radius_px,
             texture_size,
             y_inverted,
             clip_changed,
+            corner_scratch,
         }
     }
 }
@@ -1484,13 +1596,15 @@ impl Element for ClippedSurfaceElement {
     }
 
     fn opaque_regions(&self, scale: RenderScale<f64>) -> OpaqueRegions<i32, Physical> {
-        let regions = crate::window_shape::corner_trimmed_opaque_regions(
+        let mut scratch = self.corner_scratch.borrow_mut();
+        crate::window_shape::corner_trimmed_opaque_regions_into(
+            &mut scratch,
             self.inner.opaque_regions(scale),
             self.inner.geometry(scale),
             self.outline,
             self.radius_px,
         );
-        OpaqueRegions::from_slice(&regions)
+        OpaqueRegions::from_slice(scratch.regions())
     }
 
     fn alpha(&self) -> f32 {
@@ -1526,12 +1640,19 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceElement {
             outline,
             self.radius_px,
         );
-        frame.override_default_tex_program(self.program.clone(), uniforms.uniforms().to_vec());
-        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
-        // Never leak the override into the next element, even if this draw
-        // failed half-way.
-        frame.clear_tex_program_override();
-        result
+        frame
+            .render_texture_from_to(
+                &self.texture,
+                src,
+                dst,
+                damage,
+                opaque_regions,
+                self.inner.transform(),
+                self.inner.alpha(),
+                Some(&self.program),
+                &uniforms.uniforms(),
+            )
+            .map_err(Into::into)
     }
 
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
@@ -1703,6 +1824,22 @@ impl RenderElement<GlesRenderer> for TransformedElement {
     fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
         self.inner.underlying_storage(renderer)
     }
+}
+
+/// Fractional scale of the output mapped at `origin`, falling back to the
+/// primary output when no mapped output owns that origin.
+fn output_scale_at(state: &State, origin: Point<i32, Logical>) -> f64 {
+    let space = state.space();
+    space
+        .outputs()
+        .find(|output| {
+            space
+                .output_geometry(output)
+                .is_some_and(|geometry| geometry.loc == origin)
+        })
+        .unwrap_or_else(|| state.output())
+        .current_scale()
+        .fractional_scale()
 }
 
 /// Converts a logical rectangle to physical output coordinates.
@@ -2447,7 +2584,7 @@ fn capture_scene_elements(
     include_cursor: bool,
     crop: Rectangle<i32, Physical>,
 ) -> Vec<UiElement> {
-    let mut elements = scene.scene_elements_at_for_capture(state, renderer, origin, size);
+    let mut elements = scene.scene_elements_at_for_capture(state, renderer, origin, size, scale);
     if include_cursor {
         let pointer = state.pointer_location() - origin.to_f64();
         if crate::kms::cursor_pointer_inside(pointer, size, scale) {
@@ -2706,7 +2843,7 @@ pub fn capture_pending_screenshot(
     let Some(region) = state.take_screenshot_request() else {
         return 0;
     };
-    let scale = state.output().current_scale().fractional_scale();
+    let scale = output_scale_at(state, origin);
     let captured =
         match render_output_pixels(state, renderer, scene, origin, size, scale, false, None) {
             Ok(captured) => captured,
@@ -3186,6 +3323,8 @@ pub struct Scene {
     /// window id and invalidated by commits, size, frame parameters or border
     /// color. Moving a window or moving only the cursor reuses them.
     frame_cache: WindowFrameCache,
+    /// Live (present, non-fullscreen) window ids at the last cache prune.
+    frame_cache_live: Option<HashSet<usize>>,
     /// Theme/client cursor bitmaps used by offscreen captures that include the
     /// cursor, kept across captures so the XCursor theme is loaded once.
     pub(crate) capture_cursor_cache: crate::kms::CursorCache,
@@ -3209,6 +3348,7 @@ impl Scene {
         Self {
             frame_program: None,
             frame_cache: WindowFrameCache::new(),
+            frame_cache_live: None,
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
             drag_preview: None,
@@ -3264,6 +3404,7 @@ impl Scene {
         Self {
             frame_program,
             frame_cache,
+            frame_cache_live: None,
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
             drag_preview: None,
@@ -3279,6 +3420,7 @@ impl Scene {
         &mut self,
         state: &State,
         renderer: &mut GlesRenderer,
+        scale: f64,
     ) -> Vec<UiElement> {
         let now = Instant::now();
         let views = state.launch_placeholder_views(now);
@@ -3293,7 +3435,6 @@ impl Scene {
             self.launch_font_loaded = true;
         }
         let appearance = state.appearance();
-        let scale = state.output().current_scale().fractional_scale();
         let pixel_scale = scale.round().clamp(1.0, 3.0) as i32;
         let mut out = Vec::new();
         for view in views {
@@ -3369,16 +3510,30 @@ impl Scene {
 
     /// Drops cached frames for windows that no longer exist or entered
     /// fullscreen without a frame shader, freeing their textures immediately.
+    ///
+    /// Runs only when the live-window set changed since the previous prune: a
+    /// window appeared, disappeared, or toggled fullscreen.
     fn prune_frame_cache(&mut self, state: &State) {
-        let live = |key: &(Option<usize>, i32, i32)| {
-            key.0.is_none_or(|id| state.window(id).is_some() && !state.window_is_fullscreen(id))
-        };
-        self.frame_cache.retain(|key, _| {
-            key.is_none_or(|id| state.window(id).is_some() && !state.window_is_fullscreen(id))
-        });
-        self.frame_cache.clip_keys.retain(|key, _| live(key));
-        self.frame_cache.border_ids.retain(|key, _| live(key));
-        self.frame_cache.border_commits.retain(|key, _| live(key));
+        self.prune_frame_cache_windows(
+            state
+                .windows
+                .iter()
+                .map(|(&id, entry)| (id, entry.fullscreen)),
+            |id| state.window(id).is_some() && !state.window_is_fullscreen(id),
+        );
+    }
+
+    /// Gated form of [`Self::prune_frame_cache`] used by unit tests.
+    fn prune_frame_cache_windows(
+        &mut self,
+        windows: impl Iterator<Item = (usize, bool)> + Clone,
+        mut is_live: impl FnMut(usize) -> bool,
+    ) {
+        if !live_window_set_changed(self.frame_cache_live.as_ref(), windows.clone()) {
+            return;
+        }
+        self.frame_cache.prune(&mut is_live);
+        self.frame_cache_live = Some(live_window_ids(windows));
     }
 
     /// The only scene a locked output may draw: the authorized lock surface
@@ -3452,7 +3607,8 @@ impl Scene {
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
     ) -> Vec<UiElement> {
-        self.scene_elements_at_internal(state, renderer, origin, size, true)
+        let output_scale = output_scale_at(state, origin);
+        self.scene_elements_at_internal(state, renderer, origin, size, output_scale, true)
     }
 
     /// Builds one output's scene for an offscreen capture.
@@ -3467,8 +3623,9 @@ impl Scene {
         renderer: &mut GlesRenderer,
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
+        output_scale: f64,
     ) -> Vec<UiElement> {
-        self.scene_elements_at_internal(state, renderer, origin, size, false)
+        self.scene_elements_at_internal(state, renderer, origin, size, output_scale, false)
     }
 
     fn scene_elements_at_internal(
@@ -3477,6 +3634,7 @@ impl Scene {
         renderer: &mut GlesRenderer,
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
+        output_scale: f64,
         track_clip_damage: bool,
     ) -> Vec<UiElement> {
         use smithay::wayland::shell::wlr_layer::Layer;
@@ -3509,6 +3667,7 @@ impl Scene {
                     &window,
                     renderer,
                     origin,
+                    output_scale,
                     Size::from((0, 0)),
                     frame_program.as_ref(),
                     Some(&mut self.frame_cache),
@@ -3536,6 +3695,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3550,7 +3710,7 @@ impl Scene {
         // Launch placeholder cards are purely visual (no Wayland surface): they
         // sit above app windows and below shell chrome, and morph into the
         // matching window without ever taking input.
-        out.extend(self.launch_placeholder_elements(state, renderer));
+        out.extend(self.launch_placeholder_elements(state, renderer, output_scale));
         // Closing snapshots sit above the remaining windows and below shell
         // chrome: the window they froze was the topmost app window at the time.
         // This list is front-to-back, so they precede the window block.
@@ -3569,6 +3729,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3581,7 +3742,7 @@ impl Scene {
         // The top-edge maximize preview covers the work area the window would
         // fill: above every app window, below shell Overlay/Top chrome.
         if let Some(rect) = state.drag_maximize_preview_rect() {
-            out.push(self.drag_preview_element(state, origin, rect));
+            out.push(self.drag_preview_element(state, origin, rect, output_scale));
         }
         // Managed windows (and unraised override-redirect windows) sit between
         // Top and Bottom. `visible_window_stack` is already front-to-back and
@@ -3599,6 +3760,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3619,8 +3781,8 @@ impl Scene {
         state: &State,
         origin: Point<i32, Logical>,
         rect: Rect,
+        scale: f64,
     ) -> UiElement {
-        let scale = state.output().current_scale().fractional_scale();
         let size = Size::<i32, Logical>::from((rect.width.max(1), rect.height.max(1)));
         let color = drag_preview_color(state);
         let buffer = self
@@ -3658,8 +3820,38 @@ impl Scene {
         self.frame_cache.clip_keys.clear();
         self.frame_cache.border_ids.clear();
         self.frame_cache.border_commits.clear();
+        self.frame_cache.ssd_textures.clear();
+        self.frame_cache_live = None;
         self.launch_cards.clear();
     }
+}
+
+/// Whether the live (present, non-fullscreen) window set changed since `seen`.
+fn live_window_set_changed(
+    seen: Option<&HashSet<usize>>,
+    windows: impl Iterator<Item = (usize, bool)>,
+) -> bool {
+    let Some(seen) = seen else {
+        return true;
+    };
+    let mut live = 0usize;
+    for (id, fullscreen) in windows {
+        if fullscreen {
+            continue;
+        }
+        live += 1;
+        if !seen.contains(&id) {
+            return true;
+        }
+    }
+    live != seen.len()
+}
+
+/// Collects the live window ids for the next prune gate.
+fn live_window_ids(windows: impl Iterator<Item = (usize, bool)>) -> HashSet<usize> {
+    windows
+        .filter_map(|(id, fullscreen)| (!fullscreen).then_some(id))
+        .collect()
 }
 
 /// Opacity of the maximize preview fill.
@@ -4384,14 +4576,25 @@ mod tests {
             .collect();
         let outline = Rectangle::<i32, Physical>::from_size((side, side).into());
         let texture_size = Size::<i32, Buffer>::from((side, side));
+        let texture = renderer
+            .import_memory(
+                &pixels,
+                Fourcc::Abgr8888,
+                Size::<i32, Buffer>::from((side, side)),
+                false,
+            )
+            .expect("clipped texture");
+        let scratch = Rc::new(RefCell::new(CornerRegionScratch::default()));
         let element = ClippedSurfaceElement::new(
             UiElement::Ssd(inner),
             program.clone(),
+            texture.clone(),
             outline,
             8.0,
             texture_size,
             false,
             false,
+            Rc::clone(&scratch),
         );
         assert_eq!(element.id(), &inner_id, "Id must stay the surface Id");
         assert_eq!(
@@ -4408,11 +4611,13 @@ mod tests {
         let forced = ClippedSurfaceElement::new(
             UiElement::Ssd(make_inner(&mut renderer)),
             program,
+            texture,
             outline,
             8.0,
             texture_size,
             false,
             true,
+            scratch,
         );
         let forced: Vec<_> = forced
             .damage_since(1.0.into(), Some(inner_commit))
@@ -4619,5 +4824,353 @@ mod tests {
             Rectangle::new(Point::from((8, 8)), Size::from((84, 64))),
             "rounded corners inset the opaque region by ceil(radius)"
         );
+    }
+
+    #[test]
+    fn live_window_gate_detects_appear_disappear_and_fullscreen() {
+        let mut seen = HashSet::new();
+        assert!(live_window_set_changed(None, std::iter::empty()));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        seen.insert(1);
+        assert!(!live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, true)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, false)].into_iter()
+        ));
+        seen.insert(2);
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        assert!(!live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, false)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, true)].into_iter()
+        ));
+    }
+
+    #[test]
+    fn window_appearing_or_disappearing_triggers_cache_prune() {
+        let mut scene = Scene::new_for_tests();
+        let clip_key = ClipKey {
+            outline: Rectangle::<i32, Physical>::from_size((10, 10).into()),
+            radius_px: 8.0,
+            border_width_px: 1.0,
+            border_color: [255; 4],
+        };
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        // An unrelated stale entry survives while the live set is unchanged.
+        scene
+            .frame_cache
+            .clip_keys
+            .insert((Some(99), 0, 0), clip_key);
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        assert!(
+            scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)),
+            "gated prune must not run while the live window set is unchanged"
+        );
+
+        // A window appearing runs the prune.
+        scene.prune_frame_cache_windows([(1, false), (2, false)].into_iter(), |id| {
+            id == 1 || id == 2
+        });
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::from([1, 2])));
+
+        // A window disappearing runs the prune again.
+        scene
+            .frame_cache
+            .clip_keys
+            .insert((Some(99), 0, 0), clip_key);
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::from([1])));
+    }
+
+    #[test]
+    fn entering_fullscreen_frees_cached_texture_immediately() {
+        use smithay::backend::allocator::Fourcc;
+        use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+
+        let Some(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.ok() else {
+            eprintln!("no EGL; skipping fullscreen frame-cache prune check");
+            return;
+        };
+        let context = EGLContext::new(&display).expect("egl context");
+        let mut renderer =
+            unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.expect("gles");
+        let Ok(program) = crate::window_shape::compile_frame_program(&mut renderer) else {
+            eprintln!(
+                "frame shader compile unavailable; skipping fullscreen frame-cache prune check"
+            );
+            return;
+        };
+        let texture = renderer
+            .import_memory(
+                &[0, 0, 0, 0],
+                Fourcc::Abgr8888,
+                Size::<i32, Buffer>::from((1, 1)),
+                false,
+            )
+            .expect("cached frame texture");
+        let mut scene = Scene::new_for_tests();
+        let floating =
+            crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
+                crate::appearance::WindowShape::Unified,
+                true,
+                1.0,
+                false,
+                false,
+                false,
+            ));
+        let dst = Rectangle::<i32, Physical>::from_size((16, 16).into());
+        let framed = FramedWindowElement::new(
+            texture.clone(),
+            program,
+            dst,
+            floating,
+            [255, 255, 255, 255],
+            Vec::new(),
+        );
+        scene.frame_cache.entries.insert(
+            Some(7),
+            CachedFramed {
+                key: FrameKey {
+                    decorated: true,
+                    geometry_loc: Point::from((0, 0)),
+                    commits: vec![CommitCounter::from(1)],
+                    texture_size: Size::from((16, 16)),
+                    params: floating,
+                    border_color: [255, 255, 255, 255],
+                },
+                element: framed,
+            },
+        );
+        scene.frame_cache.clip_keys.insert(
+            (Some(7), 0, 0),
+            ClipKey {
+                outline: dst,
+                radius_px: floating.radius_px,
+                border_width_px: floating.border_width_px,
+                border_color: [255, 255, 255, 255],
+            },
+        );
+        scene
+            .frame_cache
+            .border_ids
+            .insert((Some(7), 0, 0), Id::new());
+        scene
+            .frame_cache
+            .border_commits
+            .insert((Some(7), 0, 0), vec![CommitCounter::from(1)]);
+        scene.frame_cache.ssd_textures.insert(
+            7,
+            CachedSsdTexture {
+                element_id: Id::new(),
+                commit: CommitCounter::from(1),
+                format: Fourcc::Abgr8888,
+                size: Size::from((1, 1)),
+                texture,
+            },
+        );
+
+        // Record window 7 as live on the floating frame.
+        scene.prune_frame_cache_windows([(7, false)].into_iter(), |id| id == 7);
+        assert!(scene.frame_cache.entries.contains_key(&Some(7)));
+        // Fullscreen has no frame shader; the window leaves the live set and
+        // its cached texture must be freed by this prune, not later.
+        scene.prune_frame_cache_windows([(7, true)].into_iter(), |_| false);
+        assert!(
+            scene.frame_cache.entries.is_empty(),
+            "cached frame texture freed immediately"
+        );
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(7), 0, 0)));
+        assert!(!scene.frame_cache.border_ids.contains_key(&(Some(7), 0, 0)));
+        assert!(
+            !scene
+                .frame_cache
+                .border_commits
+                .contains_key(&(Some(7), 0, 0))
+        );
+        assert!(!scene.frame_cache.ssd_textures.contains_key(&7));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::new()));
+    }
+
+    #[test]
+    fn output_scale_lookup_uses_the_rendered_output() {
+        use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+
+        fn output(name: &str, scale: f64) -> Output {
+            let output = Output::new(
+                name.to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "DELIMA".into(),
+                    model: "Test".into(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: (1920, 1080).into(),
+                    refresh: 60_000,
+                }),
+                None,
+                Some(Scale::Fractional(scale)),
+                None,
+            );
+            output
+        }
+
+        let display: smithay::reexports::wayland_server::Display<State> =
+            smithay::reexports::wayland_server::Display::new().expect("wayland display");
+        let primary = output("primary", 1.0);
+        let secondary = output("secondary", 2.0);
+        let mut state = State::new_for_tests(&display.handle(), primary.clone());
+        state.space_mut().map_output(&primary, (0, 0));
+        state.space_mut().map_output(&secondary, (1920, 0));
+
+        assert_eq!(output_scale_at(&state, (0, 0).into()), 1.0);
+        assert_eq!(output_scale_at(&state, (1920, 0).into()), 2.0);
+        assert_eq!(
+            output_scale_at(&state, (5000, 0).into()),
+            1.0,
+            "unmapped origin falls back to the primary output"
+        );
+
+        let border = |scale: f64| {
+            crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
+                crate::appearance::WindowShape::Unified,
+                true,
+                scale,
+                false,
+                false,
+                false,
+            ))
+        };
+        let primary_border = border(output_scale_at(&state, (0, 0).into()));
+        let secondary_border = border(output_scale_at(&state, (1920, 0).into()));
+        assert_eq!(primary_border.radius_px, 8.0);
+        assert_eq!(primary_border.border_width_px, 1.0);
+        assert_eq!(secondary_border.radius_px, 16.0);
+        assert_eq!(secondary_border.border_width_px, 2.0);
+        assert_ne!(
+            primary_border, secondary_border,
+            "second output border geometry must differ with its scale"
+        );
+    }
+
+    #[test]
+    fn clip_path_reuses_scratch_buffers_across_frames() {
+        use smithay::backend::allocator::Fourcc;
+        use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+        use smithay::backend::renderer::element::Kind;
+        use smithay::backend::renderer::element::memory::{
+            MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+        };
+        use smithay::backend::renderer::utils::draw_render_elements;
+        use smithay::backend::renderer::{Bind, Frame, Offscreen, Renderer};
+
+        let iters: usize = std::env::var("DELIMA_R4_CLIP_FRAMES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
+        let Some(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.ok() else {
+            eprintln!("no EGL; skipping clip scratch reuse check");
+            return;
+        };
+        let context = EGLContext::new(&display).expect("egl context");
+        let mut renderer =
+            unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.expect("gles");
+        let Ok(program) = crate::window_shape::compile_clip_surface_program(&mut renderer) else {
+            eprintln!("clip shader compile unavailable; skipping clip scratch reuse check");
+            return;
+        };
+        let side: i32 = 64;
+        let pixels = vec![255u8; (side * side * 4) as usize];
+        let buffer = MemoryRenderBuffer::from_slice(
+            &pixels,
+            Fourcc::Abgr8888,
+            (side, side),
+            1,
+            Transform::Normal,
+            None,
+        );
+        let inner = MemoryRenderBufferRenderElement::from_buffer(
+            &mut renderer,
+            Point::<f64, Physical>::from((0.0, 0.0)),
+            &buffer,
+            Some(1.0),
+            None,
+            Some(Size::<i32, Logical>::from((side, side))),
+            Kind::Unspecified,
+        )
+        .expect("memory element");
+        let outline = Rectangle::<i32, Physical>::from_size((side, side).into());
+        let texture_size = Size::<i32, Buffer>::from((side, side));
+        let texture = renderer
+            .import_memory(
+                &pixels,
+                Fourcc::Abgr8888,
+                Size::<i32, Buffer>::from((side, side)),
+                false,
+            )
+            .expect("clipped texture");
+        let scratch = Rc::new(RefCell::new(CornerRegionScratch::default()));
+        let element = UiElement::Clipped(Box::new(ClippedSurfaceElement::new(
+            UiElement::Ssd(inner),
+            program,
+            texture,
+            outline,
+            8.0,
+            texture_size,
+            false,
+            false,
+            Rc::clone(&scratch),
+        )));
+        let full = Rectangle::from_size(Size::<i32, Physical>::from((side, side)));
+        let mut target: GlesTexture = renderer
+            .create_buffer(Fourcc::Argb8888, Size::<i32, Buffer>::from((side, side)))
+            .expect("target texture");
+        let mut framebuffer = renderer.bind(&mut target).expect("bind target");
+        let mut frame = Renderer::render(
+            &mut renderer,
+            &mut framebuffer,
+            full.size,
+            SCENE_TEXTURE_TRANSFORM,
+        )
+        .expect("render target");
+        frame
+            .clear(Color32F::new(0.0, 0.0, 0.0, 0.0), &[full])
+            .expect("clear target");
+        let mut baseline = None;
+        for _ in 0..iters {
+            let _ = element.opaque_regions(1.0.into());
+            draw_render_elements(&mut frame, 1.0, std::slice::from_ref(&element), &[full])
+                .expect("draw clipped surface");
+            let capacities = scratch.borrow().capacities();
+            if let Some(expected) = baseline {
+                assert_eq!(
+                    capacities, expected,
+                    "clip scratch buffers must not grow after the first frame"
+                );
+            } else {
+                baseline = Some(capacities);
+            }
+        }
+        let _ = frame.finish();
     }
 }
