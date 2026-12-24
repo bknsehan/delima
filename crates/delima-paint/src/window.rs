@@ -2,7 +2,7 @@
 //! pointer/stylus input, dirty-tile rendering and file workflows.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use delima_paint::model::{
     TOOL_GRADIENT, TOOL_PAN, TOOL_SELECT_FREEHAND, TOOL_SELECT_RECT, TOOL_TRANSFORM, Tool,
     resolve_png_path, resolve_project_path,
 };
+use delima_paint::palette::{PALETTE_TEMPLATES, PaletteRef, PaletteSet};
 use delima_paint::png::ExportOptions;
 use delima_paint::gpu::{CanvasPalette, GpuCanvas};
 use delima_paint::renderer::{DirtyTileTracker, TileCache};
@@ -91,6 +92,18 @@ fn rgba8(color: DrawingColor) -> delima_paint::Rgba8 {
     delima_paint::Rgba8::new(color.r, color.g, color.b, color.a)
 }
 
+/// Which navigation gesture a press with `state` starts: Ctrl zooms, Alt
+/// rotates. With both held Alt wins so rotation stays reachable.
+fn nav_kind(state: gdk::ModifierType) -> Option<NavKind> {
+    if state.contains(gdk::ModifierType::ALT_MASK) {
+        Some(NavKind::Rotate)
+    } else if state.contains(gdk::ModifierType::CONTROL_MASK) {
+        Some(NavKind::Zoom)
+    } else {
+        None
+    }
+}
+
 fn tool_cursor(tool: Tool) -> &'static str {
     match tool {
         Tool::Pan => "grab",
@@ -100,25 +113,6 @@ fn tool_cursor(tool: Tool) -> &'static str {
         _ => "crosshair",
     }
 }
-
-const PALETTE_COLORS: [delima_paint::Rgba8; 16] = [
-    delima_paint::Rgba8::new(24, 26, 32, 255),
-    delima_paint::Rgba8::new(31, 37, 51, 255),
-    delima_paint::Rgba8::new(76, 86, 110, 255),
-    delima_paint::Rgba8::new(148, 156, 172, 255),
-    delima_paint::Rgba8::new(255, 255, 255, 255),
-    delima_paint::Rgba8::new(221, 51, 85, 255),
-    delima_paint::Rgba8::new(244, 132, 95, 255),
-    delima_paint::Rgba8::new(250, 204, 92, 255),
-    delima_paint::Rgba8::new(108, 190, 122, 255),
-    delima_paint::Rgba8::new(54, 156, 161, 255),
-    delima_paint::Rgba8::new(68, 125, 201, 255),
-    delima_paint::Rgba8::new(126, 92, 196, 255),
-    delima_paint::Rgba8::new(214, 88, 160, 255),
-    delima_paint::Rgba8::new(160, 112, 78, 255),
-    delima_paint::Rgba8::new(238, 224, 204, 255),
-    delima_paint::Rgba8::new(64, 48, 42, 255),
-];
 
 // --------------------------------------------------------------- dialogs
 
@@ -861,10 +855,20 @@ struct PanBase {
     view: ViewTransform,
 }
 
-/// Ctrl+drag navigation gesture: horizontal drag rotates the view around its
-/// center, vertical drag zooms around the gesture's anchor point.
+/// Which view change a modifier-drag performs. Fixed when the gesture starts
+/// so one drag never switches between zooming and rotating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavKind {
+    Zoom,
+    Rotate,
+}
+
+/// Modifier-drag navigation gesture, anchored at the pointer where it began.
+/// `Zoom` (Ctrl) scales around the anchor; `Rotate` (Alt) turns the view
+/// around its center.
 #[derive(Clone, Copy)]
 struct NavGesture {
+    kind: NavKind,
     start_x: f64,
     start_y: f64,
     anchor_x: f64,
@@ -874,7 +878,7 @@ struct NavGesture {
 
 /// Vertical drag pixels per e-fold zoom, matching Artana's pen zoom feel.
 const NAV_ZOOM_SCALE: f64 = 180.0;
-/// Horizontal drag radians per pixel for Ctrl+drag rotation.
+/// Horizontal drag radians per pixel for Alt-drag rotation.
 const NAV_ROTATE_PER_PX: f64 = 0.008;
 
 #[derive(Clone)]
@@ -896,6 +900,30 @@ struct TransformDrag {
     start_doc: (f32, f32),
     start_dx: f32,
     start_dy: f32,
+}
+
+/// One row of the layer list.
+#[derive(Clone)]
+struct LayerRow {
+    id: LayerId,
+    row: GtkBox,
+    is_group: bool,
+    /// This row's preview widget; redrawn when the layer's cache is stale.
+    preview: DrawingArea,
+}
+
+/// Size of the per-layer preview surface, in document pixels.
+const LAYER_PREVIEW_W: u32 = 48;
+const LAYER_PREVIEW_H: u32 = 30;
+/// On-screen size of the preview widget.
+const LAYER_PREVIEW_BOX_W: i32 = 36;
+
+/// One per-swatch edit, applied by `show_swatch_menu`.
+#[derive(Clone, Copy)]
+enum SwatchAction {
+    Remove,
+    Left,
+    Right,
 }
 
 /// Active pointer-driven layer reorder: source layer and pointer y in list
@@ -978,6 +1006,12 @@ pub struct PaintWindow {
     brush_preview_color: Rc<Cell<DrawingColor>>,
     selected_preset: Cell<Option<usize>>,
     color_palette: TupaiPalette,
+    /// User palettes on disk (templates are always available).
+    palette_store: RefCell<PaletteSet>,
+    /// The palette currently shown in the swatch grid.
+    palette_ref: Cell<PaletteRef>,
+    palette_menu_button: Button,
+    palette_add_button: Button,
     selection_label: Label,
     selection_clear_buttons: Vec<Button>,
     layer_opacity_field: TupaiNumberField,
@@ -985,9 +1019,17 @@ pub struct PaintWindow {
     alpha_lock_toggle: ToggleButton,
     clipping_toggle: ToggleButton,
     layer_tool_buttons: Vec<(Button, &'static str)>,
-    layer_rows: RefCell<Vec<(LayerId, GtkBox, Image, bool)>>,
+    layer_rows: RefCell<Vec<LayerRow>>,
     layer_drag: Cell<Option<LayerDrag>>,
-    dummy_effect_buttons: Vec<(Button, &'static str)>,
+    /// Per-layer row previews. `None` for a layer whose preview has not been
+    /// built yet; a layer absent from the map is up to date.
+    layer_previews: RefCell<HashMap<LayerId, Option<cairo::ImageSurface>>>,
+    /// Layers whose preview must be rebuilt before the next draw.
+    stale_previews: RefCell<HashSet<LayerId>>,
+    /// How many previews were rebuilt since the last reset (diagnostics).
+    preview_rebuilds: Cell<u64>,
+    /// The insertion line shown while reordering layers.
+    layer_insert_line: DrawingArea,
     effects_controls: EffectControls,
     effects_preview: RefCell<Option<ImageEffects>>,
     selection_drag: RefCell<Option<SelectionDrag>>,
@@ -1041,6 +1083,29 @@ fn layer_drag_list_y(window: &PaintWindow, event: &gdk::Event) -> Option<f64> {
     let bounds = window.layer_list.compute_bounds(window.window.window())?;
     let (_, wy) = event.position()?;
     Some(wy - f64::from(bounds.y()))
+}
+
+/// Transparency checkerboard, as used under layer previews.
+fn paint_checkerboard(cr: &cairo::Context, width: f64, height: f64, cell: f64) {
+    let mut row = 0usize;
+    let mut y = 0.0;
+    while y < height {
+        let mut col = 0usize;
+        let mut x = 0.0;
+        while x < width {
+            if (row + col) % 2 == 0 {
+                cr.set_source_rgb(0.86, 0.87, 0.89);
+            } else {
+                cr.set_source_rgb(0.70, 0.72, 0.76);
+            }
+            cr.rectangle(x, y, cell.min(width - x), cell.min(height - y));
+            let _ = cr.fill();
+            x += cell;
+            col += 1;
+        }
+        y += cell;
+        row += 1;
+    }
 }
 
 /// Paints a sample stroke for `preset` across `width`x`height`, using the
@@ -1552,7 +1617,9 @@ impl PaintWindow {
         canvas.set_has_depth_buffer(false);
         canvas.set_has_stencil_buffer(false);
         canvas.set_cursor_from_name(Some(tool_cursor(state.tool())));
-        canvas.set_tooltip_text(Some("Drag to paint · Scroll to zoom · H pans · 4/6 rotate · 5 reset · M mirror"));
+        canvas.set_tooltip_text(Some(
+            "Drag to paint · Scroll to zoom · Ctrl+drag zooms · Alt+drag rotates · H pans · 4/6 rotate · 5 reset · M mirror",
+        ));
         canvas.update_property(&[gtk::accessible::Property::Label(
             "Paint canvas: drag with the pointer or stylus to draw",
         )]);
@@ -1626,8 +1693,11 @@ impl PaintWindow {
         left_panel.set_hexpand(false);
         left_panel.set_valign(Align::Fill);
 
+        // The brush list takes its natural height; the color panel below
+        // expands to fill the column so the palette grid uses the space that
+        // is left instead of leaving a gap between the two panels.
         let brush_panel = GtkBox::new(Orientation::Vertical, 0);
-        brush_panel.set_vexpand(true);
+        brush_panel.set_vexpand(false);
         let brush_title = Label::new(Some("Brushes"));
         brush_title.add_css_class("paint-section-title");
         brush_title.set_halign(Align::Start);
@@ -1704,7 +1774,7 @@ impl PaintWindow {
             .propagate_natural_height(false)
             .min_content_width(0)
             .min_content_height(120)
-            .vexpand(true)
+            .vexpand(false)
             .child(&preset_row)
             .build();
         brush_scroller.add_css_class("paint-panel-scroll");
@@ -1712,6 +1782,7 @@ impl PaintWindow {
 
         let color_panel = GtkBox::new(Orientation::Vertical, 0);
         color_panel.add_css_class("paint-color-panel");
+        color_panel.set_vexpand(true);
         let color_title = Label::new(Some("Color"));
         color_title.add_css_class("paint-section-title");
         color_title.set_halign(Align::Start);
@@ -1722,17 +1793,57 @@ impl PaintWindow {
         let color_body = GtkBox::new(Orientation::Vertical, 4);
         color_body.add_css_class("paint-color-body");
         let color_picker = TupaiColorPicker::with_wheel_size(initial_color, 148);
+        // The picker takes the space the column leaves and centres itself in
+        // it, so the palette sits at the bottom with no empty gap.
+        color_picker.widget().set_vexpand(true);
+        color_picker.widget().set_valign(Align::Center);
         color_body.append(color_picker.widget());
-        let palette_label = Label::new(Some("Palette"));
-        palette_label.add_css_class("paint-option-label");
-        palette_label.set_halign(Align::Start);
-        color_body.append(&palette_label);
-        let palette_values: Vec<DrawingColor> = PALETTE_COLORS
+        // Palette: one header line (name menu + actions) over a compact
+        // 8-column swatch grid. A template's eight swatches fit on one row.
+        let palette_store = PaletteSet::load(&delima_paint::palette::default_store_path())
+            .unwrap_or_else(|error| {
+                eprintln!("delima-paint: palettes not loaded: {error}");
+                PaletteSet::new()
+            });
+        let initial_palette = PaletteRef::Template(0);
+        let palette_values: Vec<DrawingColor> = PALETTE_TEMPLATES[0]
+            .colors
             .iter()
             .map(|color| drawing_color(*color))
             .collect();
-        let color_palette = TupaiPalette::with_columns(&palette_values, Some(initial_color), 4);
-        color_body.append(color_palette.widget());
+        let color_palette = TupaiPalette::with_layout(&palette_values, Some(initial_color), 8, 18);
+        let palette_header = GtkBox::new(Orientation::Horizontal, 4);
+        palette_header.add_css_class("paint-palette-header");
+        let palette_menu_button = Button::new();
+        palette_menu_button.add_css_class("paint-palette-name");
+        palette_menu_button.set_hexpand(true);
+        palette_menu_button.set_halign(Align::Fill);
+        palette_menu_button.set_valign(Align::Center);
+        palette_menu_button.set_tooltip_text(Some("Switch palette, or manage your own palettes"));
+        palette_menu_button.update_property(&[gtk::accessible::Property::Label("Palette")]);
+        let palette_add_button = compact_button(
+            Button::from_icon_name("list-add-symbolic"),
+            "Add the current colour to this palette",
+        );
+        palette_add_button.add_css_class("paint-palette-action");
+        palette_header.append(&palette_menu_button);
+        palette_header.append(&palette_add_button);
+        color_body.append(&palette_header);
+        // A palette with more colours scrolls here instead of growing the
+        // column; a template's eight swatches fit on one row.
+        let palette_scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .min_content_height(18)
+            .max_content_height(160)
+            .vexpand(false)
+            .child(color_palette.widget())
+            .build();
+        palette_scroller.add_css_class("paint-palette-scroll");
+        color_body.append(&palette_scroller);
         color_panel.append(&color_body);
         left_panel.append(&brush_panel);
         left_panel.append(&color_panel);
@@ -1776,6 +1887,11 @@ impl PaintWindow {
         layers_section.content().append(&layer_tools);
         let layer_list = GtkBox::new(Orientation::Vertical, 2);
         layer_list.set_hexpand(true);
+        let layer_insert_line = DrawingArea::new();
+        layer_insert_line.add_css_class("paint-layer-insert");
+        layer_insert_line.set_content_height(2);
+        layer_insert_line.set_valign(Align::Center);
+        layer_insert_line.set_visible(false);
         let layer_scroller = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
@@ -1897,7 +2013,9 @@ impl PaintWindow {
         pen_hold_check.set_tooltip_text(Some(
             "On: holding the pen's eraser button erases while held. Off: each press toggles paint/erase.",
         ));
-        let pen_hint = Label::new(Some("X toggles paint/erase. Ctrl+drag zooms (vertical) and rotates (horizontal)."));
+        let pen_hint = Label::new(Some(
+            "X toggles paint/erase. Ctrl+drag zooms around the pointer; Alt+drag rotates the view.",
+        ));
         pen_hint.add_css_class("paint-option-label");
         pen_hint.set_halign(Align::Start);
         pen_hint.set_xalign(0.0);
@@ -1975,24 +2093,6 @@ impl PaintWindow {
         effects_buttons.append(&effects_apply);
         effects_buttons.append(&effects_cancel);
         effects_body.append(&effects_buttons);
-        let dummy_label = Label::new(Some("More adjustments"));
-        dummy_label.add_css_class("paint-option-label");
-        dummy_label.set_halign(Align::Start);
-        dummy_label.set_margin_top(6);
-        effects_body.append(&dummy_label);
-        let mut dummy_effect_buttons = Vec::new();
-        for (label, id) in [
-            ("Sharpen", "sharpen"),
-            ("Gaussian Blur", "gaussian-blur"),
-            ("Noise", "noise"),
-            ("Vignette", "vignette"),
-        ] {
-            let button = Button::with_label(label);
-            button.add_css_class(style::SECONDARY);
-            button.set_tooltip_text(Some("Not implemented yet — placeholder"));
-            effects_body.append(&button);
-            dummy_effect_buttons.push((button, id));
-        }
         effects_section.content().append(&effects_body);
         let effects_controls = EffectControls {
             brightness,
@@ -2005,7 +2105,6 @@ impl PaintWindow {
         };
 
         brush_page.append(selection_section.widget());
-        brush_page.append(effects_section.widget());
         let brush_scroller2 = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
@@ -2018,6 +2117,25 @@ impl PaintWindow {
             .build();
         brush_scroller2.add_css_class("tupai-inspector-scroll");
         tab_stack.add_titled(&brush_scroller2, Some("brush-tab"), "Brush");
+
+        // Effects & Adjustments are document-level (stored on the document,
+        // applied to the whole composite), so they live in their own tab
+        // rather than under the brush.
+        let effects_page = GtkBox::new(Orientation::Vertical, 0);
+        effects_page.add_css_class("paint-tab-page");
+        effects_page.append(effects_section.widget());
+        let effects_scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&effects_page)
+            .build();
+        effects_scroller.add_css_class("tupai-inspector-scroll");
+        tab_stack.add_titled(&effects_scroller, Some("effects-tab"), "Effects");
         tab_stack.set_visible_child_name("layers-tab");
 
         let right_panel = GtkBox::new(Orientation::Vertical, 0);
@@ -2090,6 +2208,10 @@ impl PaintWindow {
             brush_preview_color,
             selected_preset: Cell::new(Some(0)),
             color_palette,
+            palette_store: RefCell::new(palette_store),
+            palette_ref: Cell::new(initial_palette),
+            palette_menu_button,
+            palette_add_button,
             selection_label,
             selection_clear_buttons,
             layer_opacity_field,
@@ -2105,7 +2227,10 @@ impl PaintWindow {
             ],
             layer_rows: RefCell::new(Vec::new()),
             layer_drag: Cell::new(None),
-            dummy_effect_buttons,
+            layer_previews: RefCell::new(HashMap::new()),
+            stale_previews: RefCell::new(HashSet::new()),
+            preview_rebuilds: Cell::new(0),
+            layer_insert_line,
             effects_controls,
             effects_preview: RefCell::new(None),
             selection_drag: RefCell::new(None),
@@ -2143,6 +2268,7 @@ impl PaintWindow {
         this.wire_close();
         this.rebuild_layer_list();
         this.sync_controls_from_state();
+        this.show_palette();
         this.update_document_chrome();
         this.update_history_buttons();
         this.tool_rail.select(TOOL_BRUSH);
@@ -2554,6 +2680,30 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
+            self.color_palette.connect_swatch_menu(move |index| {
+                if let Some(window) = weak.upgrade() {
+                    window.show_swatch_menu(index);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.palette_add_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.palette_add_current();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.palette_menu_button.connect_activate(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.show_palette_menu();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
             self.color_palette.connect_changed(move |color| {
                 let Some(window) = weak.upgrade() else {
                     return;
@@ -2585,18 +2735,6 @@ impl PaintWindow {
             button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.layer_tool_pressed(action);
-                }
-            });
-        }
-        for (button, id) in &self.dummy_effect_buttons {
-            let weak = Rc::downgrade(self);
-            let id = *id;
-            button.connect_clicked(move |_| {
-                if let Some(window) = weak.upgrade() {
-                    window.set_status(format!(
-                        "{} is not available yet — placeholder effect.",
-                        dummy_effect_label(id)
-                    ));
                 }
             });
         }
@@ -2913,6 +3051,7 @@ impl PaintWindow {
 
     fn after_layer_tree_changed(self: &Rc<Self>) {
         self.renderer.borrow_mut().invalidate_all();
+        self.mark_all_previews_stale();
         self.request_render();
         self.rebuild_layer_list();
         self.update_history_buttons();
@@ -3035,6 +3174,430 @@ impl PaintWindow {
         for button in &self.selection_clear_buttons {
             button.set_sensitive(has);
         }
+    }
+
+    // ------------------------------------------------------------- palette
+
+    /// Re-shows the swatch grid for the current palette and names it on the
+    /// menu button. Keeps the brush colour selected when it is in the grid.
+    fn show_palette(&self) {
+        let (colors, name, read_only) = {
+            let store = self.palette_store.borrow();
+            let palette = self.palette_ref.get();
+            let colors: Vec<DrawingColor> = store
+                .colors(palette)
+                .unwrap_or(&[])
+                .iter()
+                .map(|color| drawing_color(*color))
+                .collect();
+            let name = store.name(palette).unwrap_or("Palette").to_owned();
+            (colors, name, store.is_read_only(palette))
+        };
+        let current = drawing_color(self.state.borrow().color());
+        self.color_palette.replace_all(&colors, Some(current));
+        self.palette_menu_button.set_label(&name);
+        self.palette_menu_button.set_tooltip_text(Some(if read_only {
+            "Built-in palette. Switch palette, or save a copy to edit it."
+        } else {
+            "Your palette. Switch palette, or manage your palettes."
+        }));
+        // A built-in palette cannot take new colours.
+        self.palette_add_button.set_sensitive(!read_only);
+    }
+
+    /// Switches the visible palette and remembers nothing else: templates are
+    /// always available and the choice is not persisted.
+    fn select_palette(self: &Rc<Self>, palette: PaletteRef) {
+        if self.palette_ref.get() == palette {
+            return;
+        }
+        self.palette_ref.set(palette);
+        self.show_palette();
+        if let Some(name) = self.palette_store.borrow().name(palette) {
+            self.set_status(format!("Palette: {name}."));
+        }
+    }
+
+    /// Appends the current brush colour to the user palette on show.
+    fn palette_add_current(self: &Rc<Self>) {
+        let palette = self.palette_ref.get();
+        let color = self.state.borrow().color();
+        let result = self
+            .palette_store
+            .borrow_mut()
+            .add_color(palette, color);
+        match result {
+            Ok(()) => {
+                self.persist_palettes();
+                self.show_palette();
+                let count = self
+                    .palette_store
+                    .borrow()
+                    .colors(palette)
+                    .map(<[delima_paint::Rgba8]>::len)
+                    .unwrap_or(0);
+                self.set_status(format!("Colour added to palette ({count} colours)."));
+            }
+            Err(error) => self.set_status(format!("Could not add colour: {error}")),
+        }
+    }
+
+    /// Writes the user palettes beside the drafts, atomically.
+    fn persist_palettes(&self) {
+        let result = self
+            .palette_store
+            .borrow()
+            .save(&delima_paint::palette::default_store_path());
+        if let Err(error) = result {
+            self.set_status(format!("Palettes not saved: {error}"));
+        }
+    }
+
+    /// Non-modal palette manager anchored to the palette name: switch to any
+    /// palette, or create, copy, rename and delete your own.
+    fn show_palette_menu(self: &Rc<Self>) -> Popover {
+        let current = self.palette_ref.get();
+        let pop = Popover::builder()
+            .has_arrow(true)
+            .position(gtk::PositionType::Bottom)
+            .build();
+        pop.add_css_class("paint-palette-popover");
+        let list = GtkBox::new(Orientation::Vertical, 4);
+        let title = Label::new(Some("PALETTES"));
+        title.add_css_class("paint-section-title");
+        title.set_halign(Align::Start);
+        list.append(&title);
+
+        let rows: Vec<(PaletteRef, String, bool, bool)> = {
+            let store = self.palette_store.borrow();
+            let mut rows = Vec::with_capacity(store.len());
+            for index in 0..store.len() {
+                let Some(palette) = store.get(index) else {
+                    continue;
+                };
+                rows.push((
+                    palette,
+                    store.name(palette).unwrap_or_default().to_owned(),
+                    store.is_read_only(palette),
+                    palette == current,
+                ));
+            }
+            rows
+        };
+        for (palette, name, read_only, selected) in rows {
+            let row = GtkBox::new(Orientation::Horizontal, 4);
+            row.add_css_class("paint-palette-row");
+            let choose = Button::with_label(&name);
+            choose.add_css_class("paint-palette-choice");
+            choose.set_hexpand(true);
+            choose.set_halign(Align::Fill);
+            if selected {
+                choose.add_css_class("paint-palette-choice-active");
+            }
+            choose.set_tooltip_text(Some(if read_only {
+                "Built-in palette"
+            } else {
+                "Your palette"
+            }));
+            choose.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Palette {name}"
+            ))]);
+            if !read_only {
+                choose.add_css_class("paint-palette-choice-user");
+            }
+            row.append(&choose);
+            if !read_only {
+                let rename = compact_button(
+                    Button::from_icon_name("document-edit-symbolic"),
+                    &format!("Rename {name}"),
+                );
+                rename.add_css_class("paint-palette-action");
+                let delete = compact_button(
+                    Button::from_icon_name("edit-delete-symbolic"),
+                    &format!("Delete {name}"),
+                );
+                delete.add_css_class("paint-palette-action");
+                row.append(&rename);
+                row.append(&delete);
+                let weak = Rc::downgrade(self);
+                let pop_for = pop.clone();
+                rename.connect_clicked(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.palette_rename_pressed(palette, &pop_for);
+                    }
+                });
+                let weak = Rc::downgrade(self);
+                let pop_for = pop.clone();
+                delete.connect_clicked(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.palette_delete_pressed(palette, &pop_for);
+                    }
+                });
+            }
+            let weak = Rc::downgrade(self);
+            let pop_for = pop.clone();
+            choose.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.select_palette(palette);
+                    pop_for.popdown();
+                }
+            });
+            list.append(&row);
+        }
+
+        let actions = GtkBox::new(Orientation::Horizontal, 4);
+        actions.set_homogeneous(true);
+        let new_button = Button::with_label("New palette");
+        new_button.add_css_class(style::SECONDARY);
+        let copy_button = Button::with_label("Save a copy");
+        copy_button.add_css_class(style::SECONDARY);
+        copy_button.set_tooltip_text(Some("Copy the current palette into a new one you can edit"));
+        actions.append(&new_button);
+        actions.append(&copy_button);
+        list.append(&actions);
+        let hint = Label::new(Some(
+            "Your palettes are saved with the app and restored next launch.",
+        ));
+        hint.add_css_class("paint-option-label");
+        hint.set_wrap(true);
+        hint.set_xalign(0.0);
+        hint.set_halign(Align::Fill);
+        list.append(&hint);
+        pop.set_child(Some(&list));
+
+        let weak = Rc::downgrade(self);
+        let pop_for = pop.clone();
+        new_button.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.palette_new_pressed(&pop_for, None);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let pop_for = pop.clone();
+        copy_button.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.palette_copy_pressed(&pop_for);
+            }
+        });
+        pop.set_parent(&self.palette_menu_button);
+        pop.present();
+        pop
+    }
+
+    /// Asks for a name in a small popover entry and creates a user palette
+    /// (`seed` copies swatches into it when this is "Save a copy").
+    fn palette_new_pressed(self: &Rc<Self>, parent: &Popover, seed: Option<Vec<delima_paint::Rgba8>>) {
+        let entry = Entry::builder()
+            .placeholder_text("Palette name")
+            .width_request(180)
+            .build();
+        self.palette_name_prompt(
+            entry,
+            "Create",
+            move |window, name| {
+                let mut store = window.palette_store.borrow_mut();
+                match &seed {
+                    Some(colors) => store.create_with(name, colors.iter().copied()),
+                    None => store.create(name),
+                }
+            },
+            parent,
+        );
+    }
+
+    /// Shared name prompt: an `Entry` plus a confirm button in a popover.
+    /// `commit` performs the edit and returns the palette it touched.
+    fn palette_name_prompt(
+        self: &Rc<Self>,
+        entry: Entry,
+        confirm_label: &str,
+        commit: impl Fn(&Rc<Self>, &str) -> Result<PaletteRef, delima_paint::palette::PaletteError> + 'static,
+        parent: &Popover,
+    ) {
+        let row = GtkBox::new(Orientation::Horizontal, 4);
+        row.append(&entry);
+        let confirm = Button::with_label(confirm_label);
+        confirm.add_css_class(style::PRIMARY);
+        row.append(&confirm);
+        let pop = Popover::builder().build();
+        pop.set_child(Some(&row));
+        pop.set_parent(&self.palette_menu_button);
+        let confirm_on = {
+            let entry = entry.clone();
+            let confirm = confirm.clone();
+            let pop = pop.clone();
+            let parent = parent.clone();
+            let commit = Rc::new(commit);
+            Rc::new(
+                move |window: &Rc<Self>| match commit(&window, &entry.text()) {
+                    Ok(palette) => {
+                        window.persist_palettes();
+                        window.palette_ref.set(palette);
+                        window.show_palette();
+                        let name = window
+                            .palette_store
+                            .borrow()
+                            .name(palette)
+                            .unwrap_or_default()
+                            .to_owned();
+                        window.set_status(format!("Palette saved as {name}."));
+                        pop.popdown();
+                        parent.popdown();
+                    }
+                    Err(error) => {
+                        confirm.set_tooltip_text(Some(&error.to_string()));
+                        entry.add_css_class("paint-entry-error");
+                    }
+                },
+            )
+        };
+        entry.grab_focus();
+        {
+            let weak = Rc::downgrade(self);
+            let confirm_on = Rc::clone(&confirm_on);
+            entry.connect_activate(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    confirm_on(&window);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            confirm.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    confirm_on(&window);
+                }
+            });
+        }
+        pop.present();
+    }
+
+    /// Renames a user palette in place.
+    fn palette_rename_pressed(self: &Rc<Self>, palette: PaletteRef, parent: &Popover) {
+        let entry = Entry::builder().width_request(180).build();
+        if let Some(name) = self.palette_store.borrow().name(palette) {
+            entry.set_text(name);
+        }
+        self.palette_name_prompt(
+            entry,
+            "Rename",
+            move |window, name| {
+                window
+                    .palette_store
+                    .borrow_mut()
+                    .rename(palette, name)
+                    .map(|()| palette)
+            },
+            parent,
+        );
+    }
+
+    /// Deletes a user palette; the view falls back to the first template.
+    fn palette_delete_pressed(self: &Rc<Self>, palette: PaletteRef, parent: &Popover) {
+        let name = self
+            .palette_store
+            .borrow()
+            .name(palette)
+            .unwrap_or_default()
+            .to_owned();
+        let result = self.palette_store.borrow_mut().delete(palette);
+        match result {
+            Ok(()) => {
+                self.persist_palettes();
+                if self.palette_ref.get() == palette {
+                    self.palette_ref.set(PaletteRef::Template(0));
+                }
+                self.show_palette();
+                self.set_status(format!("Deleted palette {name}."));
+                parent.popdown();
+            }
+            Err(error) => self.set_status(format!("Could not delete palette: {error}")),
+        }
+    }
+
+    /// Per-swatch actions for a user palette: remove, move left, move right.
+    /// Built-in palettes are read-only, so this only reports that.
+    fn show_swatch_menu(self: &Rc<Self>, index: usize) {
+        let palette = self.palette_ref.get();
+        if self.palette_store.borrow().is_read_only(palette) {
+            self.set_status("Built-in palettes cannot be edited. Use Save a copy to make your own.");
+            return;
+        }
+        let count = self
+            .palette_store
+            .borrow()
+            .colors(palette)
+            .map(<[delima_paint::Rgba8]>::len)
+            .unwrap_or(0);
+        if index >= count {
+            return;
+        }
+        let pop = Popover::builder()
+            .has_arrow(true)
+            .position(gtk::PositionType::Bottom)
+            .build();
+        let row = GtkBox::new(Orientation::Horizontal, 4);
+        let (remove, left, right) = (
+            Button::with_label("Remove"),
+            Button::with_label("Move left"),
+            Button::with_label("Move right"),
+        );
+        left.set_sensitive(index > 0);
+        right.set_sensitive(index + 1 < count);
+        for button in [&remove, &left, &right] {
+            button.add_css_class(style::SECONDARY);
+            row.append(button);
+        }
+        pop.set_child(Some(&row));
+        pop.set_parent(&self.palette_menu_button);
+        let apply = {
+            let pop = pop.clone();
+            let palette = palette;
+            move |window: &Rc<Self>, action: SwatchAction| {
+                let result = {
+                    let mut store = window.palette_store.borrow_mut();
+                    match action {
+                        SwatchAction::Remove => store.remove_color(palette, index),
+                        SwatchAction::Left => store.move_color(palette, index, index - 1),
+                        SwatchAction::Right => store.move_color(palette, index, index + 1),
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        window.persist_palettes();
+                        window.show_palette();
+                        pop.popdown();
+                    }
+                    Err(error) => window.set_status(format!("Palette change failed: {error}")),
+                }
+            }
+        };
+        let apply = Rc::new(apply);
+        for (button, action) in [
+            (&remove, SwatchAction::Remove),
+            (&left, SwatchAction::Left),
+            (&right, SwatchAction::Right),
+        ] {
+            let weak = Rc::downgrade(self);
+            let apply = Rc::clone(&apply);
+            button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    apply(&window, action);
+                }
+            });
+        }
+        pop.present();
+    }
+
+    /// Copies the current palette's swatches into a new user palette.
+    fn palette_copy_pressed(self: &Rc<Self>, parent: &Popover) {
+        let seed = {
+            let store = self.palette_store.borrow();
+            store
+                .colors(self.palette_ref.get())
+                .map(|colors| colors.to_vec())
+        };
+        self.palette_new_pressed(parent, seed);
     }
 
     fn sync_layer_controls(&self) {
@@ -3246,11 +3809,8 @@ impl PaintWindow {
                     return;
                 }
                 window.canvas.grab_focus();
-                if gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK)
-                {
-                    window.begin_nav_gesture(x, y);
+                if let Some(kind) = nav_kind(gesture.current_event_state()) {
+                    window.begin_nav_gesture(kind, x, y);
                     return;
                 }
                 let tool = window.state.borrow().tool();
@@ -3323,7 +3883,7 @@ impl PaintWindow {
                     return;
                 };
                 if gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
-                    window.begin_nav_gesture(x, y);
+                    window.begin_nav_gesture(NavKind::Zoom, x, y);
                     return;
                 }
                 let view = window.current_view();
@@ -3383,10 +3943,12 @@ impl PaintWindow {
                     window.eraser_tip_active.set(eraser_tip);
                     window.sync_cursor_mode();
                 }
-                if gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK)
-                    && tool == Tool::Brush
+                if tool == Tool::Brush
+                    && gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
                 {
-                    window.begin_nav_gesture(x, y);
+                    window.begin_nav_gesture(NavKind::Zoom, x, y);
                     window.stylus_nav.set(true);
                     return;
                 }
@@ -3481,8 +4043,9 @@ impl PaintWindow {
             self.canvas.add_controller(stylus);
         }
         // Pen barrel buttons and eraser-tip override via raw button events.
-        // Button 3 (barrel) pans, or rotates with Ctrl; button 2 (second barrel
-        // or eraser button) toggles/erases according to the pen-button setting.
+        // Button 3 (barrel) pans, or rotates with Alt held; button 2 (second
+        // barrel or eraser button) toggles/erases according to the pen-button
+        // setting.
         {
             let weak = Rc::downgrade(self);
             let legacy = EventControllerLegacy::new();
@@ -3545,9 +4108,8 @@ impl PaintWindow {
                 if !inside {
                     return Propagation::Proceed;
                 }
-                let control = event
-                    .modifier_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK);
+                let modifiers = event.modifier_state();
+                let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
                 match button {
                     2 => {
                         // Second barrel / eraser button: hold-to-erase by
@@ -3567,8 +4129,8 @@ impl PaintWindow {
                     }
                     3 => {
                         if is_press {
-                            if control {
-                                window.begin_nav_gesture(cx, cy);
+                            if alt {
+                                window.begin_nav_gesture(NavKind::Rotate, cx, cy);
                             } else if !window.state.borrow().is_stroking() {
                                 let view = window.current_view();
                                 window.pan_drag.set(Some(PanBase { view }));
@@ -3966,7 +4528,7 @@ impl PaintWindow {
         self.cursor_ring.queue_draw();
     }
 
-    fn begin_nav_gesture(self: &Rc<Self>, x: f64, y: f64) {
+    fn begin_nav_gesture(self: &Rc<Self>, kind: NavKind, x: f64, y: f64) {
         if self.state.borrow().is_stroking() {
             return;
         }
@@ -3976,6 +4538,7 @@ impl PaintWindow {
         let anchor_x = if x > 0.0 && x < width { x } else { width / 2.0 };
         let anchor_y = if y > 0.0 && y < height { y } else { height / 2.0 };
         self.nav_gesture.set(Some(NavGesture {
+            kind,
             start_x: x,
             start_y: y,
             anchor_x,
@@ -3986,29 +4549,33 @@ impl PaintWindow {
         self.canvas.set_cursor_from_name(Some("move"));
     }
 
-    /// Applies the nav gesture for a total drag offset from its start. A
-    /// dominant vertical drag zooms around the anchor; a dominant horizontal
-    /// drag rotates the view around its center.
+    /// Applies the nav gesture for a total drag offset from its start.
+    /// `Rotate` turns with the horizontal offset; `Zoom` scales with the
+    /// vertical offset. The kind is fixed at gesture start, so a Ctrl-drag
+    /// never rotates and an Alt-drag never zooms.
     fn update_nav_gesture(self: &Rc<Self>, dx: f64, dy: f64) {
         let Some(gesture) = self.nav_gesture.get() else {
             return;
         };
-        if dx.abs() >= dy.abs() {
-            let rotation = gesture.base_view.rotation + dx * NAV_ROTATE_PER_PX;
-            self.rotation.set(delima_paint::view::wrap_angle(rotation));
-            self.update_rotation_label();
-            self.view.set(
-                gesture
+        match gesture.kind {
+            NavKind::Rotate => {
+                let rotation = gesture.base_view.rotation + dx * NAV_ROTATE_PER_PX;
+                self.rotation.set(delima_paint::view::wrap_angle(rotation));
+                self.update_rotation_label();
+                self.view.set(
+                    gesture
+                        .base_view
+                        .with_rotation(self.rotation.get())
+                        .with_mirror(self.mirror.get()),
+                );
+            }
+            NavKind::Zoom => {
+                let factor = (-dy / NAV_ZOOM_SCALE).exp();
+                let zoomed = gesture
                     .base_view
-                    .with_rotation(self.rotation.get())
-                    .with_mirror(self.mirror.get()),
-            );
-        } else {
-            let factor = (-dy / NAV_ZOOM_SCALE).exp();
-            let zoomed = gesture
-                .base_view
-                .zoom_at(gesture.anchor_x, gesture.anchor_y, factor);
-            self.view.set(zoomed);
+                    .zoom_at(gesture.anchor_x, gesture.anchor_y, factor);
+                self.view.set(zoomed);
+            }
         }
         self.resample_held_stroke();
         self.request_render();
@@ -4292,8 +4859,20 @@ impl PaintWindow {
 
     fn rebuild_layer_list(self: &Rc<Self>) {
         self.sync_layer_controls();
+        // Rows are rebuilt from scratch: drop the stale set and let each row
+        // keep its layer's cached surface (the map is keyed by layer id, not
+        // row, so caches survive reorder/rename without recomputation).
         self.layer_rows.borrow_mut().clear();
-        // Flattened top-down view: (id, name, visible, is_paint, active, depth).
+        // Preview box height follows the document aspect so a non-square
+        // document keeps its proportions in the row; clamped to a row size.
+        let preview_h = {
+            let state = self.state.borrow();
+            let document = state.document();
+            let dw = i64::from(document.width().max(1));
+            let dh = i64::from(document.height().max(1));
+            let h = (i64::from(LAYER_PREVIEW_BOX_W) * dh + dw / 2) / dw;
+            (h as i32).clamp(14, 40)
+        };
         let rows: Vec<(LayerId, String, bool, bool, bool, usize)> = {
             let state = self.state.borrow();
             let document = state.document();
@@ -4362,6 +4941,16 @@ impl PaintWindow {
                 "{} layer {name}",
                 if visible { "Hide" } else { "Show" }
             ))]);
+            let preview = DrawingArea::new();
+            preview.set_content_width(LAYER_PREVIEW_BOX_W);
+            preview.set_content_height(preview_h);
+            preview.set_valign(Align::Center);
+            preview.set_margin_start(2);
+            preview.set_margin_end(2);
+            preview.add_css_class("paint-layer-preview");
+            if !is_paint {
+                preview.set_visible(false);
+            }
             let type_icon = Image::from_icon_name(if is_paint {
                 "document-edit-symbolic"
             } else {
@@ -4377,6 +4966,9 @@ impl PaintWindow {
                 select_button.set_tooltip_text(Some("Group layer"));
             }
             row.append(&visibility_button);
+            if is_paint {
+                row.append(&preview);
+            }
             row.append(&type_icon);
             row.append(&select_button);
             self.layer_list.append(&row);
@@ -4394,6 +4986,14 @@ impl PaintWindow {
                 select_button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
                         window.select_layer(id);
+                    }
+                });
+            }
+            if is_paint {
+                let weak = Rc::downgrade(self);
+                preview.set_draw_func(move |_, cr, width, height| {
+                    if let Some(window) = weak.upgrade() {
+                        window.draw_layer_preview(id, cr, width, height);
                     }
                 });
             }
@@ -4438,11 +5038,178 @@ impl PaintWindow {
                 });
                 handle.add_controller(legacy);
             }
-            self.layer_rows
-                .borrow_mut()
-                .push((id, row.clone(), handle.clone(), !is_paint));
+            self.layer_rows.borrow_mut().push(LayerRow {
+                id,
+                row: row.clone(),
+                is_group: !is_paint,
+                preview,
+            });
+        }
+        self.place_insert_line(None);
+        // Keep only the caches of layers that still exist: a new document
+        // reuses layer ids, and a stale surface would then be shown for
+        // unrelated content.
+        {
+            let live: HashSet<LayerId> = self
+                .layer_rows
+                .borrow()
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            self.layer_previews.borrow_mut().retain(|id, _| live.contains(id));
+            self.stale_previews.borrow_mut().retain(|id| live.contains(id));
         }
     }
+
+    /// Marks every layer's preview for rebuild (used after undo/redo and
+    /// structural edits, which may change any layer's pixels).
+    fn mark_all_previews_stale(&self) {
+        let ids: Vec<LayerId> = self.layer_rows.borrow().iter().map(|row| row.id).collect();
+        self.stale_previews.borrow_mut().extend(ids);
+        for row in self.layer_rows.borrow().iter() {
+            row.preview.queue_draw();
+        }
+    }
+
+    /// Marks one layer's preview for rebuild and redraws only its row.
+    fn mark_preview_stale(&self, layer: LayerId) {
+        if self.stale_previews.borrow_mut().insert(layer) {
+            for row in self.layer_rows.borrow().iter() {
+                if row.id == layer {
+                    row.preview.queue_draw();
+                }
+            }
+        }
+    }
+
+    /// Draws one row's preview: checkerboard, then the layer's cached pixels
+    /// scaled to the widget. A stale surface is rebuilt here, lazily, so a
+    /// row that is scrolled out of view is never recomputed.
+    fn draw_layer_preview(
+        &self,
+        layer: LayerId,
+        cr: &cairo::Context,
+        width: i32,
+        height: i32,
+    ) {
+        let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+        paint_checkerboard(cr, w, h, 3.0);
+        // A layer with no cache yet (first draw) or a stale one is rebuilt.
+        let uncached = !self.layer_previews.borrow().contains_key(&layer);
+        if uncached || self.stale_previews.borrow().contains(&layer) {
+            self.rebuild_preview(layer);
+        }
+        let surface = self
+            .layer_previews
+            .borrow()
+            .get(&layer)
+            .and_then(|entry| entry.clone());
+        let Some(surface) = surface else {
+            return;
+        };
+        let pattern = cairo::SurfacePattern::create(&surface);
+        cr.save().ok();
+        {
+            let _ = cr.set_source(&pattern);
+            cr.rectangle(0.0, 0.0, w, h);
+            let _ = cr.fill();
+        }
+        cr.restore().ok();
+    }
+
+    /// Rebuilds the preview surface for `layer`: the layer's whole content
+    /// box-filtered into `LAYER_PREVIEW_W` x `LAYER_PREVIEW_H`. Walks the
+    /// layer's allocated tiles once; never allocates a full-document buffer.
+    /// An empty layer is cached as `None` so it is not re-walked.
+    fn rebuild_preview(&self, layer: LayerId) {
+        self.stale_previews.borrow_mut().remove(&layer);
+        self.preview_rebuilds.set(self.preview_rebuilds.get() + 1);
+        let state = self.state.borrow();
+        let document = state.document();
+        let Some(coords) = document.tile_coords(layer).ok() else {
+            return;
+        };
+        let (pw, ph) = (LAYER_PREVIEW_W as usize, LAYER_PREVIEW_H as usize);
+        // Premultiplied colour sums per preview pixel, plus how many source
+        // pixels map to it (so a sparse stroke reads as faint, not solid).
+        let mut sum = vec![[0u32; 4]; pw * ph];
+        let mut covered = vec![0u32; pw * ph];
+        let dw = document.width() as usize;
+        let dh = document.height() as usize;
+        let (dw_u32, dh_u32) = (dw as u32, dh as u32);
+        for coord in coords {
+            let tile_x = u32::from(coord.tx) * TILE_SIZE;
+            let tile_y = u32::from(coord.ty) * TILE_SIZE;
+            for ty in 0..TILE_SIZE {
+                let y = tile_y + ty;
+                if y >= dh_u32 {
+                    break;
+                }
+                let py = (y as usize * ph) / dh;
+                for tx in 0..TILE_SIZE {
+                    let x = tile_x + tx;
+                    if x >= dw_u32 {
+                        break;
+                    }
+                    let pixel = document.pixel(layer, x, y).unwrap_or(delima_paint::Rgba8::TRANSPARENT);
+                    if pixel.a == 0 {
+                        continue;
+                    }
+                    let px = (x as usize * pw) / dw;
+                    covered[py * pw + px] += 1;
+                    let slot = &mut sum[py * pw + px];
+                    let a = u32::from(pixel.a);
+                    slot[0] += u32::from(pixel.r) * a;
+                    slot[1] += u32::from(pixel.g) * a;
+                    slot[2] += u32::from(pixel.b) * a;
+                    slot[3] += a;
+                }
+            }
+        }
+        let empty = covered.iter().all(|hits| *hits == 0);
+        let surface = if empty {
+            None
+        } else {
+            cairo::ImageSurface::create(cairo::Format::ARgb32, LAYER_PREVIEW_W as i32, LAYER_PREVIEW_H as i32)
+                .ok()
+                .and_then(|mut surface| {
+                    // Average over every source pixel that maps to the
+                    // preview pixel: transparent ones dilute the colour.
+                    let stride = surface.stride() as usize;
+                    let Ok(mut data) = surface.data() else {
+                        return None;
+                    };
+                    for (index, hits) in covered.iter().enumerate() {
+                        if *hits == 0 {
+                            continue;
+                        }
+                        let slot = &sum[index];
+                        let px = index % pw;
+                        let py = index / pw;
+                        let offset = py * stride + px * 4;
+                        // Source pixels that map to this preview pixel;
+                        // (x * pw) / dw sends exactly this many there.
+                        let cell_x = ((px + 1) * dw) / pw - (px * dw) / pw;
+                        let cell_y = ((py + 1) * dh) / ph - (py * dh) / ph;
+                        let cell = (cell_x * cell_y).max(1) as u32;
+                        // Premultiplied ARGB32 averaged over the whole cell,
+                        // so a thin stroke stays faint instead of filling it.
+                        // `slot[c]` is sum(channel * alpha): divide by the
+                        // cell's full alpha budget (cell * 255) for the
+                        // premultiplied channel, and by `cell` for coverage.
+                        let budget = (cell * 255).max(1);
+                        data[offset] = (slot[2] / budget) as u8;
+                        data[offset + 1] = (slot[1] / budget) as u8;
+                        data[offset + 2] = (slot[0] / budget) as u8;
+                        data[offset + 3] = (slot[3] / cell) as u8;
+                    }
+                    drop(data);
+                    Some(surface)
+                })
+        };
+        self.layer_previews.borrow_mut().insert(layer, surface);
+    }
+
 
     /// Window-level capture controller for an active layer reorder: tracks
     /// the pointer until release and applies the drop.
@@ -4468,9 +5235,12 @@ impl PaintWindow {
                 gdk::EventType::ButtonRelease => {
                     let list_y = layer_drag_list_y(&window, event).unwrap_or(drag.start_list_y);
                     window.layer_drag.set(None);
-                    for (_, row, _, _) in window.layer_rows.borrow().iter() {
-                        row.remove_css_class("paint-layer-dragging");
-                        row.remove_css_class("paint-layer-drop-target");
+                    window.place_insert_line(None);
+                    for row in window.layer_rows.borrow().iter() {
+                        row.row.remove_css_class("paint-layer-dragging");
+                        row.row.remove_css_class("paint-layer-drop-target");
+                        row.row.set_margin_top(0);
+                        row.row.set_margin_bottom(0);
                     }
                     window.finish_layer_drag(drag.source, list_y);
                     Propagation::Stop
@@ -4481,17 +5251,106 @@ impl PaintWindow {
         self.window.window().add_controller(legacy);
     }
 
-    /// Finds the row under `pointer_y` (list coordinates) and marks it as the
-    /// drop target.
+    /// While dragging: the dragged row follows the pointer, the insertion
+    /// line sits where the layer will land, and a group the pointer is over
+    /// is outlined as a drop-into target. The model is untouched.
     fn update_layer_drag_target(self: &Rc<Self>, source: LayerId, pointer_y: f64) {
-        let target = self.layer_row_at(source, pointer_y).map(|(id, _)| id);
-        for (id, row, _, _) in self.layer_rows.borrow().iter() {
-            if Some(*id) == target {
-                row.add_css_class("paint-layer-drop-target");
+        let travel = pointer_y - self.layer_drag.get().map_or(pointer_y, |drag| drag.start_list_y);
+        let (dragged_row, is_group) = {
+            let rows = self.layer_rows.borrow();
+            let dragged = rows.iter().find(|row| row.id == source).map(|row| row.row.clone());
+            let group = self
+                .layer_row_at(source, pointer_y)
+                .and_then(|(target_id, _)| rows.iter().find(|row| row.id == target_id))
+                .is_some_and(|row| row.is_group);
+            (dragged, group)
+        };
+        // Live row: the dragged row follows the pointer. A matching
+        // negative bottom margin cancels the layout shift, so the other
+        // rows stay where they were and the target is measured against
+        // the original order.
+        if let Some(row) = dragged_row {
+            let offset = (travel.round() as i32).max(0);
+            row.set_margin_top(offset);
+            row.set_margin_bottom(-offset);
+        }
+        let Some((target_id, after)) = self.layer_row_at(source, pointer_y) else {
+            self.place_insert_line(None);
+            self.set_drop_target(None);
+            return;
+        };
+        // Dropping onto a group moves the layer inside it.
+        let into_group = is_group && self.drop_into_group(pointer_y, target_id);
+        self.set_drop_target((into_group).then_some(target_id));
+        self.place_insert_line(Some((target_id, after, into_group)));
+    }
+
+    /// Outlines `target` as the drop-into group, or clears the outline.
+    fn set_drop_target(&self, target: Option<LayerId>) {
+        for row in self.layer_rows.borrow().iter() {
+            if Some(row.id) == target {
+                row.row.add_css_class("paint-layer-drop-target");
             } else {
-                row.remove_css_class("paint-layer-drop-target");
+                row.row.remove_css_class("paint-layer-drop-target");
             }
         }
+    }
+
+    /// Whether a drop at `pointer_y` lands inside `group` rather than next to
+    /// it: the pointer must be in the middle band of the group row.
+    fn drop_into_group(&self, pointer_y: f64, group: LayerId) -> bool {
+        let rows = self.layer_rows.borrow();
+        let Some(row) = rows.iter().find(|row| row.id == group) else {
+            return false;
+        };
+        let Some(bounds) = row.row.compute_bounds(&self.layer_list) else {
+            return false;
+        };
+        let top = f64::from(bounds.y());
+        let bottom = top + f64::from(bounds.height());
+        top + 4.0 <= pointer_y && pointer_y <= bottom - 4.0
+    }
+
+    /// Puts the insertion line after the row it follows (`None` hides it).
+    fn place_insert_line(&self, target: Option<(LayerId, bool, bool)>) {
+        let Some((target_id, after, into_group)) = target else {
+            self.layer_insert_line.set_visible(false);
+            return;
+        };
+        if into_group {
+            self.layer_insert_line.set_visible(false);
+            return;
+        }
+        let rows = self.layer_rows.borrow();
+        let Some(row) = rows.iter().find(|row| row.id == target_id) else {
+            self.layer_insert_line.set_visible(false);
+            return;
+        };
+        // A drop "before" the first candidate is shown above it; otherwise
+        // the line goes below the target row.
+        let anchor = if after {
+            Some(row.row.clone())
+        } else {
+            self.previous_sibling_row(&row.row)
+        };
+        let Some(anchor) = anchor else {
+            self.layer_insert_line.set_visible(false);
+            return;
+        };
+        self.layer_insert_line.set_hexpand(true);
+        // Re-parent the line to the spot: remove from list, insert back.
+        if self.layer_insert_line.parent().is_some() {
+            self.layer_list.remove(&self.layer_insert_line);
+        }
+        self.layer_list.insert_child_after(&self.layer_insert_line, Some(&anchor));
+        self.layer_insert_line.set_visible(true);
+    }
+
+    /// The layer row directly above `row` in the list.
+    fn previous_sibling_row(&self, row: &GtkBox) -> Option<GtkBox> {
+        let rows = self.layer_rows.borrow();
+        let index = rows.iter().position(|entry| entry.row == *row)?;
+        index.checked_sub(1).and_then(|i| rows.get(i)).map(|entry| entry.row.clone())
     }
 
     /// The row under `pointer_y` (list coordinates), excluding `source`,
@@ -4500,7 +5359,7 @@ impl PaintWindow {
     /// drop just outside the rows still reorders.
     fn layer_row_at(&self, source: LayerId, pointer_y: f64) -> Option<(LayerId, bool)> {
         let mut candidates: Vec<(LayerId, f64, f64)> = Vec::new();
-        for (id, row, _, _) in self.layer_rows.borrow().iter() {
+        for LayerRow { id, row, .. } in self.layer_rows.borrow().iter() {
             if *id == source {
                 continue;
             }
@@ -4530,13 +5389,16 @@ impl PaintWindow {
         let Some((target_id, after)) = self.layer_row_at(source, pointer_y) else {
             return;
         };
-        let is_group = self
-            .state
+        // Same rule the drag feedback showed: the middle band of a group
+        // row drops into it, an edge drops next to it.
+        let into_group = self
+            .layer_rows
             .borrow()
-            .document()
-            .layer(target_id)
-            .is_some_and(|layer| layer.is_group());
-        let result = if is_group {
+            .iter()
+            .find(|row| row.id == target_id)
+            .is_some_and(|row| row.is_group)
+            && self.drop_into_group(pointer_y, target_id);
+        let result = if into_group {
             self.state
                 .borrow_mut()
                 .move_layer_into_group(source, target_id)
@@ -4652,6 +5514,7 @@ impl PaintWindow {
         match result {
             Ok(()) => {
                 self.renderer.borrow_mut().invalidate_all();
+                self.mark_all_previews_stale();
                 self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
@@ -4677,6 +5540,7 @@ impl PaintWindow {
         match result {
             Ok(()) => {
                 self.renderer.borrow_mut().invalidate_all();
+                self.mark_all_previews_stale();
                 self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
@@ -5194,6 +6058,11 @@ impl PaintWindow {
             return;
         }
         self.invalidate_and_queue(&update.dirty_tiles);
+        // A stroke paints on the active layer only: just that row's preview
+        // is stale, and it is rebuilt on its next draw, not here.
+        if let Some(active) = self.state.borrow().active_layer() {
+            self.mark_preview_stale(active);
+        }
         if trace_enabled() {
             self.pending_input_at.set(Some(input_at));
         }
@@ -6413,16 +7282,6 @@ fn compact_button(button: Button, tooltip: &str) -> Button {
     button
 }
 
-fn dummy_effect_label(id: &str) -> &'static str {
-    match id {
-        "sharpen" => "Sharpen",
-        "gaussian-blur" => "Gaussian Blur",
-        "noise" => "Noise",
-        "vignette" => "Vignette",
-        _ => "Effect",
-    }
-}
-
 fn icon_button(icon_name: &str, tooltip: &str) -> Button {
     let button = Button::from_icon_name(icon_name);
     button.add_css_class("paint-header-button");
@@ -6436,3 +7295,6 @@ fn icon_button(icon_name: &str, tooltip: &str) -> Button {
 // Keep the weak-window helper referenced for future external integration.
 #[allow(dead_code)]
 fn _weak_type(_: Weak<PaintWindow>) {}
+
+
+
