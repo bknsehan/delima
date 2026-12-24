@@ -162,11 +162,13 @@ pub fn set_powered(quick: QuickState, enabled: bool) {
     }
     glib::spawn_future_local(async move {
         let Ok(connection) = gio::bus_get_future(gio::BusType::System).await else {
+            eprintln!("delima-shell: Bluetooth power change failed: system bus unavailable");
             return;
         };
         let snapshot = match query_snapshot(&connection).await {
             Ok(snapshot) => snapshot,
-            Err(_) => {
+            Err(error) => {
+                eprintln!("delima-shell: Bluetooth query failed: {error}");
                 quick.set_bluetooth_state(false, false, Vec::new());
                 return;
             }
@@ -175,6 +177,12 @@ pub fn set_powered(quick: QuickState, enabled: bool) {
             quick.set_bluetooth_state(false, false, Vec::new());
             return;
         };
+        if adapter.powered == enabled {
+            // Already in the requested state (e.g. restoring "off" on an
+            // adapter that is off): do not issue a redundant Set.
+            apply_snapshot(&quick, &snapshot);
+            return;
+        }
         let adapter_path = adapter.path.clone();
         let value = enabled.to_variant();
         let params = property_set_params(ADAPTER_INTERFACE, "Powered", value);
@@ -191,16 +199,29 @@ pub fn set_powered(quick: QuickState, enabled: bool) {
             )
             .await;
         match query_snapshot(&connection).await {
-            Ok(snapshot) => apply_snapshot(&quick, &snapshot),
-            Err(_) => {
+            Ok(snapshot) => {
                 if let Err(error) = result {
                     eprintln!(
                         "delima-shell: Bluetooth power change failed: {}",
                         describe_error(&error)
                     );
                 }
-                // Roll the optimistic UI back to the state we knew before.
-                quick.set_bluetooth_powered(!enabled);
+                // The real adapter state wins even when the write was refused
+                // (for example a hardware rfkill block).
+                apply_snapshot(&quick, &snapshot);
+            }
+            Err(error) => {
+                if let Err(error) = result {
+                    eprintln!(
+                        "delima-shell: Bluetooth power change failed: {}",
+                        describe_error(&error)
+                    );
+                } else {
+                    eprintln!("delima-shell: Bluetooth state re-read failed: {error}");
+                }
+                // Never keep an optimistic value: fall back to the last
+                // confirmed snapshot instead of claiming the toggle worked.
+                apply_snapshot(&quick, &snapshot);
             }
         }
     });

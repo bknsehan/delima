@@ -220,6 +220,33 @@ impl ShellView {
         // Probes the host once (sysfs + one async D-Bus subscribe) and owns
         // every debouncer, so no widget ever spawns a process itself.
         let runtime = Runtime::new(quick_state.clone());
+        #[cfg(not(test))]
+        {
+            // Load the persisted Quick Settings, re-apply them through the real
+            // backend appliers, then let `refresh_all()` below fold the host's
+            // actual state back in. Persistence is enabled only after restore so
+            // the restore itself does not rewrite the file.
+            let quick_path = crate::quick_state::quick_persist::quick_config_path();
+            let saved = crate::quick_state::quick_persist::load(&quick_path);
+            let backends = crate::quick_state::quick_persist::RuntimeBackends::new(&runtime);
+            crate::quick_state::quick_persist::restore(&quick_state, &backends, &saved);
+            quick_state.enable_persistence(quick_path);
+            if quick_state.brightness_available() {
+                // `brightnessctl` writes are debounced and fire-and-forget;
+                // re-read the panel once so a refused write leaves the UI at
+                // the hardware's real level instead of the requested one.
+                let quick = quick_state.clone();
+                gtk::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(500),
+                    move || {
+                        let probe = crate::backends::backlight::State::probe();
+                        if probe.present() {
+                            quick.set_brightness(probe.percent());
+                        }
+                    },
+                );
+            }
+        }
         let clock = Clock::new();
         clock.set_24h(theme.clock_24h());
         let panel = BottomPanel::new(&clock);
@@ -463,6 +490,16 @@ impl ShellView {
             theme.window_animation(),
             appearance_reduced_motion(),
         );
+        let tray_only = {
+            #[cfg(not(test))]
+            {
+                TrayOnlyWindows::load(crate::taskbar::tray_only_file_path())
+            }
+            #[cfg(test)]
+            {
+                TrayOnlyWindows::default()
+            }
+        };
         let view = Rc::new(Self {
             root: Overlay::new(),
             native,
@@ -473,7 +510,7 @@ impl ShellView {
             panel,
             island,
             windows,
-            tray_only: Rc::new(RefCell::new(TrayOnlyWindows::default())),
+            tray_only: Rc::new(RefCell::new(tray_only)),
             toast: NotificationToast::new(),
             osd: VolumeOsd::new(),
             alt_tab: AltTab::new(),

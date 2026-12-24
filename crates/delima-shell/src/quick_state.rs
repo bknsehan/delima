@@ -4,7 +4,11 @@
 //! Quick Settings pane, and volume OSD without ownership cycles.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+
+#[path = "quick_persist.rs"]
+pub mod quick_persist;
 
 use delima_system::audio::{AppMixer, AppVolume};
 use delima_system::bluetooth::BluetoothDevice;
@@ -72,6 +76,12 @@ struct QuickInner {
     media: RefCell<MediaState>,
     /// Per-application playback levels, shared by every shell surface.
     apps: RefCell<AppMixer>,
+    /// Where toggles are persisted; `None` keeps the model in memory only.
+    persist_path: RefCell<Option<PathBuf>>,
+    /// Backend device ids behind the selected audio rows, persisted so restore
+    /// can call `set_default_sink`/`set_default_source` before devices load.
+    audio_output_id: RefCell<String>,
+    audio_input_id: RefCell<String>,
     notifying: Cell<bool>,
     pending_notify: Cell<bool>,
     listeners: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -246,6 +256,9 @@ impl QuickState {
                 bt_devices: RefCell::new(Vec::new()),
                 media: RefCell::new(MediaState::default()),
                 apps: RefCell::new(AppMixer::new()),
+                persist_path: RefCell::new(None),
+                audio_output_id: RefCell::new(String::new()),
+                audio_input_id: RefCell::new(String::new()),
                 notifying: Cell::new(false),
                 pending_notify: Cell::new(false),
                 listeners: RefCell::new(Vec::new()),
@@ -320,6 +333,11 @@ impl QuickState {
         };
         if !unchanged {
             self.notify();
+        }
+        let output_id_changed = self.sync_audio_output_id(self.audio_output());
+        let input_id_changed = self.sync_audio_input_id(self.audio_input());
+        if output_id_changed || input_id_changed {
+            self.persist();
         }
     }
 
@@ -396,6 +414,7 @@ impl QuickState {
         self.inner.bt_powered.set(powered);
         *self.inner.bt_devices.borrow_mut() = devices;
         self.notify();
+        self.persist();
         true
     }
 
@@ -408,6 +427,7 @@ impl QuickState {
             return false;
         }
         self.notify();
+        self.persist();
         true
     }
 
@@ -520,6 +540,7 @@ impl QuickState {
         }
         self.inner.volume.set(clamped);
         self.notify();
+        self.persist();
     }
 
     /// Adopts a host mute state without echoing it back.
@@ -528,6 +549,7 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     #[must_use]
@@ -560,6 +582,26 @@ impl QuickState {
         self.inner.audio_input.get()
     }
 
+    /// Backend id of the selected output device, empty when unknown.
+    #[must_use]
+    pub fn audio_output_id(&self) -> String {
+        self.inner.audio_output_id.borrow().clone()
+    }
+
+    /// Backend id of the selected input device, empty when unknown.
+    #[must_use]
+    pub fn audio_input_id(&self) -> String {
+        self.inner.audio_input_id.borrow().clone()
+    }
+
+    /// Enables immediate persistence of every toggle to `path`.
+    ///
+    /// Kept opt-in so in-memory models in unit tests never touch the user's
+    /// config; the real shell enables it after startup restore.
+    pub fn enable_persistence(&self, path: PathBuf) {
+        *self.inner.persist_path.borrow_mut() = Some(path);
+    }
+
     #[must_use]
     pub fn power_mode(&self) -> PowerMode {
         self.inner.power_mode.get()
@@ -573,6 +615,7 @@ impl QuickState {
         }
         self.inner.volume.set(clamped);
         self.notify();
+        self.persist();
         true
     }
 
@@ -581,6 +624,7 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     /// Adjusts volume by `delta` and returns the new percentage.
@@ -611,6 +655,7 @@ impl QuickState {
         }
         self.inner.brightness.set(clamped);
         self.notify();
+        self.persist();
     }
 
     pub fn set_wifi(&self, enabled: bool) {
@@ -618,6 +663,7 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     pub fn set_wifi_network(&self, ssid: impl Into<String>) {
@@ -634,6 +680,7 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     pub fn set_night_light(&self, enabled: bool) {
@@ -641,20 +688,69 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     pub fn set_audio_output(&self, index: usize) {
-        if self.inner.audio_output.replace(index) == index {
-            return;
+        let index_changed = self.inner.audio_output.replace(index) != index;
+        let id_changed = self.sync_audio_output_id(index);
+        if index_changed {
+            self.notify();
         }
-        self.notify();
+        if index_changed || id_changed {
+            self.persist();
+        }
     }
 
     pub fn set_audio_input(&self, index: usize) {
-        if self.inner.audio_input.replace(index) == index {
-            return;
+        let index_changed = self.inner.audio_input.replace(index) != index;
+        let id_changed = self.sync_audio_input_id(index);
+        if index_changed {
+            self.notify();
         }
-        self.notify();
+        if index_changed || id_changed {
+            self.persist();
+        }
+    }
+
+    /// Restores the output selection together with its persisted device id.
+    pub(crate) fn restore_audio_output(&self, index: usize, id: &str) {
+        let index_changed = self.inner.audio_output.replace(index) != index;
+        let id_changed = {
+            let mut slot = self.inner.audio_output_id.borrow_mut();
+            if slot.as_str() == id {
+                false
+            } else {
+                *slot = id.to_string();
+                true
+            }
+        };
+        if index_changed {
+            self.notify();
+        }
+        if index_changed || id_changed {
+            self.persist();
+        }
+    }
+
+    /// Restores the input selection together with its persisted device id.
+    pub(crate) fn restore_audio_input(&self, index: usize, id: &str) {
+        let index_changed = self.inner.audio_input.replace(index) != index;
+        let id_changed = {
+            let mut slot = self.inner.audio_input_id.borrow_mut();
+            if slot.as_str() == id {
+                false
+            } else {
+                *slot = id.to_string();
+                true
+            }
+        };
+        if index_changed {
+            self.notify();
+        }
+        if index_changed || id_changed {
+            self.persist();
+        }
     }
 
     pub fn set_power_mode(&self, mode: PowerMode) {
@@ -662,6 +758,7 @@ impl QuickState {
             return;
         }
         self.notify();
+        self.persist();
     }
 
     pub fn connect_changed(&self, listener: impl Fn() + 'static) {
@@ -671,6 +768,49 @@ impl QuickState {
     #[must_use]
     pub fn downgrade(&self) -> WeakQuickState {
         WeakQuickState(Rc::downgrade(&self.inner))
+    }
+
+    fn sync_audio_output_id(&self, index: usize) -> bool {
+        let rows = self.inner.audio_outputs.borrow();
+        if rows.is_empty() {
+            return false;
+        }
+        let id = rows.get(index).map(|row| row.id.clone()).unwrap_or_default();
+        drop(rows);
+        let mut slot = self.inner.audio_output_id.borrow_mut();
+        if *slot == id {
+            false
+        } else {
+            *slot = id;
+            true
+        }
+    }
+
+    fn sync_audio_input_id(&self, index: usize) -> bool {
+        let rows = self.inner.audio_inputs.borrow();
+        if rows.is_empty() {
+            return false;
+        }
+        let id = rows.get(index).map(|row| row.id.clone()).unwrap_or_default();
+        drop(rows);
+        let mut slot = self.inner.audio_input_id.borrow_mut();
+        if *slot == id {
+            false
+        } else {
+            *slot = id;
+            true
+        }
+    }
+
+    fn persist(&self) {
+        let path = self.inner.persist_path.borrow().clone();
+        let Some(path) = path else {
+            return;
+        };
+        let snapshot = quick_persist::snapshot(self);
+        if let Err(error) = quick_persist::save(&path, &snapshot) {
+            eprintln!("delima-shell: saving quick.conf: {error}");
+        }
     }
 
     fn notify(&self) {
