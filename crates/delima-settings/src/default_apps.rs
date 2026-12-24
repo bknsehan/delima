@@ -25,6 +25,8 @@ pub const DELIMA_FILES_DESKTOP: &str = "delima-files.desktop";
 pub const DELIMA_TERMINAL_DESKTOP: &str = "delima-terminal.desktop";
 /// Desktop ID of DELIMA's image viewer.
 pub const DELIMA_VIEWER_DESKTOP: &str = "delima-viewer.desktop";
+/// Desktop ID of DELIMA's raster paint editor.
+pub const DELIMA_PAINT_DESKTOP: &str = "delima-paint.desktop";
 /// Desktop ID of DELIMA's archive manager.
 pub const DELIMA_ARCHIVE_DESKTOP: &str = "delima-archive.desktop";
 /// Desktop ID of DELIMA's calculator.
@@ -38,10 +40,11 @@ pub const DELIMA_CALENDAR_DESKTOP: &str = "delima-calendar.desktop";
 /// Desktop ID of DELIMA's Windows compatibility manager.
 pub const DELIMA_WIN_DESKTOP: &str = "delima-win.desktop";
 /// Every application desktop ID DELIMA ships with the desktop session.
-pub const DELIMA_DESKTOP_IDS: [&str; 9] = [
+pub const DELIMA_DESKTOP_IDS: [&str; 10] = [
     DELIMA_FILES_DESKTOP,
     DELIMA_TERMINAL_DESKTOP,
     DELIMA_VIEWER_DESKTOP,
+    DELIMA_PAINT_DESKTOP,
     DELIMA_ARCHIVE_DESKTOP,
     DELIMA_CALC_DESKTOP,
     DELIMA_MEDIA_DESKTOP,
@@ -65,6 +68,8 @@ pub enum Category {
     Editor,
     /// Image viewer.
     ImageViewer,
+    /// Raster paint editor (`application/x-delimapaint`).
+    ImageEditor,
     /// Audio / video player.
     MediaPlayer,
     /// PDF / document viewer.
@@ -75,12 +80,13 @@ pub enum Category {
 
 impl Category {
     /// Categories in UI order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::FileManager,
         Self::Terminal,
         Self::Browser,
         Self::Editor,
         Self::ImageViewer,
+        Self::ImageEditor,
         Self::MediaPlayer,
         Self::DocumentViewer,
         Self::Calendar,
@@ -95,6 +101,7 @@ impl Category {
             Self::Browser => "browser",
             Self::Editor => "editor",
             Self::ImageViewer => "image_viewer",
+            Self::ImageEditor => "image_editor",
             Self::MediaPlayer => "media_player",
             Self::DocumentViewer => "document_viewer",
             Self::Calendar => "calendar",
@@ -110,6 +117,7 @@ impl Category {
             Self::Browser => "Web Browser",
             Self::Editor => "Text Editor",
             Self::ImageViewer => "Image Viewer",
+            Self::ImageEditor => "Image Editor",
             Self::MediaPlayer => "Media Player",
             Self::DocumentViewer => "Document / PDF Viewer",
             Self::Calendar => "Calendar",
@@ -130,6 +138,7 @@ impl Category {
             ],
             Self::Editor => &["text/plain", "text/markdown"],
             Self::ImageViewer => &["image/png", "image/jpeg", "image/webp"],
+            Self::ImageEditor => &["application/x-delimapaint"],
             Self::MediaPlayer => &["video/mp4", "video/x-matroska", "audio/mpeg", "audio/flac"],
             Self::DocumentViewer => &["application/pdf"],
             Self::Calendar => &["text/calendar"],
@@ -143,6 +152,7 @@ impl Category {
             Self::FileManager => Some(DELIMA_FILES_DESKTOP),
             Self::Terminal => Some(DELIMA_TERMINAL_DESKTOP),
             Self::ImageViewer => Some(DELIMA_VIEWER_DESKTOP),
+            Self::ImageEditor => Some(DELIMA_PAINT_DESKTOP),
             Self::MediaPlayer => Some(DELIMA_MEDIA_DESKTOP),
             Self::DocumentViewer => Some(DELIMA_READER_DESKTOP),
             Self::Calendar => Some(DELIMA_CALENDAR_DESKTOP),
@@ -1525,6 +1535,10 @@ inode/directory=delima-files.desktop;nautilus.desktop;
             Some(DELIMA_VIEWER_DESKTOP)
         );
         assert_eq!(
+            Category::ImageEditor.preferred_desktop(),
+            Some(DELIMA_PAINT_DESKTOP)
+        );
+        assert_eq!(
             Category::MediaPlayer.preferred_desktop(),
             Some(DELIMA_MEDIA_DESKTOP)
         );
@@ -1551,8 +1565,10 @@ inode/directory=delima-files.desktop;nautilus.desktop;
             "delima-calendar.desktop"
         );
         assert_eq!(DELIMA_WIN_DESKTOP, "delima-win.desktop");
+        assert_eq!(DELIMA_PAINT_DESKTOP, "delima-paint.desktop");
         assert!(DELIMA_DESKTOP_IDS.contains(&DELIMA_CALENDAR_DESKTOP));
         assert!(DELIMA_DESKTOP_IDS.contains(&DELIMA_WIN_DESKTOP));
-        assert_eq!(DELIMA_DESKTOP_IDS.len(), 9);
+        assert!(DELIMA_DESKTOP_IDS.contains(&DELIMA_PAINT_DESKTOP));
+        assert_eq!(DELIMA_DESKTOP_IDS.len(), 10);
     }
 }

@@ -361,6 +361,22 @@ fn sandbox_secret_tool_store_export_wipe_load_clear() {
         let query = std::collections::HashMap::from([("application", "chromium")]);
         let (items, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
             service.call("SearchItems", &(query,)).unwrap();
+        // Go keyring clients search a collection and expect exactly one array.
+        let collection = Proxy::new(
+            &conn,
+            name,
+            "/org/freedesktop/secrets/collection/login",
+            "org.freedesktop.Secret.Collection",
+        )
+        .unwrap();
+        for (app, expected) in [("chromium", items.as_slice()), ("missing", &[][..])] {
+            let query = std::collections::HashMap::from([("application", app)]);
+            let reply = collection.call_method("SearchItems", &(query,)).unwrap();
+            assert_eq!(reply.body().signature().to_string(), "ao");
+            let paths: Vec<OwnedObjectPath> = reply.body().deserialize().unwrap();
+            assert_eq!(paths, expected);
+        }
+
         let item = Proxy::new(&conn, name, &items[0], "org.freedesktop.Secret.Item").unwrap();
         let reply = item.call_method("GetSecret", &session).unwrap();
         assert_eq!(reply.body().signature().to_string(), "(oayays)");

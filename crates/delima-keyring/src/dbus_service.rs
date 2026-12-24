@@ -984,20 +984,19 @@ impl CollectionIface {
         &self,
         attributes: HashMap<String, String>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> fdo::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
+    ) -> fdo::Result<Vec<OwnedObjectPath>> {
         let query: BTreeMap<String, String> = attributes.into_iter().collect();
-        let (unlocked, locked) = {
+        let (mut items, locked) = {
             let mut guard = lock_state(&self.daemon)?;
             guard.refresh()?;
             guard.vault.state()?.search(&query, Some(&self.name))
         };
-        for item in &unlocked {
+        // Collection.SearchItems returns a single array, even for locked matches.
+        items.extend(locked);
+        for item in &items {
             ensure_item_object(server, &self.daemon, &item.collection, &item.item_id).await?;
         }
-        for item in &locked {
-            ensure_item_object(server, &self.daemon, &item.collection, &item.item_id).await?;
-        }
-        Ok((collect_item_paths(&unlocked)?, collect_item_paths(&locked)?))
+        collect_item_paths(&items)
     }
 
     async fn create_item(
