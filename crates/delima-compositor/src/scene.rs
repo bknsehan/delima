@@ -3519,9 +3519,31 @@ impl Scene {
         }
         // The drag icon floats above everything, like a cursor.
         out.extend(dnd_icon_elements(state, renderer, origin));
-        // Overlay and Top sit above app windows; Bottom and Background sit below.
+        // Overlay sits above app override-redirect popups; Top (the panel and
+        // other shell chrome) sits below them; Bottom and Background sit below
+        // app windows.
         out.extend(
-            layer_elements_at(state, renderer, &[Layer::Overlay, Layer::Top], origin)
+            layer_elements_at(state, renderer, &[Layer::Overlay], origin)
+                .into_iter()
+                .map(UiElement::from),
+        );
+        for window in state.visible_windows() {
+            if !window.override_redirect || !window.raises_above_top {
+                continue;
+            }
+            out.extend(window_ui_elements_at_origin_internal(
+                state,
+                &window,
+                renderer,
+                origin,
+                Size::from((0, 0)),
+                frame_program.as_ref(),
+                Some(&mut self.frame_cache),
+                track_clip_damage,
+            ));
+        }
+        out.extend(
+            layer_elements_at(state, renderer, &[Layer::Top], origin)
                 .into_iter()
                 .map(UiElement::from),
         );
@@ -3561,13 +3583,17 @@ impl Scene {
         if let Some(rect) = state.drag_maximize_preview_rect() {
             out.push(self.drag_preview_element(state, origin, rect));
         }
-        // Windows sit between Top and Bottom. `visible_window_stack` is already
-        // front-to-back and carries the SSD flag, so the damage-tracked path draws
-        // the same animated elements as the scene element list.
+        // Managed windows (and unraised override-redirect windows) sit between
+        // Top and Bottom. `visible_window_stack` is already front-to-back and
+        // carries the SSD flag, so the damage-tracked path draws the same
+        // animated elements as the scene element list.
         if direct_scanout {
             return out;
         }
         for window in state.visible_windows() {
+            if window.raises_above_top {
+                continue;
+            }
             out.extend(window_ui_elements_at_origin_internal(
                 state,
                 &window,

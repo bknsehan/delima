@@ -286,6 +286,11 @@ impl XwmHandler for State {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        let id = x11_id(&window);
+        if self.override_redirect_windows.contains_key(&id) {
+            self.refresh_override_redirect_window_type(id, window.window_type());
+            return;
+        }
         if matches!(
             property,
             WmWindowProperty::Title
@@ -696,6 +701,24 @@ mod tests {
             .reply()
             .expect("motif atom")
             .atom;
+        let window_type_atom = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
+            .expect("window type atom cookie")
+            .reply()
+            .expect("window type atom")
+            .atom;
+        let utility_atom = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_UTILITY")
+            .expect("utility atom cookie")
+            .reply()
+            .expect("utility atom")
+            .atom;
+        let dock_atom = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DOCK")
+            .expect("dock atom cookie")
+            .reply()
+            .expect("dock atom")
+            .atom;
         conn.change_property32(
             PropMode::REPLACE,
             normal_id,
@@ -806,6 +829,16 @@ mod tests {
             &or_aux,
         )
         .expect("create OR X11 window");
+        // Steam's notification toast advertises Utility; register must capture
+        // that type so it can rise above the panel.
+        conn.change_property32(
+            PropMode::REPLACE,
+            or_id,
+            window_type_atom,
+            AtomEnum::ATOM,
+            &[utility_atom],
+        )
+        .expect("set OR window Utility type");
         conn.map_window(or_id).expect("map OR window");
         conn.flush().expect("flush X11 requests");
 
@@ -864,6 +897,46 @@ mod tests {
         assert!(
             state.override_redirect_windows.contains_key(&or_id),
             "override-redirect window is tracked separately"
+        );
+        assert_eq!(
+            state.override_redirect_windows[&or_id].window_type,
+            Some(smithay::xwayland::xwm::WmWindowType::Utility),
+            "register reads the OR window's _NET_WM_WINDOW_TYPE"
+        );
+        assert!(
+            state.override_redirect_windows[&or_id].raises_above_shell_top(),
+            "a Utility OR window (Steam's toast) is raised above Top chrome"
+        );
+
+        // A dock shares override-redirect but maps to no WmWindowType, so it
+        // must not be raised above the panel even after a property change.
+        conn.change_property32(
+            PropMode::REPLACE,
+            or_id,
+            window_type_atom,
+            AtomEnum::ATOM,
+            &[dock_atom],
+        )
+        .expect("set OR window Dock type");
+        conn.flush().expect("flush dock type change");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && state.override_redirect_windows.get(&or_id).is_some_and(|or| {
+                or.window_type.is_some()
+            })
+        {
+            let _ = event_loop.dispatch(Some(Duration::from_millis(20)), &mut state);
+            let _ = display.dispatch_clients(&mut state);
+            let _ = display.flush_clients();
+        }
+        assert_eq!(
+            state.override_redirect_windows[&or_id].window_type,
+            None,
+            "property_notify refreshes the OR window type (Dock is unrecognized)"
+        );
+        assert!(
+            !state.override_redirect_windows[&or_id].raises_above_shell_top(),
+            "a dock-typed OR window stays under the panel"
         );
         assert!(
             state

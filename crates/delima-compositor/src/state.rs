@@ -242,6 +242,9 @@ pub struct VisibleWindow {
     pub snapped: bool,
     /// Whether this is an X11 override-redirect window (menus, tooltips).
     pub override_redirect: bool,
+    /// Whether this override-redirect window sits above shell `Top` chrome
+    /// (and below shell `Overlay` chrome).
+    pub raises_above_top: bool,
 }
 
 /// Per-window render animation state consumed by the scene composer.
@@ -759,6 +762,40 @@ pub struct OverrideRedirectWindow {
     pub surface: X11Surface,
     /// Wrapper used for rendering and hit-testing above the window stack.
     pub window: Window,
+    /// Last `_NET_WM_WINDOW_TYPE` reported by X11 for this window.
+    pub(crate) window_type: Option<WmWindowType>,
+}
+
+impl OverrideRedirectWindow {
+    /// Whether this window must sit above shell `Layer::Top` chrome.
+    ///
+    /// Steam's desktop notification is an override-redirect `Utility` window
+    /// (SDL is forced into `SDL_X11_FORCE_OVERRIDE_REDIRECT` by Steam's
+    /// `OverrideRedirect` creation flag), so `Utility` belongs in the popup
+    /// set alongside menus, tooltips and notifications. Docks declare
+    /// `_NET_WM_WINDOW_TYPE_DOCK`, which Smithay does not map to a
+    /// [`WmWindowType`], so they remain under the panel.
+    #[must_use]
+    pub(crate) fn raises_above_shell_top(&self) -> bool {
+        override_redirect_raises_above_shell_top(self.window_type)
+    }
+}
+
+/// Whether an override-redirect X11 window may rise above shell `Top` chrome.
+#[must_use]
+fn override_redirect_raises_above_shell_top(window_type: Option<WmWindowType>) -> bool {
+    matches!(
+        window_type,
+        Some(
+            WmWindowType::Notification
+                | WmWindowType::Tooltip
+                | WmWindowType::PopupMenu
+                | WmWindowType::Menu
+                | WmWindowType::DropdownMenu
+                | WmWindowType::Splash
+                | WmWindowType::Utility
+        )
+    )
 }
 
 /// Whether a shell launch id and a window app id name the same app.
@@ -3656,6 +3693,11 @@ impl State {
                     snapped,
                     fullscreen,
                 );
+                let override_redirect = id.is_none();
+                let raises_above_top = override_redirect
+                    && self
+                        .override_redirect_entry(window)
+                        .is_some_and(OverrideRedirectWindow::raises_above_shell_top);
                 Some(VisibleWindow {
                     window: window.clone(),
                     id,
@@ -3666,7 +3708,8 @@ impl State {
                     radius,
                     fullscreen,
                     snapped,
-                    override_redirect: id.is_none(),
+                    override_redirect,
+                    raises_above_top,
                 })
             })
     }
@@ -6154,16 +6197,54 @@ impl State {
         if self.override_redirect_windows.contains_key(&x11_id) {
             return;
         }
+        let window_type = x11.window_type();
         let window = Window::new_x11_window(x11.clone());
         self.override_redirect_windows.insert(
             x11_id,
             OverrideRedirectWindow {
                 surface: x11,
                 window,
+                window_type,
             },
         );
         self.needs_redraw = true;
         self.sync_space_to_camera();
+    }
+
+    /// Refreshes the cached `_NET_WM_WINDOW_TYPE` of an override-redirect window.
+    pub(crate) fn refresh_override_redirect_window_type(
+        &mut self,
+        x11_id: u32,
+        window_type: Option<WmWindowType>,
+    ) {
+        let Some(or) = self.override_redirect_windows.get_mut(&x11_id) else {
+            return;
+        };
+        if or.window_type != window_type {
+            or.window_type = window_type;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Override-redirect metadata for `window`, if it is one.
+    fn override_redirect_entry(&self, window: &Window) -> Option<&OverrideRedirectWindow> {
+        if let Some(or) = window
+            .x11_surface()
+            .and_then(|surface| self.override_redirect_windows.get(&surface.window_id()))
+        {
+            return Some(or);
+        }
+        #[cfg(test)]
+        {
+            return self
+                .override_redirect_windows
+                .values()
+                .find(|or| or.window == *window);
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     /// Drops an override-redirect window from the scene.
@@ -9123,6 +9204,50 @@ impl State {
             .any(|layer| self.layer_target_under(point, layer).is_some())
     }
 
+    /// Hit-tests raised override-redirect windows, which sit above `Layer::Top`
+    /// and below `Layer::Overlay`.
+    ///
+    /// `Some(None)` means a raised window owns the rectangle but its Wayland
+    /// surface has not been associated yet; it must still shadow the panel and
+    /// managed windows instead of letting them take the click.
+    fn override_redirect_target_under(
+        &self,
+        point: Point<f64, Logical>,
+    ) -> Option<Option<(WlSurface, Point<f64, Logical>)>> {
+        for window in self.space.elements().rev() {
+            let Some(or) = self.override_redirect_entry(window) else {
+                continue;
+            };
+            if !or.raises_above_shell_top() {
+                continue;
+            }
+            let Some(geometry) = self.space.element_geometry(window) else {
+                continue;
+            };
+            let rect = Rect::new(
+                geometry.loc.x,
+                geometry.loc.y,
+                geometry.size.w,
+                geometry.size.h,
+            );
+            if !Self::rect_contains_point(rect, point) {
+                continue;
+            }
+            let Some(location) = self.space.element_location(window) else {
+                continue;
+            };
+            let local = point - location.to_f64();
+            if let Some((surface, surface_loc)) =
+                window.surface_under(local, WindowSurfaceType::ALL)
+            {
+                let origin = location + surface_loc;
+                return Some(Some((surface, origin.to_f64())));
+            }
+            return Some(None);
+        }
+        None
+    }
+
     /// What the topmost visible window owns at `point`, front-to-back.
     ///
     /// The walk stops at the first window whose client input region (including
@@ -11459,15 +11584,20 @@ impl State {
         if self.session_lock.active {
             return self.lock_surface_target_under(point);
         }
-        // Proper Wayland stacking order: overlay/top layer surfaces, then
+        // Proper Wayland stacking order: overlay layers, then app
+        // override-redirect popups (above the panel), then top layers, then
         // application windows, then the background layers. Each layer surface
         // is hit-tested through `surface_under`, which honours the surface's
         // input region, so the transparent parts of the shell panel let clicks
         // through to the window underneath.
-        for layer in [WlrLayer::Overlay, WlrLayer::Top] {
-            if let Some(target) = self.layer_target_under(point, layer) {
-                return Some(target);
-            }
+        if let Some(target) = self.layer_target_under(point, WlrLayer::Overlay) {
+            return Some(target);
+        }
+        if let Some(target) = self.override_redirect_target_under(point) {
+            return target;
+        }
+        if let Some(target) = self.layer_target_under(point, WlrLayer::Top) {
+            return Some(target);
         }
         if let Some((window, window_loc)) = self.space.element_under(point) {
             let local = point - window_loc.to_f64();
@@ -18417,6 +18547,227 @@ mod tests {
                     .and_then(|surface| layer_name(&state, surface)),
                 Some("delima-shell".to_string()),
                 "the panel is clickable after the overlay unmaps"
+            );
+        }
+
+        /// Steam's notification is an override-redirect `Utility` X11 window.
+        /// It must take hits above the `Top` panel but below shell `Overlay`
+        /// modals; a dock/untyped OR window stays under the panel.
+        #[test]
+        fn raised_override_redirect_hits_above_top_and_below_overlay_while_dock_stays_below() {
+            use smithay::output::{Mode, PhysicalProperties, Subpixel};
+
+            let mut display: Display = Display::new().expect("wayland display");
+            let output = Output::new(
+                "delima-or-zorder-test".to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "DELIMA".into(),
+                    model: "Test".into(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: (OUT_W, OUT_H).into(),
+                    refresh: 60_000,
+                }),
+                None,
+                None,
+                None,
+            );
+            let mut state = State::new_for_tests(&display.handle(), output);
+
+            let (client_side, server_side) = UnixStream::pair().expect("socket pair");
+            client_side.set_nonblocking(true).expect("nonblocking");
+            server_side.set_nonblocking(true).expect("nonblocking");
+            state
+                .display_handle()
+                .insert_client(server_side, std::sync::Arc::new(ClientState::default()))
+                .expect("insert client");
+
+            let conn = Connection::from_socket(client_side).expect("client connection");
+            let mut queue = conn.new_event_queue();
+            conn.display().get_registry(&queue.handle(), ());
+            let mut client = Client::default();
+
+            let panel_point = Point::from((960.0, 1060.0));
+            pump_until(
+                &conn,
+                &mut queue,
+                &mut client,
+                &mut display,
+                &mut state,
+                "both layer surfaces commit a buffer",
+                |state| {
+                    state.all_layer_surfaces().len() == 2
+                        && state
+                            .focus_target_under(panel_point)
+                            .is_some_and(|(surface, _)| state.layer_surface_for(&surface).is_some())
+                },
+            );
+            let layer_name = |state: &State, surface: &WlSurface| {
+                state
+                    .layer_surface_for(surface)
+                    .map(|layer| layer.namespace().to_string())
+            };
+            let hit_layer = |state: &State, point| {
+                state
+                    .focus_target_under(point)
+                    .and_then(|(surface, _)| layer_name(state, &surface))
+            };
+            assert_eq!(
+                hit_layer(&state, panel_point).as_deref(),
+                Some("delima-shell"),
+                "the baseline panel owns its bar"
+            );
+
+            // Untyped override-redirect windows are what Smithay reports for
+            // `_NET_WM_WINDOW_TYPE_DOCK` (Dock is not a WmWindowType variant).
+            let popup = super::test_x11_surface(
+                0x7201,
+                super::geometry_at(880, 1010, 200, 70),
+                true,
+            );
+            state.register_override_redirect_window(popup);
+            assert_eq!(
+                hit_layer(&state, panel_point).as_deref(),
+                Some("delima-shell"),
+                "a dock/untyped override-redirect window must stay under the panel"
+            );
+
+            state.refresh_override_redirect_window_type(0x7201, Some(WmWindowType::Utility));
+            assert!(
+                state.override_redirect_windows[&0x7201].raises_above_shell_top(),
+                "the Steam notification type must raise above Top"
+            );
+            assert!(
+                state.focus_target_under(panel_point).is_none(),
+                "a raised override-redirect popup owns the point over the Top panel"
+            );
+
+            state.set_shell_layer_gate(true, false, false);
+            assert_eq!(
+                hit_layer(&state, panel_point).as_deref(),
+                Some("delima-overlay"),
+                "shell Overlay modals stay above a raised override-redirect popup"
+            );
+        }
+
+        /// Render order must match hit-test order: Overlay layers, raised
+        /// override-redirect windows, Top layers, then app windows.
+        #[test]
+        fn scene_draws_raised_override_redirect_between_overlay_and_top() {
+            let mut session = super::harness::Session::spawn(1);
+            let id = session.ids[0];
+            let state = &mut session.state;
+            state.finish_camera_animation();
+            state.opening.clear();
+            state.closing.clear();
+            state.move_window(id, Point::from((300, 200)));
+            state.sync_space_to_camera();
+            let window = state.window(id).cloned().expect("window");
+            let surface = state
+                .windows
+                .get(&id)
+                .and_then(|entry| entry.surface.clone())
+                .expect("window surface");
+
+            let (client_side, server_side) = UnixStream::pair().expect("socket pair");
+            client_side.set_nonblocking(true).expect("nonblocking");
+            server_side.set_nonblocking(true).expect("nonblocking");
+            state
+                .display_handle()
+                .insert_client(server_side, std::sync::Arc::new(ClientState::default()))
+                .expect("insert layer client");
+            let conn = Connection::from_socket(client_side).expect("client connection");
+            let mut queue = conn.new_event_queue();
+            conn.display().get_registry(&queue.handle(), ());
+            let mut client = Client::default();
+
+            pump_until(
+                &conn,
+                &mut queue,
+                &mut client,
+                &mut session.display,
+                state,
+                "panel and overlay layers",
+                |state| state.all_layer_surfaces().len() == 2,
+            );
+            state.set_shell_layer_gate(true, false, false);
+            pump_until(
+                &conn,
+                &mut queue,
+                &mut client,
+                &mut session.display,
+                state,
+                "overlay layer commits a hit-testable buffer",
+                |state| {
+                    state
+                        .focus_target_under(Point::from((960.0, 1060.0)))
+                        .is_some_and(|(surface, _)| {
+                            state.layer_surface_for(&surface).is_some_and(|layer| {
+                                layer.namespace() == "delima-overlay"
+                            })
+                        })
+                },
+            );
+
+            // Repurpose the mapped pixel-backed window as a raised OR popup;
+            // the paired detached X11 surface supplies the X11 type metadata.
+            state.surface_to_window.remove(&surface);
+            state.override_redirect_windows.insert(
+                0x7301,
+                crate::state::OverrideRedirectWindow {
+                    surface: super::test_x11_surface(
+                        0x7301,
+                        super::geometry_at(300, 200, 320, 200),
+                        true,
+                    ),
+                    window,
+                    window_type: Some(WmWindowType::Utility),
+                },
+            );
+
+            use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+            let Ok(display) = (unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }) else {
+                eprintln!("no EGL; skipping OR scene-order check");
+                return;
+            };
+            let context = EGLContext::new(&display).expect("egl context");
+            let mut renderer =
+                unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }
+                    .expect("gles");
+            let mut scene = crate::scene::Scene::new_for_tests();
+            let size = Size::<i32, smithay::utils::Physical>::from((OUT_W, OUT_H));
+            let elements =
+                scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
+            let scale = smithay::utils::Scale::<f64>::from(1.0);
+            let location = |element: &crate::scene::UiElement| {
+                let point =
+                    smithay::backend::renderer::element::Element::location(element, scale);
+                (point.x, point.y)
+            };
+            let positions: Vec<(i32, i32)> = elements.iter().map(location).collect();
+            let overlay_index = positions
+                .iter()
+                .position(|position| *position == (0, 0))
+                .expect("overlay element at the output origin");
+            let popup_index = positions
+                .iter()
+                .position(|position| *position == (300, 200))
+                .expect("raised override-redirect element");
+            let panel_index = positions
+                .iter()
+                .position(|position| *position == (0, 1040))
+                .expect("Top panel element");
+            assert!(
+                overlay_index < popup_index,
+                "Overlay shell chrome must render above a raised override-redirect window"
+            );
+            assert!(
+                popup_index < panel_index,
+                "a raised override-redirect window must render above the Top panel"
             );
         }
 
