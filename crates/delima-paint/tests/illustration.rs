@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use delima_paint::document::BlendMode;
 use delima_paint::draft::DraftStore;
 use delima_paint::effects::ImageEffects;
-use delima_paint::model::{FillReference, GradientMode, PaintState, Tool};
+use delima_paint::model::{BrushMode, FillReference, GradientMode, PaintState, Tool};
 use delima_paint::png::{decode_png, ExportOptions};
 use delima_paint::renderer::composite_with_effects;
 use delima_paint::Rgba8;
@@ -165,12 +165,14 @@ fn selection_clips_strokes_and_alpha_lock_protects_transparency() {
     assert_eq!(locked.document().pixel(base, 10, 10), Some(Rgba8::TRANSPARENT));
     // Erasing under alpha lock is a no-op.
     let before_erase = locked.document().pixel(base, 40, 40).unwrap();
-    locked.set_tool(Tool::Eraser);
+    locked.set_tool(Tool::Brush);
+    locked.set_brush_mode(BrushMode::Erase);
     locked.pointer_down(40.5, 40.5, 1.0).unwrap();
     locked.pointer_up(40.5, 40.5, 1.0).unwrap();
     assert_eq!(locked.document().pixel(base, 40, 40), Some(before_erase));
     locked.set_layer_alpha_lock(base, false).unwrap();
-    locked.set_tool(Tool::Eraser);
+    locked.set_tool(Tool::Brush);
+    locked.set_brush_mode(BrushMode::Erase);
     locked.pointer_down(40.5, 40.5, 1.0).unwrap();
     locked.pointer_up(40.5, 40.5, 1.0).unwrap();
     assert_eq!(locked.document().pixel(base, 40, 40), Some(Rgba8::TRANSPARENT));

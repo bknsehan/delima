@@ -17,6 +17,7 @@ pub mod mounts;
 mod headerbar;
 mod icons;
 mod inspector;
+mod number_field;
 mod palette;
 mod sidebar;
 mod switch;
@@ -33,7 +34,8 @@ pub use dialog::{TupaiDialog, caption as dialog_caption, scrolled as dialog_scro
 pub use drawing_color::{DrawingColor, TupaiColorButton, TupaiColorPicker};
 pub use file_dialog::*;
 pub use headerbar::{GLASS_CLASS, TupaiHeaderBar};
-pub use inspector::{TupaiInspector, TupaiInspectorSection};
+pub use inspector::{TupaiInspector, TupaiInspectorSection, TupaiSection};
+pub use number_field::{NumberFieldSpec, TupaiNumberField};
 pub use palette::TupaiPalette;
 pub use sidebar::{SidebarItem, TupaiSidebar};
 pub use switch::TupaiSwitch;

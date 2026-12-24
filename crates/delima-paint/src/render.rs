@@ -190,7 +190,7 @@ fn blend_channel(mode: BlendMode, backdrop: f64, source: f64) -> f64 {
     }
 }
 
-fn blend_pixel(dst: Rgba8, src: Rgba8, src_alpha: u8, mode: BlendMode) -> Rgba8 {
+pub(crate) fn blend_pixel(dst: Rgba8, src: Rgba8, src_alpha: u8, mode: BlendMode) -> Rgba8 {
     let sa = f64::from(src_alpha) / 255.0;
     let da = f64::from(dst.a) / 255.0;
     let out_a = sa + da * (1.0 - sa);

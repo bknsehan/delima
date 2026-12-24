@@ -4,6 +4,7 @@ exclude = [
   "crates/delima-keyring/pam",
   "crates/delima-gtk-unity/pw-buffer-ffi",
   "crates/delima-gst-ffi",
+  "crates/delima-paint-gl",
 ]
 members = [
   "crates/delima-ipc",

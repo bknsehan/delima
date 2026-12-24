@@ -151,11 +151,37 @@ pub enum GradientMode {
     Radial,
 }
 
+/// Paint or erase mode for the unified brush tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushMode {
+    Paint,
+    Erase,
+}
+
+impl BrushMode {
+    /// Human-readable mode name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Paint => "Paint",
+            Self::Erase => "Erase",
+        }
+    }
+
+    /// The opposite mode.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Paint => Self::Erase,
+            Self::Erase => Self::Paint,
+        }
+    }
+}
+
 /// Active drawing tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Brush,
-    Eraser,
     Fill,
     Eyedropper,
     SelectRect,
@@ -167,8 +193,6 @@ pub enum Tool {
 
 /// Tool rail id for [`Tool::Brush`].
 pub const TOOL_BRUSH: &str = "brush";
-/// Tool rail id for [`Tool::Eraser`].
-pub const TOOL_ERASER: &str = "eraser";
 /// Tool rail id for [`Tool::Pan`].
 pub const TOOL_PAN: &str = "pan";
 /// Tool rail id for [`Tool::Fill`].
@@ -190,7 +214,6 @@ impl Tool {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Brush => TOOL_BRUSH,
-            Self::Eraser => TOOL_ERASER,
             Self::Fill => TOOL_FILL,
             Self::Eyedropper => TOOL_EYEDROPPER,
             Self::SelectRect => TOOL_SELECT_RECT,
@@ -206,7 +229,6 @@ impl Tool {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             TOOL_BRUSH => Some(Self::Brush),
-            TOOL_ERASER => Some(Self::Eraser),
             TOOL_FILL => Some(Self::Fill),
             TOOL_EYEDROPPER => Some(Self::Eyedropper),
             TOOL_SELECT_RECT => Some(Self::SelectRect),
@@ -223,7 +245,6 @@ impl Tool {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Brush => "Brush",
-            Self::Eraser => "Eraser",
             Self::Fill => "Fill",
             Self::Eyedropper => "Eyedropper",
             Self::SelectRect => "Rect Select",
@@ -548,6 +569,8 @@ pub struct PaintState {
     document: Document,
     active_layer: Option<LayerId>,
     tool: Tool,
+    brush_mode: BrushMode,
+    pen_button_hold: bool,
     color: Rgba8,
     opacity: f32,
     radius: f32,
@@ -592,6 +615,8 @@ impl PaintState {
             document,
             active_layer: Some(layer),
             tool: Tool::Brush,
+            brush_mode: BrushMode::Paint,
+            pen_button_hold: true,
             color: DEFAULT_COLOR,
             opacity: DEFAULT_OPACITY,
             radius: DEFAULT_BRUSH_RADIUS,
@@ -627,6 +652,8 @@ impl PaintState {
             document,
             active_layer: Some(layer),
             tool: Tool::Brush,
+            brush_mode: BrushMode::Paint,
+            pen_button_hold: true,
             color: DEFAULT_COLOR,
             opacity: DEFAULT_OPACITY,
             radius: DEFAULT_BRUSH_RADIUS,
@@ -691,6 +718,8 @@ impl PaintState {
             document,
             active_layer: Some(layer),
             tool: Tool::Brush,
+            brush_mode: BrushMode::Paint,
+            pen_button_hold: true,
             color: DEFAULT_COLOR,
             opacity: DEFAULT_OPACITY,
             radius: DEFAULT_BRUSH_RADIUS,
@@ -757,6 +786,8 @@ impl PaintState {
             document,
             active_layer: Some(layer),
             tool: Tool::Brush,
+            brush_mode: BrushMode::Paint,
+            pen_button_hold: true,
             color: DEFAULT_COLOR,
             opacity: DEFAULT_OPACITY,
             radius: DEFAULT_BRUSH_RADIUS,
@@ -796,6 +827,19 @@ impl PaintState {
     #[must_use]
     pub fn tool(&self) -> Tool {
         self.tool
+    }
+
+    /// Active brush mode (paint or erase).
+    #[must_use]
+    pub fn brush_mode(&self) -> BrushMode {
+        self.brush_mode
+    }
+
+    /// Whether holding the pen's eraser button temporarily erases (true) or
+    /// toggles the mode (false).
+    #[must_use]
+    pub fn pen_button_hold(&self) -> bool {
+        self.pen_button_hold
     }
 
     #[must_use]
@@ -969,6 +1013,20 @@ impl PaintState {
         self.color = color;
     }
 
+    pub fn set_brush_mode(&mut self, mode: BrushMode) {
+        self.brush_mode = mode;
+    }
+
+    /// Flips between paint and erase mode.
+    pub fn toggle_brush_mode(&mut self) -> BrushMode {
+        self.brush_mode = self.brush_mode.toggled();
+        self.brush_mode
+    }
+
+    pub fn set_pen_button_hold(&mut self, hold: bool) {
+        self.pen_button_hold = hold;
+    }
+
     pub fn set_opacity(&mut self, opacity: f32) {
         if opacity.is_finite() {
             self.opacity = opacity.clamp(0.0, 1.0);
@@ -1138,9 +1196,25 @@ impl PaintState {
         tilt_x: f32,
         tilt_y: f32,
     ) -> Result<StrokeUpdate, PaintError> {
+        self.pointer_down_with_tilt_mode(x, y, pressure, tilt_x, tilt_y, None)
+    }
+
+    /// Starts a stroke with an optional mode override (used for the pen's
+    /// temporary eraser tip/button without changing the visible brush mode).
+    pub fn pointer_down_with_tilt_mode(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        mode_override: Option<BrushMode>,
+    ) -> Result<StrokeUpdate, PaintError> {
         let mode = match self.tool {
-            Tool::Brush => StrokeMode::Paint,
-            Tool::Eraser => StrokeMode::Erase,
+            Tool::Brush => match mode_override.unwrap_or(self.brush_mode) {
+                BrushMode::Paint => StrokeMode::Paint,
+                BrushMode::Erase => StrokeMode::Erase,
+            },
             _ => return Ok(StrokeUpdate::default()),
         };
         if self.gesture.is_some() || self.transform.is_some() {
@@ -1386,6 +1460,84 @@ impl PaintState {
         self.active_layer = Some(id);
         self.dirty = true;
         Ok(id)
+    }
+
+    /// Duplicates layer `id` above itself and selects the copy.
+    pub fn duplicate_layer(&mut self, id: LayerId) -> Result<LayerId, PaintError> {
+        self.require_idle()?;
+        let new_id = self.document.edit(|d| d.duplicate_layer(id))?;
+        self.active_layer = Some(new_id);
+        self.dirty = true;
+        Ok(new_id)
+    }
+
+    /// Merges paint layer `id` into the paint layer below it and selects the
+    /// surviving layer.
+    pub fn merge_layer_down(&mut self, id: LayerId) -> Result<LayerId, PaintError> {
+        self.require_idle()?;
+        let below = self.document.edit(|d| d.merge_layer_down(id))?;
+        if self.active_layer == Some(id) {
+            self.active_layer = Some(below);
+        }
+        self.reconcile_active_layer();
+        self.dirty = true;
+        Ok(below)
+    }
+
+    /// Wraps layer `id` in a new group and returns the group's ID.
+    pub fn group_layer(&mut self, id: LayerId) -> Result<LayerId, PaintError> {
+        self.require_idle()?;
+        let group = self.document.edit(|d| d.group_layer(id))?;
+        self.dirty = true;
+        Ok(group)
+    }
+
+    /// Removes layer `id` (and its subtree). Refuses to remove the last layer.
+    pub fn remove_layer(&mut self, id: LayerId) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        if self.document.layer_count() <= 1 {
+            return Ok(false);
+        }
+        self.document.edit(|d| d.remove_layer(id))?;
+        if self.active_layer == Some(id) {
+            self.active_layer = None;
+        }
+        self.reconcile_active_layer();
+        self.dirty = true;
+        Ok(true)
+    }
+
+    /// Moves `source` directly above or below `target` in `target`'s parent.
+    pub fn move_layer_relative(
+        &mut self,
+        source: LayerId,
+        target: LayerId,
+        after: bool,
+    ) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        let moved = self
+            .document
+            .edit(|d| d.move_layer_relative(source, target, after))?;
+        if moved {
+            self.dirty = true;
+        }
+        Ok(moved)
+    }
+
+    /// Moves `source` into the top of `group`.
+    pub fn move_layer_into_group(
+        &mut self,
+        source: LayerId,
+        group: LayerId,
+    ) -> Result<bool, PaintError> {
+        self.require_idle()?;
+        let moved = self
+            .document
+            .edit(|d| d.move_layer_into_group(source, group))?;
+        if moved {
+            self.dirty = true;
+        }
+        Ok(moved)
     }
 
     /// Toggles or sets layer visibility as one undoable document transaction.
@@ -1982,7 +2134,6 @@ mod tests {
     fn tool_ids_round_trip() {
         for tool in [
             Tool::Brush,
-            Tool::Eraser,
             Tool::Fill,
             Tool::Eyedropper,
             Tool::SelectRect,

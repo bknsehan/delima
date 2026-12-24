@@ -208,6 +208,11 @@ impl DirtyTileTracker {
         self.dirty.contains(&coord)
     }
 
+    /// Removes and returns every pending dirty coordinate.
+    pub fn drain(&mut self) -> Vec<TileCoord> {
+        self.dirty.drain().collect()
+    }
+
     pub fn clear(&mut self) {
         self.dirty.clear();
     }

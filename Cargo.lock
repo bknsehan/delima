@@ -970,9 +970,14 @@ dependencies = [
 name = "delima-paint"
 version = "1.1.0"
 dependencies = [
+ "delima-paint-gl",
  "gtk4",
  "tupai",
 ]
+
+[[package]]
+name = "delima-paint-gl"
+version = "1.1.0"
 
 [[package]]
 name = "delima-polkit-agent"

@@ -295,6 +295,51 @@ impl TupaiInspectorSection {
     }
 }
 
+/// A non-collapsible section: a plain title label followed by its body.
+///
+/// Use when a group of controls should always be visible and the title is
+/// only a visual divider.
+#[derive(Clone)]
+pub struct TupaiSection {
+    root: GtkBox,
+    body: GtkBox,
+}
+
+impl TupaiSection {
+    /// Builds a section with the given title.
+    pub fn new(title: &str) -> Self {
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        root.add_css_class("tupai-inspector-section");
+        root.add_css_class("tupai-inspector-section-static");
+
+        let header = GtkBox::new(Orientation::Horizontal, 6);
+        header.add_css_class("tupai-inspector-section-header");
+        header.set_can_target(false);
+        let label = Label::new(Some(title));
+        label.add_css_class("tupai-inspector-section-title");
+        label.set_halign(Align::Start);
+        label.set_hexpand(true);
+        header.append(&label);
+
+        let body = GtkBox::new(Orientation::Vertical, 8);
+        body.add_css_class("tupai-inspector-section-body");
+
+        root.append(&header);
+        root.append(&body);
+        Self { root, body }
+    }
+
+    /// The section widget.
+    pub fn widget(&self) -> &GtkBox {
+        &self.root
+    }
+
+    /// The section's content column.
+    pub fn content(&self) -> &GtkBox {
+        &self.body
+    }
+}
+
 fn section_icon(expanded: bool) -> &'static str {
     if expanded {
         "pan-down-symbolic"

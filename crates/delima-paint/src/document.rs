@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use crate::effects::{EXT_IMAGE_EFFECTS, ImageEffects};
-use crate::pixel::Rgba8;
+use crate::pixel::{scale_u8, Rgba8};
+use crate::render::blend_pixel;
 use crate::tile::{TileCoord, TileGrid, TILE_SIZE};
 
 /// Maximum document width or height in pixels.
@@ -900,6 +901,275 @@ impl Document {
         Ok(removed)
     }
 
+    /// Duplicates layer `id` (and, for a group, its whole subtree) directly
+    /// above the original with fresh layer IDs. Tile payloads are shared
+    /// copy-on-write.
+    pub fn duplicate_layer(&mut self, id: LayerId) -> Result<LayerId, DocumentError> {
+        self.ensure_active()?;
+        let Some((parent, index)) = self.parent_and_index(id) else {
+            return Err(DocumentError::LayerNotFound(id));
+        };
+        self.clone_subtree_at(id, parent, index)
+    }
+
+    /// Composites paint layer `id` onto the paint layer directly below it and
+    /// removes `id`. Returns the surviving lower layer.
+    pub fn merge_layer_down(&mut self, id: LayerId) -> Result<LayerId, DocumentError> {
+        self.ensure_active()?;
+        let Some(layer) = self.layers.get(&id) else {
+            return Err(DocumentError::LayerNotFound(id));
+        };
+        if !layer.is_paint() {
+            return Err(DocumentError::LayerNotPaint(id));
+        }
+        let opacity = layer.opacity();
+        let blend = layer.blend_mode();
+        let Some((parent, index)) = self.parent_and_index(id) else {
+            return Err(DocumentError::LayerNotFound(id));
+        };
+        let siblings: Vec<LayerId> = match parent {
+            Some(parent_id) => match &self.layers[&parent_id].kind {
+                LayerKind::Group(group) => group.children.clone(),
+                LayerKind::Paint(_) => return Err(DocumentError::LayerNotGroup(parent_id)),
+            },
+            None => self.roots.clone(),
+        };
+        let Some(&below_id) = siblings.get(index + 1) else {
+            return Err(DocumentError::LayerNotFound(id));
+        };
+        if !self
+            .layers
+            .get(&below_id)
+            .is_some_and(|below| below.is_paint())
+        {
+            return Err(DocumentError::LayerNotPaint(below_id));
+        }
+        let source_tiles = match &self.layers[&id].kind {
+            LayerKind::Paint(paint) => paint.tiles.clone(),
+            LayerKind::Group(_) => unreachable!("checked as paint"),
+        };
+        if opacity > 0 {
+            let below_layer = self.layers.get_mut(&below_id).expect("checked");
+            if let LayerKind::Paint(paint) = &mut below_layer.kind {
+                for coord in source_tiles.sorted_coords() {
+                    let Some(source) = source_tiles.tile(coord) else {
+                        continue;
+                    };
+                    let base_x = u32::from(coord.tx) * TILE_SIZE;
+                    let base_y = u32::from(coord.ty) * TILE_SIZE;
+                    for ty in 0..TILE_SIZE {
+                        for tx in 0..TILE_SIZE {
+                            let src = source.get(tx, ty);
+                            if src.a == 0 {
+                                continue;
+                            }
+                            let scaled_alpha = scale_u8(src.a, opacity);
+                            if scaled_alpha == 0 {
+                                continue;
+                            }
+                            let dst = paint.tiles.pixel(base_x + tx, base_y + ty);
+                            let out = if blend == BlendMode::Normal {
+                                Rgba8::new(src.r, src.g, src.b, scaled_alpha).over(dst)
+                            } else {
+                                blend_pixel(dst, src, scaled_alpha, blend)
+                            };
+                            paint.tiles.tile_mut_or_insert(coord).set(tx, ty, out);
+                        }
+                    }
+                }
+            }
+        }
+        self.remove_layer(id)?;
+        Ok(below_id)
+    }
+
+    /// Wraps layer `id` in a new group placed where `id` was. Returns the new
+    /// group's ID.
+    pub fn group_layer(&mut self, id: LayerId) -> Result<LayerId, DocumentError> {
+        self.ensure_active()?;
+        if !self.layers.contains_key(&id) {
+            return Err(DocumentError::LayerNotFound(id));
+        }
+        let Some((parent, index)) = self.parent_and_index(id) else {
+            return Err(DocumentError::LayerNotFound(id));
+        };
+        let parent_depth = match parent {
+            Some(parent_id) => self
+                .layer_depth(parent_id)
+                .ok_or(DocumentError::LayerNotFound(parent_id))?
+                + 1,
+            None => 0,
+        };
+        let height = self.subtree_height(id);
+        if parent_depth + 1 + height > MAX_GROUP_DEPTH {
+            return Err(DocumentError::GroupTooDeep);
+        }
+        if self.layers.len() >= MAX_LAYERS {
+            return Err(DocumentError::TooManyLayers);
+        }
+        let raw = self.next_layer_id;
+        if raw == 0 {
+            return Err(DocumentError::LayerIdExhausted);
+        }
+        let group_id = LayerId::new(raw).ok_or(DocumentError::LayerIdExhausted)?;
+        self.next_layer_id = raw.checked_add(1).unwrap_or(0);
+        let name = next_group_name(&self.layers);
+        self.detach_child(id);
+        let group = Layer {
+            id: group_id,
+            name,
+            visible: true,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            alpha_lock: false,
+            clipping: false,
+            extensions: Vec::new(),
+            kind: LayerKind::Group(GroupLayer {
+                children: vec![id],
+            }),
+        };
+        self.layers.insert(group_id, group);
+        self.insert_child(parent, index, group_id);
+        Ok(group_id)
+    }
+
+    /// Moves `source` next to `target` inside `target`'s parent list: above
+    /// the target when `after` is false, below it when true. Rejects cycles
+    /// and depth overruns.
+    pub fn move_layer_relative(
+        &mut self,
+        source: LayerId,
+        target: LayerId,
+        after: bool,
+    ) -> Result<bool, DocumentError> {
+        self.ensure_active()?;
+        if source == target {
+            return Ok(false);
+        }
+        if !self.layers.contains_key(&source) {
+            return Err(DocumentError::LayerNotFound(source));
+        }
+        let Some((parent, _)) = self.parent_and_index(target) else {
+            return Err(DocumentError::LayerNotFound(target));
+        };
+        let mut siblings: Vec<LayerId> = match parent {
+            Some(parent_id) => match &self.layers[&parent_id].kind {
+                LayerKind::Group(group) => group.children.clone(),
+                LayerKind::Paint(_) => return Err(DocumentError::LayerNotGroup(parent_id)),
+            },
+            None => self.roots.clone(),
+        };
+        siblings.retain(|&id| id != source);
+        let Some(position) = siblings.iter().position(|&id| id == target) else {
+            return Err(DocumentError::LayerNotFound(target));
+        };
+        let index = position + usize::from(after);
+        self.move_layer(source, parent, index)?;
+        Ok(true)
+    }
+
+    /// Moves `source` to the top of `group`'s children. Rejects cycles and
+    /// non-group targets.
+    pub fn move_layer_into_group(
+        &mut self,
+        source: LayerId,
+        group: LayerId,
+    ) -> Result<bool, DocumentError> {
+        self.ensure_active()?;
+        if source == group {
+            return Ok(false);
+        }
+        if !self.layers.get(&group).is_some_and(|layer| layer.is_group()) {
+            return Err(DocumentError::LayerNotGroup(group));
+        }
+        if self.parent_and_index(source).map(|(parent, index)| (parent, index)) == Some((Some(group), 0))
+        {
+            return Ok(false);
+        }
+        self.move_layer(source, Some(group), 0)?;
+        Ok(true)
+    }
+
+    fn parent_and_index(&self, id: LayerId) -> Option<(Option<LayerId>, usize)> {
+        if let Some(index) = self.roots.iter().position(|&x| x == id) {
+            return Some((None, index));
+        }
+        for (&candidate_id, layer) in &self.layers {
+            if let LayerKind::Group(group) = &layer.kind {
+                if let Some(index) = group.children.iter().position(|&x| x == id) {
+                    return Some((Some(candidate_id), index));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert_child(&mut self, parent: Option<LayerId>, index: usize, id: LayerId) {
+        match parent {
+            Some(parent_id) => {
+                if let Some(layer) = self.layers.get_mut(&parent_id) {
+                    if let LayerKind::Group(group) = &mut layer.kind {
+                        let index = index.min(group.children.len());
+                        group.children.insert(index, id);
+                    }
+                }
+            }
+            None => {
+                let index = index.min(self.roots.len());
+                self.roots.insert(index, id);
+            }
+        }
+    }
+
+    fn clone_subtree_at(
+        &mut self,
+        source: LayerId,
+        parent: Option<LayerId>,
+        index: usize,
+    ) -> Result<LayerId, DocumentError> {
+        let Some(original) = self.layers.get(&source).cloned() else {
+            return Err(DocumentError::LayerNotFound(source));
+        };
+        if self.layers.len() >= MAX_LAYERS {
+            return Err(DocumentError::TooManyLayers);
+        }
+        let raw = self.next_layer_id;
+        if raw == 0 {
+            return Err(DocumentError::LayerIdExhausted);
+        }
+        let id = LayerId::new(raw).ok_or(DocumentError::LayerIdExhausted)?;
+        self.next_layer_id = raw.checked_add(1).unwrap_or(0);
+        let name = copy_layer_name(&original.name);
+        let children = original.children().map(|children| children.to_vec());
+        let kind = match &original.kind {
+            LayerKind::Paint(paint) => LayerKind::Paint(PaintLayer {
+                tiles: paint.tiles.clone(),
+            }),
+            LayerKind::Group(_) => LayerKind::Group(GroupLayer {
+                children: Vec::new(),
+            }),
+        };
+        let layer = Layer {
+            id,
+            name,
+            visible: original.visible,
+            opacity: original.opacity,
+            blend_mode: original.blend_mode,
+            alpha_lock: original.alpha_lock,
+            clipping: original.clipping,
+            extensions: original.extensions.clone(),
+            kind,
+        };
+        self.layers.insert(id, layer);
+        self.insert_child(parent, index, id);
+        if let Some(children) = children {
+            for (child_index, child) in children.into_iter().enumerate() {
+                self.clone_subtree_at(child, Some(id), child_index)?;
+            }
+        }
+        Ok(id)
+    }
+
     // ---- crate-internal helpers ----
 
     pub(crate) fn ensure_active(&self) -> Result<(), DocumentError> {
@@ -1259,6 +1529,32 @@ fn transform_grid(
         }
     }
     grid
+}
+
+fn copy_layer_name(name: &str) -> String {
+    let suffix = " copy";
+    let budget = MAX_NAME_BYTES.saturating_sub(suffix.len());
+    let mut base = name;
+    if base.len() > budget {
+        let mut cut = budget;
+        while cut > 0 && !base.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        base = &base[..cut];
+    }
+    format!("{base}{suffix}")
+}
+
+fn next_group_name(layers: &BTreeMap<LayerId, Layer>) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("Group {n}");
+        let taken = layers.values().any(|layer| layer.name == candidate);
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), DocumentError> {

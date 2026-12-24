@@ -215,6 +215,7 @@ impl TupaiHeaderBar {
         title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let subtitle_label = Label::new(subtitle);
         subtitle_label.add_css_class("tupai-subtitle");
+        subtitle_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         subtitle_label.set_visible(subtitle.is_some());
 
         let title_box = GtkBox::new(Orientation::Vertical, 0);

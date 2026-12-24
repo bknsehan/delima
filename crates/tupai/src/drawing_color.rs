@@ -12,10 +12,11 @@ use std::rc::Rc;
 use gtk::cairo;
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, DrawingArea, Entry, Label, Orientation, Popover, Scale,
+    Align, Box as GtkBox, Button, DrawingArea, Entry, Label, Orientation, Popover,
 };
 
 use crate::color_wheel::{Hsv, WheelCore};
+use crate::number_field::{NumberFieldSpec, TupaiNumberField};
 use crate::theme::AccentColor;
 
 /// A straight (non-premultiplied) 8-bit RGBA drawing color.
@@ -190,28 +191,34 @@ struct PickerState {
     watchers: RefCell<Vec<Rc<dyn Fn(DrawingColor)>>>,
 }
 
-/// Inline RGBA picker: the Tupai hue/SV wheel, alpha slider, swatch and hex.
+/// Inline RGBA picker: the Tupai hue/SV wheel, alpha field, swatch and hex.
 #[derive(Clone)]
 pub struct TupaiColorPicker {
     root: GtkBox,
     core: WheelCore,
-    alpha: Scale,
+    alpha: TupaiNumberField,
     hex: Entry,
     swatch: DrawingArea,
-    alpha_value: Label,
     state: Rc<PickerState>,
 }
 
 impl TupaiColorPicker {
     /// Builds a picker seeded with `initial`.
     pub fn new(initial: DrawingColor) -> Self {
+        Self::with_wheel_size(initial, 210)
+    }
+
+    /// Builds a compact picker with a `wheel_size`-pixel wheel, for narrow
+    /// side panels.
+    pub fn with_wheel_size(initial: DrawingColor, wheel_size: i32) -> Self {
+        let wheel_size = wheel_size.clamp(96, 360);
         let state = Rc::new(PickerState {
             color: Cell::new(initial),
             syncing: Cell::new(false),
             watchers: RefCell::new(Vec::new()),
         });
 
-        let core = WheelCore::new(Hsv::from_color(initial.to_accent()), 210);
+        let core = WheelCore::new(Hsv::from_color(initial.to_accent()), wheel_size);
 
         let swatch = DrawingArea::new();
         swatch.set_content_width(28);
@@ -249,26 +256,24 @@ impl TupaiColorPicker {
         preview_row.append(&swatch);
         preview_row.append(&hex);
 
-        let alpha = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
-        alpha.set_draw_value(false);
-        alpha.set_hexpand(true);
-        alpha.set_size_request(120, -1);
-        alpha.set_value(initial.opacity() * 100.0);
-        alpha.update_property(&[gtk::accessible::Property::Label("Alpha percentage")]);
-        alpha.set_tooltip_text(Some("Alpha (0–100%)"));
-
-        let alpha_value = Label::new(Some(&format!("{:.0}%", initial.opacity() * 100.0)));
-        alpha_value.add_css_class("tupai-value");
-        alpha_value.set_width_chars(4);
-        alpha_value.set_xalign(1.0);
+        let alpha = TupaiNumberField::new(
+            NumberFieldSpec::new(0.0, 100.0, 1.0, 0, "%"),
+            initial.opacity() * 100.0,
+        );
+        alpha
+            .entry()
+            .update_property(&[gtk::accessible::Property::Label("Alpha percentage")]);
+        alpha
+            .widget()
+            .set_tooltip_text(Some("Alpha 0–100% — type or drag to adjust"));
 
         let alpha_row = GtkBox::new(Orientation::Horizontal, 8);
         alpha_row.set_valign(Align::Center);
         let alpha_label = Label::new(Some("Alpha"));
         alpha_label.set_halign(Align::Start);
+        alpha_label.set_hexpand(true);
         alpha_row.append(&alpha_label);
-        alpha_row.append(&alpha);
-        alpha_row.append(&alpha_value);
+        alpha_row.append(alpha.widget());
 
         let root = GtkBox::new(Orientation::Vertical, 8);
         root.add_css_class("tupai-color-picker");
@@ -282,7 +287,6 @@ impl TupaiColorPicker {
             alpha,
             hex,
             swatch,
-            alpha_value,
             state,
         };
         this.wire();
@@ -311,22 +315,19 @@ impl TupaiColorPicker {
             });
         }
 
-        // Alpha slider updates the alpha channel only.
+        // Alpha field updates the alpha channel only.
         {
             let state = Rc::clone(&self.state);
             let hex = self.hex.clone();
             let swatch = self.swatch.clone();
-            let alpha_value = self.alpha_value.clone();
-            self.alpha.connect_value_changed(move |scale| {
+            self.alpha.connect_changed(move |percent| {
                 if state.syncing.get() {
                     return;
                 }
-                let alpha =
-                    (scale.value().clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8;
+                let alpha = (percent.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8;
                 let color = state.color.get().with_alpha(alpha);
                 state.color.set(color);
                 state.syncing.set(true);
-                alpha_value.set_label(&format!("{:.0}%", scale.value()));
                 hex.remove_css_class("tupai-invalid");
                 let text = color.to_hex();
                 if hex.text() != text {
@@ -343,7 +344,6 @@ impl TupaiColorPicker {
             let state = Rc::clone(&self.state);
             let core = self.core.clone();
             let alpha = self.alpha.clone();
-            let alpha_value = self.alpha_value.clone();
             let swatch = self.swatch.clone();
             self.hex.connect_changed(move |entry| {
                 if state.syncing.get() {
@@ -357,7 +357,6 @@ impl TupaiColorPicker {
                         state.syncing.set(true);
                         core.set_hsv(Hsv::from_color(color.to_accent()));
                         alpha.set_value(color.opacity() * 100.0);
-                        alpha_value.set_label(&format!("{:.0}%", color.opacity() * 100.0));
                         swatch.queue_draw();
                         state.syncing.set(false);
                         emit_color(&state, color);
@@ -393,8 +392,6 @@ impl TupaiColorPicker {
             self.hex.set_text(&text);
         }
         self.alpha.set_value(color.opacity() * 100.0);
-        self.alpha_value
-            .set_label(&format!("{:.0}%", color.opacity() * 100.0));
         self.swatch.queue_draw();
         self.state.syncing.set(false);
     }
@@ -409,8 +406,8 @@ impl TupaiColorPicker {
         &self.hex
     }
 
-    /// The alpha scale (`0..=100`).
-    pub fn alpha_scale(&self) -> &Scale {
+    /// The alpha numeric field (`0..=100`).
+    pub fn alpha_field(&self) -> &TupaiNumberField {
         &self.alpha
     }
 

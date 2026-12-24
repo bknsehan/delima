@@ -27,10 +27,19 @@ pub struct TupaiPalette {
 impl TupaiPalette {
     /// Builds a palette from `colors`, preferring `initial` as selected.
     pub fn new(colors: &[DrawingColor], initial: Option<DrawingColor>) -> Self {
+        Self::with_columns(colors, initial, 8)
+    }
+
+    /// Builds a palette that wraps after at most `columns` swatches per row.
+    pub fn with_columns(
+        colors: &[DrawingColor],
+        initial: Option<DrawingColor>,
+        columns: usize,
+    ) -> Self {
         let root = FlowBox::new();
         root.add_css_class("tupai-palette");
         root.set_selection_mode(gtk::SelectionMode::None);
-        root.set_max_children_per_line(8);
+        root.set_max_children_per_line(columns.max(1) as u32);
         root.set_min_children_per_line(1);
         root.set_row_spacing(4);
         root.set_column_spacing(4);

@@ -478,3 +478,70 @@ fn history_limit_bounds_undo_stack() {
     // Only the first stroke was dropped from history.
     assert_eq!(doc.pixel(layer, 5, 5), Some(RED));
 }
+
+#[test]
+fn layer_tool_operations_duplicate_merge_group_and_reorder() {
+    let mut doc = Document::new(64, 64).unwrap();
+    let base = add_paint(&mut doc, "Base", None);
+    // Paint a red dot on the base layer.
+    doc.edit(|d| {
+        apply_stroke(
+            d,
+            base,
+            StrokeMode::Paint,
+            &brush(Rgba8::new(255, 0, 0, 255), 4.0, 1.0),
+            &[sample(20.0, 20.0, 1.0)],
+        )
+    })
+    .unwrap();
+    let top = add_paint(&mut doc, "Top", None);
+    doc.edit(|d| {
+        apply_stroke(
+            d,
+            top,
+            StrokeMode::Paint,
+            &brush(Rgba8::new(0, 0, 255, 255), 4.0, 1.0),
+            &[sample(44.0, 44.0, 1.0)],
+        )
+    })
+    .unwrap();
+
+    // Duplicate shares the tiles and lands above the original.
+    let copy = doc.edit(|d| d.duplicate_layer(top)).unwrap();
+    let order: Vec<LayerId> = doc.layers_top_down();
+    assert_eq!(order[0], copy);
+    assert_eq!(order[1], top);
+    assert_eq!(doc.layer(copy).unwrap().name(), "Top copy");
+    assert_eq!(doc.pixel(copy, 44, 44), doc.pixel(top, 44, 44));
+
+    // Group wraps a layer and its children stay reachable.
+    let group = doc.edit(|d| d.group_layer(top)).unwrap();
+    assert!(doc.layer(group).unwrap().is_group());
+    assert_eq!(doc.layer(group).unwrap().children(), Some(&[top][..]));
+
+    // Moving the copy into the group places it at the top of the children.
+    assert!(doc.edit(|d| d.move_layer_into_group(copy, group)).unwrap());
+    assert_eq!(doc.layer(group).unwrap().children(), Some(&[copy, top][..]));
+
+    // Relative move puts copy directly above base at the root.
+    assert!(doc.edit(|d| d.move_layer_relative(copy, base, false)).unwrap());
+    let order = doc.layers_top_down();
+    let base_pos = order.iter().position(|&id| id == base).unwrap();
+    let copy_pos = order.iter().position(|&id| id == copy).unwrap();
+    assert_eq!(base_pos, copy_pos + 1);
+
+    // Merge copy (blue) down into base (red): both pixels survive.
+    doc.edit(|d| d.merge_layer_down(copy)).unwrap();
+    assert!(doc.layer(copy).is_none());
+    assert_eq!(doc.pixel(base, 20, 20).unwrap().r, 255);
+    assert_eq!(doc.pixel(base, 44, 44).unwrap().b, 255);
+
+    // Removing a group removes its subtree.
+    let removed = doc.edit(|d| d.remove_layer(group)).unwrap();
+    assert!(removed.contains(&top));
+    assert!(doc.layer(top).is_none());
+
+    // All of the above is one undo history: undo restores the removed layer.
+    doc.undo().unwrap();
+    assert!(doc.layer(top).is_some());
+}
