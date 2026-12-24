@@ -497,16 +497,28 @@ impl PageGroup {
         Self::Personal,
         Self::System,
     ];
-    pub fn title(self) -> &'static str {
+    /// Stable catalog key backing [`Self::title`].
+    #[must_use]
+    pub fn title_key(self) -> &'static str {
         match self {
-            Self::Personalization => "Personalization",
-            Self::Hardware => "System",
-            Self::Navigation => "Input & Navigation",
-            Self::Applications => "Applications",
-            Self::Personal => "Personal",
-            Self::System => "About",
+            Self::Personalization => "settings.group.personalization",
+            Self::Hardware => "settings.group.hardware",
+            Self::Navigation => "settings.group.navigation",
+            Self::Applications => "settings.group.applications",
+            Self::Personal => "settings.group.personal",
+            Self::System => "settings.group.system",
         }
     }
+
+    /// Sidebar section label, localised through the active Tupai catalog.
+    ///
+    /// The return type stays `&'static str` so existing callers keep compiling;
+    /// `tupai::i18n::tr_static` interns each distinct translation once.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        tupai::i18n::tr_static(self.title_key())
+    }
+
     pub fn pages(self) -> &'static [Page] {
         match self {
             Self::Personalization => &[
@@ -829,11 +841,13 @@ mod tests {
     #[test]
     fn page_titles_follow_the_active_catalog_and_keep_cli_parsing() {
         let _guard = english_lock();
-        let dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("assets")
-            .join("locale")];
+        let dirs = vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("assets")
+                .join("locale"),
+        ];
         tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("id", &dirs));
         assert_eq!(Page::Input.title(), "Bahasa & Keyboard");
         assert_eq!(Page::Display.title(), "Layar");
@@ -846,5 +860,113 @@ mod tests {
 
         tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
         assert_eq!(Page::Input.title(), "Language & Keyboard");
+    }
+
+    fn catalog_keys(language: &str) -> std::collections::HashMap<String, String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("locale")
+            .join(format!("{language}.cat"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    return None;
+                }
+                let (key, value) = line.split_once('=')?;
+                Some((key.trim().to_string(), value.trim().to_string()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_page_and_group_title_key_exists_in_all_catalogs() {
+        let catalogs: Vec<(&str, std::collections::HashMap<String, String>)> = ["en", "id", "es"]
+            .into_iter()
+            .map(|language| (language, catalog_keys(language)))
+            .collect();
+        let extra_keys = [
+            "settings.window.title",
+            "settings.window.subtitle",
+            "settings.search_placeholder",
+        ];
+        for (language, catalog) in &catalogs {
+            for page in Page::ALL {
+                let key = page.title_key();
+                assert!(
+                    catalog.get(key).is_some_and(|value| !value.is_empty()),
+                    "{language}:{key} is missing for {page:?}"
+                );
+            }
+            for group in PageGroup::ALL {
+                let key = group.title_key();
+                assert!(
+                    catalog.get(key).is_some_and(|value| !value.is_empty()),
+                    "{language}:{key} is missing for {group:?}"
+                );
+            }
+            for key in extra_keys {
+                assert!(
+                    catalog.get(key).is_some_and(|value| !value.is_empty()),
+                    "{language}:{key} is missing"
+                );
+            }
+        }
+
+        let english = &catalogs[0].1;
+        for (group, title) in [
+            (PageGroup::Personalization, "Personalization"),
+            (PageGroup::Hardware, "System"),
+            (PageGroup::Navigation, "Input & Navigation"),
+            (PageGroup::Applications, "Applications"),
+            (PageGroup::Personal, "Personal"),
+            (PageGroup::System, "About"),
+        ] {
+            assert_eq!(
+                english.get(group.title_key()).map(String::as_str),
+                Some(title),
+                "English catalog must keep the current {group:?} heading"
+            );
+        }
+    }
+
+    #[test]
+    fn group_titles_follow_the_active_catalog() {
+        let _guard = english_lock();
+        let dirs = vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("assets")
+                .join("locale"),
+        ];
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("id", &dirs));
+        assert_eq!(PageGroup::Personalization.title(), "Personalisasi");
+        assert_eq!(PageGroup::Hardware.title(), "Sistem");
+        assert_eq!(PageGroup::Navigation.title(), "Input & Navigasi");
+        assert_eq!(PageGroup::Applications.title(), "Aplikasi");
+        assert_eq!(PageGroup::Personal.title(), "Pribadi");
+        assert_eq!(PageGroup::System.title(), "Tentang");
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("es", &dirs));
+        assert_eq!(PageGroup::Personalization.title(), "Personalización");
+        assert_eq!(PageGroup::Hardware.title(), "Sistema");
+        assert_eq!(PageGroup::Navigation.title(), "Entrada y navegación");
+        assert_eq!(PageGroup::Applications.title(), "Aplicaciones");
+        assert_eq!(PageGroup::Personal.title(), "Personal");
+        assert_eq!(PageGroup::System.title(), "Acerca de");
+
+        tupai::i18n::set_default_catalog(tupai::i18n::Catalog::english());
+        assert_eq!(PageGroup::Personalization.title(), "Personalization");
+        assert_eq!(PageGroup::Hardware.title(), "System");
+        assert_eq!(PageGroup::Navigation.title(), "Input & Navigation");
+        assert_eq!(PageGroup::Applications.title(), "Applications");
+        assert_eq!(PageGroup::Personal.title(), "Personal");
+        assert_eq!(PageGroup::System.title(), "About");
     }
 }

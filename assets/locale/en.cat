@@ -1,5 +1,6 @@
 # DELIMA built-in English catalog.
-# Pilot surface: Settings page titles and the Language & Keyboard page.
+# Pilot surface: Settings page titles, sidebar groups, window chrome and the
+# Language & Keyboard page.
 # Format: one `key = value` per line; lines starting with `#` are comments.
 
 i18n.missing = Untranslated
@@ -7,6 +8,17 @@ i18n.missing = Untranslated
 language.en = English
 language.id = Bahasa Indonesia
 language.es = Español
+
+settings.window.title = Settings
+settings.window.subtitle = Preferences
+settings.search_placeholder = Search settings (Ctrl+F)
+
+settings.group.personalization = Personalization
+settings.group.hardware = System
+settings.group.navigation = Input & Navigation
+settings.group.applications = Applications
+settings.group.personal = Personal
+settings.group.system = About
 
 settings.page.wallpaper = Wallpaper
 settings.page.desktop = Desktop & Panel

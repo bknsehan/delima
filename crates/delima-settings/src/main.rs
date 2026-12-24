@@ -115,7 +115,7 @@ fn build(application: &gtk::Application, theme: &ThemeManager, requested: Option
     let start = resolve_page(requested, waydroid.installed, win.available());
     let bridge = CompositorBridge::connect();
 
-    let window = TupaiWindow::new(application, "Settings");
+    let window = TupaiWindow::new(application, tupai::i18n::tr_static("settings.window.title"));
     // A floor, not a fixed size: the default from `TupaiWindow` is already
     // fitted to the monitor, and this only keeps the sidebar + page readable
     // when a compositor configures the window smaller.
@@ -132,13 +132,16 @@ fn build(application: &gtk::Application, theme: &ThemeManager, requested: Option
     // Compact live filter under the brand: Ctrl+F focuses it, and typing hides
     // non-matching rows and any section left empty.
     let search = SearchEntry::new();
-    search.set_placeholder_text(Some("Search settings (Ctrl+F)"));
+    search.set_placeholder_text(Some(tupai::i18n::tr_static("settings.search_placeholder")));
     search.set_margin_top(6);
     search.set_margin_bottom(4);
     search.set_margin_start(10);
     search.set_margin_end(10);
     sidebar.widget().prepend(&search);
-    sidebar.add_brand("Settings", "Preferences");
+    sidebar.add_brand(
+        tupai::i18n::tr_static("settings.window.title"),
+        tupai::i18n::tr_static("settings.window.subtitle"),
+    );
 
     let stack = Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
