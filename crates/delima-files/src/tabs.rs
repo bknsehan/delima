@@ -9,6 +9,8 @@ use crate::entry::SortOrder;
 use crate::loader::Snapshot;
 use crate::path::normalize;
 
+pub mod session;
+
 /// How a `ShowItems` / `--select` request is satisfied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectPlan {
@@ -54,13 +56,24 @@ pub struct TabState {
 impl TabState {
     /// A tab rooted at `path` with no history behind it.
     pub fn new(path: PathBuf) -> Self {
+        Self::restored(path, SortOrder::name_ascending(), false, String::new())
+    }
+
+    /// A tab restored at `path` with saved view settings and no history.
+    pub fn restored(
+        path: PathBuf,
+        sort: SortOrder,
+        show_hidden: bool,
+        query: String,
+    ) -> Self {
+        let path = normalize(&path);
         Self {
-            path: normalize(&path),
-            history: vec![normalize(&path)],
+            history: vec![path.clone()],
+            path,
             cursor: 0,
-            sort: SortOrder::name_ascending(),
-            show_hidden: false,
-            query: String::new(),
+            sort,
+            show_hidden,
+            query,
             snapshot: None,
         }
     }
@@ -163,6 +176,17 @@ impl Tabs {
             tabs: vec![TabState::new(path)],
             active: 0,
         }
+    }
+
+    /// Builds a strip from restored tabs, clamping the active index.
+    ///
+    /// Returns `None` when there are no tabs to restore.
+    pub fn from_restored(tabs: Vec<TabState>, active: usize) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+        let active = active.min(tabs.len() - 1);
+        Some(Self { tabs, active })
     }
 
     /// Every tab, in strip order.
