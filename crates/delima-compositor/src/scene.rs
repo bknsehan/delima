@@ -860,11 +860,13 @@ pub fn window_ui_elements_at_origin(
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
 ) -> Vec<UiElement> {
+    let output_scale = output_scale_at(state, origin);
     window_ui_elements_at_origin_internal(
         state,
         window,
         renderer,
         origin,
+        output_scale,
         frame_size,
         frame_program,
         frame_cache,
@@ -878,6 +880,7 @@ fn window_ui_elements_at_origin_internal(
     window: &VisibleWindow,
     renderer: &mut GlesRenderer,
     origin: Point<i32, Logical>,
+    output_scale: f64,
     _frame_size: Size<i32, Physical>,
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
@@ -895,6 +898,7 @@ fn window_ui_elements_at_origin_internal(
             1.0,
             None,
             origin,
+            output_scale,
             frame_program,
             frame_cache,
             track_clip_damage,
@@ -925,6 +929,7 @@ fn window_ui_elements_at_origin_internal(
         animation.alpha,
         mapping,
         origin,
+        output_scale,
         frame_program,
         frame_cache,
         track_clip_damage,
@@ -953,6 +958,7 @@ pub fn window_ui_elements_inner(
     frame_program: Option<&GlesTexProgram>,
     frame_cache: Option<&mut WindowFrameCache>,
 ) -> Vec<UiElement> {
+    let output_scale = output_scale_at(state, origin);
     window_ui_elements_inner_impl(
         state,
         window,
@@ -961,6 +967,7 @@ pub fn window_ui_elements_inner(
         alpha,
         None,
         origin,
+        output_scale,
         frame_program,
         frame_cache,
         true,
@@ -976,6 +983,7 @@ fn window_ui_elements_inner_impl(
     alpha: f32,
     mapping: Option<(Rect, Rect)>,
     origin: Point<i32, Logical>,
+    output_scale: f64,
     frame_program: Option<&GlesTexProgram>,
     mut frame_cache: Option<&mut WindowFrameCache>,
     track_clip_damage: bool,
@@ -991,7 +999,6 @@ fn window_ui_elements_inner_impl(
     let animated =
         mapping.is_some() || (scale - 1.0).abs() >= 1e-9 || (alpha - 1.0).abs() >= 1e-6;
     let location = window.location - origin;
-    let output_scale = state.output().current_scale().fractional_scale();
     let appearance = state.appearance();
     let params = crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
         appearance.window_shape,
@@ -1819,6 +1826,22 @@ impl RenderElement<GlesRenderer> for TransformedElement {
     }
 }
 
+/// Fractional scale of the output mapped at `origin`, falling back to the
+/// primary output when no mapped output owns that origin.
+fn output_scale_at(state: &State, origin: Point<i32, Logical>) -> f64 {
+    let space = state.space();
+    space
+        .outputs()
+        .find(|output| {
+            space
+                .output_geometry(output)
+                .is_some_and(|geometry| geometry.loc == origin)
+        })
+        .unwrap_or_else(|| state.output())
+        .current_scale()
+        .fractional_scale()
+}
+
 /// Converts a logical rectangle to physical output coordinates.
 pub fn physical_rect(rect: Rect) -> Rectangle<i32, Physical> {
     let logical = smithay::utils::Rectangle::<i32, Logical>::new(
@@ -2561,7 +2584,7 @@ fn capture_scene_elements(
     include_cursor: bool,
     crop: Rectangle<i32, Physical>,
 ) -> Vec<UiElement> {
-    let mut elements = scene.scene_elements_at_for_capture(state, renderer, origin, size);
+    let mut elements = scene.scene_elements_at_for_capture(state, renderer, origin, size, scale);
     if include_cursor {
         let pointer = state.pointer_location() - origin.to_f64();
         if crate::kms::cursor_pointer_inside(pointer, size, scale) {
@@ -2820,7 +2843,7 @@ pub fn capture_pending_screenshot(
     let Some(region) = state.take_screenshot_request() else {
         return 0;
     };
-    let scale = state.output().current_scale().fractional_scale();
+    let scale = output_scale_at(state, origin);
     let captured =
         match render_output_pixels(state, renderer, scene, origin, size, scale, false, None) {
             Ok(captured) => captured,
@@ -3397,6 +3420,7 @@ impl Scene {
         &mut self,
         state: &State,
         renderer: &mut GlesRenderer,
+        scale: f64,
     ) -> Vec<UiElement> {
         let now = Instant::now();
         let views = state.launch_placeholder_views(now);
@@ -3411,7 +3435,6 @@ impl Scene {
             self.launch_font_loaded = true;
         }
         let appearance = state.appearance();
-        let scale = state.output().current_scale().fractional_scale();
         let pixel_scale = scale.round().clamp(1.0, 3.0) as i32;
         let mut out = Vec::new();
         for view in views {
@@ -3584,7 +3607,8 @@ impl Scene {
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
     ) -> Vec<UiElement> {
-        self.scene_elements_at_internal(state, renderer, origin, size, true)
+        let output_scale = output_scale_at(state, origin);
+        self.scene_elements_at_internal(state, renderer, origin, size, output_scale, true)
     }
 
     /// Builds one output's scene for an offscreen capture.
@@ -3599,8 +3623,9 @@ impl Scene {
         renderer: &mut GlesRenderer,
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
+        output_scale: f64,
     ) -> Vec<UiElement> {
-        self.scene_elements_at_internal(state, renderer, origin, size, false)
+        self.scene_elements_at_internal(state, renderer, origin, size, output_scale, false)
     }
 
     fn scene_elements_at_internal(
@@ -3609,6 +3634,7 @@ impl Scene {
         renderer: &mut GlesRenderer,
         origin: Point<i32, Logical>,
         size: Size<i32, Physical>,
+        output_scale: f64,
         track_clip_damage: bool,
     ) -> Vec<UiElement> {
         use smithay::wayland::shell::wlr_layer::Layer;
@@ -3641,6 +3667,7 @@ impl Scene {
                     &window,
                     renderer,
                     origin,
+                    output_scale,
                     Size::from((0, 0)),
                     frame_program.as_ref(),
                     Some(&mut self.frame_cache),
@@ -3668,6 +3695,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3682,7 +3710,7 @@ impl Scene {
         // Launch placeholder cards are purely visual (no Wayland surface): they
         // sit above app windows and below shell chrome, and morph into the
         // matching window without ever taking input.
-        out.extend(self.launch_placeholder_elements(state, renderer));
+        out.extend(self.launch_placeholder_elements(state, renderer, output_scale));
         // Closing snapshots sit above the remaining windows and below shell
         // chrome: the window they froze was the topmost app window at the time.
         // This list is front-to-back, so they precede the window block.
@@ -3701,6 +3729,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3713,7 +3742,7 @@ impl Scene {
         // The top-edge maximize preview covers the work area the window would
         // fill: above every app window, below shell Overlay/Top chrome.
         if let Some(rect) = state.drag_maximize_preview_rect() {
-            out.push(self.drag_preview_element(state, origin, rect));
+            out.push(self.drag_preview_element(state, origin, rect, output_scale));
         }
         // Managed windows (and unraised override-redirect windows) sit between
         // Top and Bottom. `visible_window_stack` is already front-to-back and
@@ -3731,6 +3760,7 @@ impl Scene {
                 &window,
                 renderer,
                 origin,
+                output_scale,
                 Size::from((0, 0)),
                 frame_program.as_ref(),
                 Some(&mut self.frame_cache),
@@ -3751,8 +3781,8 @@ impl Scene {
         state: &State,
         origin: Point<i32, Logical>,
         rect: Rect,
+        scale: f64,
     ) -> UiElement {
-        let scale = state.output().current_scale().fractional_scale();
         let size = Size::<i32, Logical>::from((rect.width.max(1), rect.height.max(1)));
         let color = drag_preview_color(state);
         let buffer = self
@@ -4874,7 +4904,6 @@ mod tests {
     fn entering_fullscreen_frees_cached_texture_immediately() {
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
-        use smithay::backend::renderer::Renderer;
 
         let Some(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.ok() else {
             eprintln!("no EGL; skipping fullscreen frame-cache prune check");
@@ -4978,6 +5007,70 @@ mod tests {
         );
         assert!(!scene.frame_cache.ssd_textures.contains_key(&7));
         assert_eq!(scene.frame_cache_live, Some(HashSet::new()));
+    }
+
+    #[test]
+    fn output_scale_lookup_uses_the_rendered_output() {
+        use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+
+        fn output(name: &str, scale: f64) -> Output {
+            let output = Output::new(
+                name.to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "DELIMA".into(),
+                    model: "Test".into(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: (1920, 1080).into(),
+                    refresh: 60_000,
+                }),
+                None,
+                Some(Scale::Fractional(scale)),
+                None,
+            );
+            output
+        }
+
+        let display: smithay::reexports::wayland_server::Display<State> =
+            smithay::reexports::wayland_server::Display::new().expect("wayland display");
+        let primary = output("primary", 1.0);
+        let secondary = output("secondary", 2.0);
+        let mut state = State::new_for_tests(&display.handle(), primary.clone());
+        state.space_mut().map_output(&primary, (0, 0));
+        state.space_mut().map_output(&secondary, (1920, 0));
+
+        assert_eq!(output_scale_at(&state, (0, 0).into()), 1.0);
+        assert_eq!(output_scale_at(&state, (1920, 0).into()), 2.0);
+        assert_eq!(
+            output_scale_at(&state, (5000, 0).into()),
+            1.0,
+            "unmapped origin falls back to the primary output"
+        );
+
+        let border = |scale: f64| {
+            crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
+                crate::appearance::WindowShape::Unified,
+                true,
+                scale,
+                false,
+                false,
+                false,
+            ))
+        };
+        let primary_border = border(output_scale_at(&state, (0, 0).into()));
+        let secondary_border = border(output_scale_at(&state, (1920, 0).into()));
+        assert_eq!(primary_border.radius_px, 8.0);
+        assert_eq!(primary_border.border_width_px, 1.0);
+        assert_eq!(secondary_border.radius_px, 16.0);
+        assert_eq!(secondary_border.border_width_px, 2.0);
+        assert_ne!(
+            primary_border, secondary_border,
+            "second output border geometry must differ with its scale"
+        );
     }
 
     #[test]
