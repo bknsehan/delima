@@ -78,6 +78,22 @@ impl WindowFeed {
         self.inner.windows.borrow().clone()
     }
 
+    /// Snapshot for panel surfaces that never show `skip_taskbar` windows:
+    /// the Workspace Overview miniatures and the `Alt+Tab` switcher.
+    ///
+    /// [`get`](Self::get) stays unfiltered for callers that must still see
+    /// skipped windows, such as tray restore and the Waydroid workspace guard.
+    #[must_use]
+    pub fn get_panel_visible(&self) -> Vec<RunningWindow> {
+        self.inner
+            .windows
+            .borrow()
+            .iter()
+            .filter(|window| !window.skip_taskbar)
+            .cloned()
+            .collect()
+    }
+
     pub fn connect_changed(&self, listener: impl Fn() + 'static) {
         self.inner.listeners.borrow_mut().push(Box::new(listener));
     }
@@ -855,6 +871,20 @@ fn entry_matches(key: &str, app_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_visible_snapshot_hides_skipped_windows_but_get_keeps_them() {
+        let skipped = {
+            let mut window = window(1, "cz.viceverse.serein", 1);
+            window.skip_taskbar = true;
+            window
+        };
+        let normal = window(2, "firefox", 1);
+        let feed = WindowFeed::default();
+        feed.set(vec![skipped.clone(), normal.clone()]);
+        assert_eq!(feed.get(), vec![skipped.clone(), normal.clone()]);
+        assert_eq!(feed.get_panel_visible(), vec![normal]);
+    }
 
     #[test]
     fn skip_taskbar_windows_never_reach_the_taskbar_in_any_state() {

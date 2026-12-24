@@ -693,7 +693,7 @@ impl WorkspaceOverviewHandle {
         let was_open = inner.open.replace(open);
         let opened = open && !was_open;
         if !open {
-            let windows = inner.windows.get();
+            let windows = inner.windows.get_panel_visible();
             inner
                 .thumbnails
                 .borrow_mut()
@@ -738,7 +738,7 @@ impl WorkspaceOverviewHandle {
     /// True while a visible, non-minimized window still lacks a cached preview.
     pub fn has_missing_thumbnails(&self) -> bool {
         let inner = self.inner.borrow();
-        let windows = inner.windows.get();
+        let windows = inner.windows.get_panel_visible();
         let cache = inner.thumbnails.borrow();
         windows.iter().any(|window| {
             !window.minimized
@@ -891,7 +891,7 @@ impl WeakOverview {
 fn render(inner: &OverviewInner) {
     let active = inner.pins.workspace();
     let count = inner.pins.workspace_count();
-    let windows = inner.windows.get();
+    let windows = inner.windows.get_panel_visible();
 
     for (index, cell) in inner.cells.iter().enumerate() {
         let visible = index < count;
@@ -941,8 +941,9 @@ fn render(inner: &OverviewInner) {
     }
 
     inner.add.set_sensitive(count < PinState::MAX_WORKSPACES);
-    let last_immortal =
-        count > 0 && workspace_index_is_immortal(&windows, count - 1);
+    // The overview hides `skip_taskbar` miniatures, but a skipped Waydroid
+    // window still owns its workspace; keep the guard on the unfiltered feed.
+    let last_immortal = count > 0 && workspace_index_is_immortal(&inner.windows.get(), count - 1);
     inner
         .remove
         .set_sensitive(count > PinState::MIN_WORKSPACES && !last_immortal);
@@ -1021,6 +1022,94 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(ids, vec![1]);
+    }
+
+    #[gtk::test]
+    fn skipped_windows_produce_no_overview_miniature() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let geometry = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 500,
+        };
+        let normal = window(1, 1, geometry);
+        let mut skipped = window(2, 1, geometry);
+        skipped.skip_taskbar = true;
+        let (handle, _feed) = overview_for(vec![normal, skipped]);
+        handle.set_open(true);
+
+        let canvas = handle.inner.borrow().canvas.clone();
+        let mut titles = Vec::new();
+        let mut child = canvas.first_child();
+        while let Some(widget) = child {
+            if widget.has_css_class("tupai-workspace-mini") {
+                titles.push(widget.tooltip_text().unwrap_or_default());
+            }
+            child = widget.next_sibling();
+        }
+        assert_eq!(titles, vec!["Window 1".to_string()]);
+    }
+
+    #[gtk::test]
+    fn skipped_window_without_a_thumbnail_does_not_block_rendering() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let geometry = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 500,
+        };
+        let normal = window(1, 1, geometry);
+        let mut skipped = window(2, 1, geometry);
+        skipped.skip_taskbar = true;
+        let (handle, _feed) = overview_for(vec![normal, skipped]);
+        handle.set_thumbnail(1, 1, test_texture());
+        assert!(
+            !handle.has_missing_thumbnails(),
+            "the skipped window's missing thumbnail must not be requested"
+        );
+    }
+
+    #[gtk::test]
+    fn skipped_window_thumbnail_is_pruned_when_overview_closes() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let geometry = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 500,
+        };
+        let normal = window(1, 1, geometry);
+        let mut skipped = window(2, 1, geometry);
+        skipped.skip_taskbar = true;
+        let (handle, _feed) = overview_for(vec![normal, skipped]);
+        handle.set_open(true);
+        handle.set_thumbnail(1, 1, test_texture());
+        handle.set_thumbnail(2, 1, test_texture());
+        handle.set_open(false);
+        assert!(handle.cached_thumbnail(1).is_some());
+        assert!(
+            handle.cached_thumbnail(2).is_none(),
+            "a skipped window's cached thumbnail is pruned on close"
+        );
+    }
+
+    #[test]
+    fn skipped_waydroid_window_still_makes_its_workspace_immortal() {
+        let mut waydroid = window(1, 2, WindowGeometry::default());
+        waydroid.app_id = "waydroid".into();
+        waydroid.skip_taskbar = true;
+        let feed = WindowFeed::default();
+        feed.set(vec![waydroid]);
+        assert!(
+            workspace_index_is_immortal(&feed.get(), 1),
+            "the workspace guard must read the unfiltered snapshot"
+        );
+        assert!(
+            !workspace_index_is_immortal(&feed.get_panel_visible(), 1),
+            "the panel-visible snapshot does not carry the immortality guard"
+        );
     }
 
     #[test]

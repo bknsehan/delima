@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use gtk::{Align, Box as GtkBox, Button, Orientation, Overlay, Revealer, RevealerTransitionType};
 use tupai::{ThemeManager, TupaiSwitch};
 
-use crate::alt_tab::{AltTab, resolve_items};
+use crate::alt_tab::{AltTab, filter_panel_visible_ids, resolve_items};
 use crate::backends::runtime::Runtime;
 use crate::clipboard::ClipboardStore;
 use crate::desktop_apps::DesktopApp;
@@ -1327,8 +1327,18 @@ impl ShellView {
     }
 
     /// Shows/updates the visual `Alt+Tab` switcher HUD.
+    ///
+    /// `skip_taskbar` windows are dropped and the compositor's `selected`
+    /// index is remapped onto the surviving list. When nothing survives, the
+    /// HUD closes instead of showing an empty row.
     pub fn alt_tab_open(&self, windows: &[u32], selected: usize) {
-        let (items, selected) = resolve_items(&self.windows.get(), &self.apps, windows, selected);
+        let snapshot = self.windows.get();
+        let (visible, selected) = filter_panel_visible_ids(&snapshot, windows, selected);
+        if visible.is_empty() {
+            self.alt_tab_hide();
+            return;
+        }
+        let (items, selected) = resolve_items(&snapshot, &self.apps, &visible, selected);
         let fresh = !self.alt_tab.is_open();
         let ws = self.ws_overview.clone();
         self.alt_tab
@@ -4614,6 +4624,39 @@ mod tests {
         restored.visible = true;
         view.set_windows(vec![restored.clone()]);
         assert!(!view.tray_only.borrow().hides(&restored));
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
+    }
+
+    #[gtk::test]
+    fn alt_tab_hides_the_hud_when_every_window_is_skipped() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+        let window = |id: u32, skip_taskbar: bool| RunningWindow {
+            id,
+            app_id: "cz.viceverse.serein".into(),
+            title: format!("Window {id}"),
+            workspace: 1,
+            focused: false,
+            minimized: false,
+            visible: true,
+            geometry: delima_ipc::WindowGeometry::default(),
+            parent_id: None,
+            skip_taskbar,
+        };
+        view.set_windows(vec![window(1, false), window(2, true)]);
+
+        view.alt_tab_open(&[1, 2], 1);
+        assert!(view.alt_tab.is_open());
+        assert_eq!(view.alt_tab.item_count(), 1);
+
+        view.alt_tab_open(&[2], 0);
+        assert!(
+            !view.alt_tab.is_open(),
+            "an all-skipped list must close the HUD"
+        );
+        assert!(!view.revealers.alt_tab.reveals_child());
 
         view.shutdown();
         let _ = std::fs::remove_file(appearance_path);
