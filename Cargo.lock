@@ -820,7 +820,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "delima-archive"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "delima-calc"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "delima-calendar"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-system",
  "gtk4",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "delima-compositor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-ipc",
  "evdev",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "delima-crash-reporter"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-system",
  "gtk4",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "delima-files"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-ipc",
  "delima-system",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "delima-greeter"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-system",
  "gtk4",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "delima-gtk-unity"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-native-capture",
  "delima_pw_buffer_ffi",
@@ -912,11 +912,11 @@ dependencies = [
 
 [[package]]
 name = "delima-ipc"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "delima-keyring"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "delima-library"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tempfile",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "delima-media"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-system",
  "gtk4",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "delima-native-capture"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gbm",
  "rustix 1.1.6",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "delima-notes"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "delima-paint"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-paint-gl",
  "gtk4",
@@ -990,11 +990,11 @@ dependencies = [
 
 [[package]]
 name = "delima-paint-gl"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "delima-polkit-agent"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "delima-reader"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "delima-settings"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-greeter",
  "delima-gtk-unity",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "delima-shell"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-greeter",
  "delima-ipc",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "delima-system"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-channel",
  "pipewire",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "delima-system-monitor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "delima-terminal"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "delima-viewer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "delima-win"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "delima-system",
  "gtk4",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "delima-xembed-sni"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "tupai"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gdk4-wayland",
  "gtk4",
@@ -3568,7 +3568,7 @@ dependencies = [
 
 [[package]]
 name = "tupai-showcase"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "gtk4",
  "tupai",
