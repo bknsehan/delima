@@ -13,6 +13,7 @@ mod capture_pipeline;
 mod capture_stream;
 mod clipboard;
 mod fps_overlay;
+mod gamepad;
 mod grabs;
 mod image_copy_capture;
 mod input;
