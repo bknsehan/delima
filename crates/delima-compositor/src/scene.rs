@@ -11,7 +11,7 @@
 //! re-rendering the scene.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -622,6 +622,19 @@ impl WindowFrameCache {
     /// Records one `FramedWindowElement` cache miss.
     fn record_offscreen_bake(&mut self) {
         self.offscreen_bakes = self.offscreen_bakes.saturating_add(1);
+    }
+
+    /// Drops every cache entry whose window id is not live.
+    fn prune(&mut self, is_live: &mut impl FnMut(usize) -> bool) {
+        self.entries
+            .retain(|key, _| key.is_none_or(|id| is_live(id)));
+        self.clip_keys
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.border_ids
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.border_commits
+            .retain(|key, _| key.0.is_none_or(|id| is_live(id)));
+        self.ssd_textures.retain(|id, _| is_live(*id));
     }
 }
 
@@ -3287,6 +3300,8 @@ pub struct Scene {
     /// window id and invalidated by commits, size, frame parameters or border
     /// color. Moving a window or moving only the cursor reuses them.
     frame_cache: WindowFrameCache,
+    /// Live (present, non-fullscreen) window ids at the last cache prune.
+    frame_cache_live: Option<HashSet<usize>>,
     /// Theme/client cursor bitmaps used by offscreen captures that include the
     /// cursor, kept across captures so the XCursor theme is loaded once.
     pub(crate) capture_cursor_cache: crate::kms::CursorCache,
@@ -3310,6 +3325,7 @@ impl Scene {
         Self {
             frame_program: None,
             frame_cache: WindowFrameCache::new(),
+            frame_cache_live: None,
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
             drag_preview: None,
@@ -3365,6 +3381,7 @@ impl Scene {
         Self {
             frame_program,
             frame_cache,
+            frame_cache_live: None,
             capture_cursor_cache: crate::kms::CursorCache::default(),
             lock_backdrops: HashMap::new(),
             drag_preview: None,
@@ -3470,19 +3487,30 @@ impl Scene {
 
     /// Drops cached frames for windows that no longer exist or entered
     /// fullscreen without a frame shader, freeing their textures immediately.
+    ///
+    /// Runs only when the live-window set changed since the previous prune: a
+    /// window appeared, disappeared, or toggled fullscreen.
     fn prune_frame_cache(&mut self, state: &State) {
-        let live = |key: &(Option<usize>, i32, i32)| {
-            key.0.is_none_or(|id| state.window(id).is_some() && !state.window_is_fullscreen(id))
-        };
-        self.frame_cache.retain(|key, _| {
-            key.is_none_or(|id| state.window(id).is_some() && !state.window_is_fullscreen(id))
-        });
-        self.frame_cache.clip_keys.retain(|key, _| live(key));
-        self.frame_cache.border_ids.retain(|key, _| live(key));
-        self.frame_cache.border_commits.retain(|key, _| live(key));
-        self.frame_cache
-            .ssd_textures
-            .retain(|id, _| state.window(*id).is_some() && !state.window_is_fullscreen(*id));
+        self.prune_frame_cache_windows(
+            state
+                .windows
+                .iter()
+                .map(|(&id, entry)| (id, entry.fullscreen)),
+            |id| state.window(id).is_some() && !state.window_is_fullscreen(id),
+        );
+    }
+
+    /// Gated form of [`Self::prune_frame_cache`] used by unit tests.
+    fn prune_frame_cache_windows(
+        &mut self,
+        windows: impl Iterator<Item = (usize, bool)> + Clone,
+        mut is_live: impl FnMut(usize) -> bool,
+    ) {
+        if !live_window_set_changed(self.frame_cache_live.as_ref(), windows.clone()) {
+            return;
+        }
+        self.frame_cache.prune(&mut is_live);
+        self.frame_cache_live = Some(live_window_ids(windows));
     }
 
     /// The only scene a locked output may draw: the authorized lock surface
@@ -3763,8 +3791,37 @@ impl Scene {
         self.frame_cache.border_ids.clear();
         self.frame_cache.border_commits.clear();
         self.frame_cache.ssd_textures.clear();
+        self.frame_cache_live = None;
         self.launch_cards.clear();
     }
+}
+
+/// Whether the live (present, non-fullscreen) window set changed since `seen`.
+fn live_window_set_changed(
+    seen: Option<&HashSet<usize>>,
+    windows: impl Iterator<Item = (usize, bool)>,
+) -> bool {
+    let Some(seen) = seen else {
+        return true;
+    };
+    let mut live = 0usize;
+    for (id, fullscreen) in windows {
+        if fullscreen {
+            continue;
+        }
+        live += 1;
+        if !seen.contains(&id) {
+            return true;
+        }
+    }
+    live != seen.len()
+}
+
+/// Collects the live window ids for the next prune gate.
+fn live_window_ids(windows: impl Iterator<Item = (usize, bool)>) -> HashSet<usize> {
+    windows
+        .filter_map(|(id, fullscreen)| (!fullscreen).then_some(id))
+        .collect()
 }
 
 /// Opacity of the maximize preview fill.
@@ -4737,6 +4794,190 @@ mod tests {
             Rectangle::new(Point::from((8, 8)), Size::from((84, 64))),
             "rounded corners inset the opaque region by ceil(radius)"
         );
+    }
+
+    #[test]
+    fn live_window_gate_detects_appear_disappear_and_fullscreen() {
+        let mut seen = HashSet::new();
+        assert!(live_window_set_changed(None, std::iter::empty()));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        seen.insert(1);
+        assert!(!live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, true)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, false)].into_iter()
+        ));
+        seen.insert(2);
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false)].into_iter()
+        ));
+        assert!(!live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, false)].into_iter()
+        ));
+        assert!(live_window_set_changed(
+            Some(&seen),
+            [(1, false), (2, true)].into_iter()
+        ));
+    }
+
+    #[test]
+    fn window_appearing_or_disappearing_triggers_cache_prune() {
+        let mut scene = Scene::new_for_tests();
+        let clip_key = ClipKey {
+            outline: Rectangle::<i32, Physical>::from_size((10, 10).into()),
+            radius_px: 8.0,
+            border_width_px: 1.0,
+            border_color: [255; 4],
+        };
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        // An unrelated stale entry survives while the live set is unchanged.
+        scene
+            .frame_cache
+            .clip_keys
+            .insert((Some(99), 0, 0), clip_key);
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        assert!(
+            scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)),
+            "gated prune must not run while the live window set is unchanged"
+        );
+
+        // A window appearing runs the prune.
+        scene.prune_frame_cache_windows([(1, false), (2, false)].into_iter(), |id| {
+            id == 1 || id == 2
+        });
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::from([1, 2])));
+
+        // A window disappearing runs the prune again.
+        scene
+            .frame_cache
+            .clip_keys
+            .insert((Some(99), 0, 0), clip_key);
+        scene.prune_frame_cache_windows([(1, false)].into_iter(), |id| id == 1);
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(99), 0, 0)));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::from([1])));
+    }
+
+    #[test]
+    fn entering_fullscreen_frees_cached_texture_immediately() {
+        use smithay::backend::allocator::Fourcc;
+        use smithay::backend::egl::{EGLContext, EGLDisplay, native::EGLSurfacelessDisplay};
+        use smithay::backend::renderer::Renderer;
+
+        let Some(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.ok() else {
+            eprintln!("no EGL; skipping fullscreen frame-cache prune check");
+            return;
+        };
+        let context = EGLContext::new(&display).expect("egl context");
+        let mut renderer =
+            unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.expect("gles");
+        let Ok(program) = crate::window_shape::compile_frame_program(&mut renderer) else {
+            eprintln!(
+                "frame shader compile unavailable; skipping fullscreen frame-cache prune check"
+            );
+            return;
+        };
+        let texture = renderer
+            .import_memory(
+                &[0, 0, 0, 0],
+                Fourcc::Abgr8888,
+                Size::<i32, Buffer>::from((1, 1)),
+                false,
+            )
+            .expect("cached frame texture");
+        let mut scene = Scene::new_for_tests();
+        let floating =
+            crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
+                crate::appearance::WindowShape::Unified,
+                true,
+                1.0,
+                false,
+                false,
+                false,
+            ));
+        let dst = Rectangle::<i32, Physical>::from_size((16, 16).into());
+        let framed = FramedWindowElement::new(
+            texture.clone(),
+            program,
+            dst,
+            floating,
+            [255, 255, 255, 255],
+            Vec::new(),
+        );
+        scene.frame_cache.entries.insert(
+            Some(7),
+            CachedFramed {
+                key: FrameKey {
+                    decorated: true,
+                    geometry_loc: Point::from((0, 0)),
+                    commits: vec![CommitCounter::from(1)],
+                    texture_size: Size::from((16, 16)),
+                    params: floating,
+                    border_color: [255, 255, 255, 255],
+                },
+                element: framed,
+            },
+        );
+        scene.frame_cache.clip_keys.insert(
+            (Some(7), 0, 0),
+            ClipKey {
+                outline: dst,
+                radius_px: floating.radius_px,
+                border_width_px: floating.border_width_px,
+                border_color: [255, 255, 255, 255],
+            },
+        );
+        scene
+            .frame_cache
+            .border_ids
+            .insert((Some(7), 0, 0), Id::new());
+        scene
+            .frame_cache
+            .border_commits
+            .insert((Some(7), 0, 0), vec![CommitCounter::from(1)]);
+        scene.frame_cache.ssd_textures.insert(
+            7,
+            CachedSsdTexture {
+                element_id: Id::new(),
+                commit: CommitCounter::from(1),
+                format: Fourcc::Abgr8888,
+                size: Size::from((1, 1)),
+                texture,
+            },
+        );
+
+        // Record window 7 as live on the floating frame.
+        scene.prune_frame_cache_windows([(7, false)].into_iter(), |id| id == 7);
+        assert!(scene.frame_cache.entries.contains_key(&Some(7)));
+        // Fullscreen has no frame shader; the window leaves the live set and
+        // its cached texture must be freed by this prune, not later.
+        scene.prune_frame_cache_windows([(7, true)].into_iter(), |_| false);
+        assert!(
+            scene.frame_cache.entries.is_empty(),
+            "cached frame texture freed immediately"
+        );
+        assert!(!scene.frame_cache.clip_keys.contains_key(&(Some(7), 0, 0)));
+        assert!(!scene.frame_cache.border_ids.contains_key(&(Some(7), 0, 0)));
+        assert!(
+            !scene
+                .frame_cache
+                .border_commits
+                .contains_key(&(Some(7), 0, 0))
+        );
+        assert!(!scene.frame_cache.ssd_textures.contains_key(&7));
+        assert_eq!(scene.frame_cache_live, Some(HashSet::new()));
     }
 
     #[test]
