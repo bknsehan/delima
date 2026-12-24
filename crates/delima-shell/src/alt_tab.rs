@@ -175,6 +175,46 @@ pub fn resolve_items(
     (items, selected)
 }
 
+/// Drops `skip_taskbar` windows from a compositor `Alt+Tab` id list and
+/// remaps `selected` onto the surviving list.
+///
+/// Ids with no matching [`RunningWindow`] record stay: [`resolve_items`]
+/// synthesises a generic card for them, so dropping them would change the
+/// existing fallback behaviour. When the selected id is dropped, the index
+/// falls back to the nearest surviving slot (clamped to the filtered list);
+/// an empty filtered list returns `0` so callers can hide the HUD.
+#[must_use]
+pub fn filter_panel_visible_ids(
+    windows: &[RunningWindow],
+    ids: &[u32],
+    selected: usize,
+) -> (Vec<u32>, usize) {
+    let mut filtered = Vec::with_capacity(ids.len());
+    let mut selected_in_filtered = None;
+    let mut kept_before_selected = 0;
+    for (index, &id) in ids.iter().enumerate() {
+        let keep = windows
+            .iter()
+            .find(|window| window.id == id)
+            .is_none_or(|window| !window.skip_taskbar);
+        if !keep {
+            continue;
+        }
+        if index == selected {
+            selected_in_filtered = Some(filtered.len());
+        }
+        if index < selected {
+            kept_before_selected += 1;
+        }
+        filtered.push(id);
+    }
+    let Some(last) = filtered.len().checked_sub(1) else {
+        return (filtered, 0);
+    };
+    let selected = selected_in_filtered.unwrap_or_else(|| kept_before_selected.min(last));
+    (filtered, selected)
+}
+
 struct AltTabState {
     items: Vec<AltTabItem>,
     selected: usize,
@@ -530,6 +570,65 @@ mod tests {
         assert_eq!(items[2].title, "Terminal");
         assert_eq!(items[2].icon, "delima-terminal");
         assert_eq!(items[3].icon, FALLBACK_WINDOW_ICON);
+    }
+
+    #[test]
+    fn skipped_window_does_not_shift_the_selected_alt_tab_card() {
+        let mut skipped = window(2, "cz.viceverse.serein", "Serein", 1);
+        skipped.skip_taskbar = true;
+        let windows = vec![
+            window(1, "firefox", "Web", 1),
+            skipped,
+            window(3, "dev.delima.Terminal", "Terminal", 1),
+        ];
+        let (ids, selected) = filter_panel_visible_ids(&windows, &[1, 2, 3], 2);
+        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(selected, 1);
+        let (items, selected) = resolve_items(&windows, &[], &ids, selected);
+        assert_eq!(
+            items[selected].id, 3,
+            "selection must stay on window 3 after the middle card is dropped"
+        );
+    }
+
+    #[test]
+    fn skipped_selection_falls_back_safely_and_an_empty_list_does_not_panic() {
+        let mut skipped = window(2, "cz.viceverse.serein", "Serein", 1);
+        skipped.skip_taskbar = true;
+        let windows = vec![
+            window(1, "firefox", "Web", 1),
+            skipped.clone(),
+            window(3, "dev.delima.Terminal", "Terminal", 1),
+        ];
+
+        // The selected window itself is skipped: the index still points at a
+        // surviving card.
+        let (ids, selected) = filter_panel_visible_ids(&windows, &[1, 2, 3], 1);
+        assert_eq!(ids, vec![1, 3]);
+        assert!(selected < ids.len());
+
+        // The skipped window was the last entry: clamp to the final card.
+        let (ids, selected) = filter_panel_visible_ids(&windows, &[1, 2], 1);
+        assert_eq!(ids, vec![1]);
+        assert_eq!(selected, 0);
+
+        // Every entry is skipped: empty list, index 0, no panic.
+        let (ids, selected) = filter_panel_visible_ids(&[skipped], &[2], 0);
+        assert!(ids.is_empty());
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn unknown_alt_tab_ids_survive_skip_filtering() {
+        let mut skipped = window(2, "cz.viceverse.serein", "Serein", 1);
+        skipped.skip_taskbar = true;
+        let windows = vec![skipped];
+        let (ids, selected) = filter_panel_visible_ids(&windows, &[99, 2, 100], 2);
+        assert_eq!(ids, vec![99, 100]);
+        assert_eq!(selected, 1);
+        let (items, selected) = resolve_items(&windows, &[], &ids, selected);
+        assert_eq!(items[selected].id, 100);
+        assert_eq!(items[selected].title, "Window 100");
     }
 
     #[test]
