@@ -16,7 +16,7 @@ use crate::loader::{Cancel, Snapshot, read_directory};
 use crate::mounts::{self, Mount, load_aliases, save_aliases, usage_for};
 use crate::ops::{self, Outcome};
 use crate::path::{display_path, normalize, selection_parent};
-use crate::tabs::Tabs;
+use crate::tabs::{Tabs, session};
 use tupai::{
     TupaiDialog, TupaiFilePicker, TupaiFilePickerMode, TupaiSidebar, TupaiWindow,
 };
@@ -89,19 +89,33 @@ pub struct FilesWindow {
     volume_monitor: gtk::gio::VolumeMonitor,
     /// Debounce token bumped by each hotplug event.
     sidebar_generation: Rc<Cell<u64>>,
+    /// The toolbar's filter entry, kept so restored queries can be shown and
+    /// query commits can be saved.
+    filter_entry: Option<gtk::SearchEntry>,
+    /// True while the filter entry is being updated from a tab's state.
+    syncing_filter: Cell<bool>,
 }
 
 impl FilesWindow {
     /// Builds the window and loads `start`.
     pub fn new(application: &gtk::Application, start: PathBuf) -> Rc<Self> {
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| glib::home_dir().join(".config"));
+        Self::new_with_config(application, start, config_home)
+    }
+
+    /// Builds the window using an explicit config home.
+    fn new_with_config(
+        application: &gtk::Application,
+        start: PathBuf,
+        config_home: PathBuf,
+    ) -> Rc<Self> {
         install_style();
         let home = glib::home_dir();
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
 
         let window = TupaiWindow::new(application, crate::APP_NAME);
         window.window().set_default_size(1020, 620);
@@ -122,11 +136,12 @@ impl FilesWindow {
         let model = FileModel::new();
         let view = FileView::new(&model);
         let toolbar = Toolbar::new();
+        let filter_entry = find_filter_entry(toolbar.widget().upcast_ref());
         let tabstrip = TabStrip::new();
         let status = StatusBar::new();
 
         let start = normalize(&start);
-        let tabs = Tabs::new(start.clone());
+        let tabs = session::restore_tabs(&config_home, &start, &home);
 
         window.header().pack_start(toolbar.widget());
         window.content().append(tabstrip.widget());
@@ -163,6 +178,8 @@ impl FilesWindow {
             archive_generation: Cell::new(0),
             volume_monitor,
             sidebar_generation: Rc::new(Cell::new(0)),
+            filter_entry,
+            syncing_filter: Cell::new(false),
         });
         this.wire();
         this.render_sidebar();
@@ -185,6 +202,26 @@ impl FilesWindow {
         self.tabs.borrow().active().path.clone()
     }
 
+    /// Writes the current tab strip and per-tab view state to the session file.
+    fn save_session(&self) {
+        let session = session::Session::from_tabs(&self.tabs.borrow());
+        if let Err(error) = session::save_session(&self.config_home, &session) {
+            eprintln!("delima-files: could not save session: {error}");
+        }
+    }
+
+    /// Shows a tab's saved query in the toolbar without treating it as an edit.
+    fn sync_filter_entry(&self, query: &str) {
+        let Some(entry) = &self.filter_entry else {
+            return;
+        };
+        if entry.text() != query {
+            self.syncing_filter.set(true);
+            entry.set_text(query);
+            self.syncing_filter.set(false);
+        }
+    }
+
     /// Wires every signal in the window.
     fn wire(self: &Rc<Self>) {
         // Navigation or closing cancels the active directory monitor, any
@@ -192,6 +229,7 @@ impl FilesWindow {
         let weak = Rc::downgrade(self);
         self.window.window().connect_close_request(move |_| {
             if let Some(window) = weak.upgrade() {
+                window.save_session();
                 window.close_context_menus();
                 window.stop_monitor();
                 window.archive_cancel.borrow().cancel();
@@ -260,6 +298,24 @@ impl FilesWindow {
                 window.apply_filter(text);
             }
         });
+        // A filter query is committed on Enter or when focus leaves the entry,
+        // never on every keystroke.
+        if let Some(entry) = self.filter_entry.clone() {
+            let weak = Rc::downgrade(self);
+            entry.connect_activate(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.save_session();
+                }
+            });
+            let focus = gtk::EventControllerFocus::new();
+            let weak = Rc::downgrade(self);
+            focus.connect_leave(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.save_session();
+                }
+            });
+            entry.add_controller(focus);
+        }
         let weak = Rc::downgrade(self);
         self.toolbar.connect_sort(move |order: SortOrder| {
             if let Some(window) = weak.upgrade() {
@@ -267,6 +323,7 @@ impl FilesWindow {
                 window.tabs.borrow_mut().active_mut().sort = order;
                 window.toolbar.set_sort_order(order);
                 window.refresh_status();
+                window.save_session();
             }
         });
         let weak = Rc::downgrade(self);
@@ -1475,11 +1532,22 @@ impl FilesWindow {
         self.close_context_menus();
         let path = self.current_path();
         self.sync_monitor(&path);
-        // Each tab remembers its own ordering; apply it before replaying the
-        // cached snapshot so rows never flash with the previous tab's order.
-        let order = self.tabs.borrow().active().sort;
+        // Each tab remembers its own ordering and filter; apply them before
+        // replaying the cached snapshot so rows never flash with the previous
+        // tab's view.
+        let (order, show_hidden, query) = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.active();
+            (tab.sort, tab.show_hidden, tab.query.clone())
+        };
         self.model.set_order(order);
         self.toolbar.set_sort_order(order);
+        let mut filter = self.model.filter();
+        filter.show_hidden = show_hidden;
+        filter.query = query.clone();
+        self.model.set_filter(filter);
+        self.toolbar.set_hidden(show_hidden);
+        self.sync_filter_entry(&query);
         // Cancel whatever was in flight: its result must never land.
         self.cancel.borrow().cancel();
         let cancel = Cancel::new();
@@ -1516,6 +1584,7 @@ impl FilesWindow {
             }
             window.apply_snapshot(snapshot);
         });
+        self.save_session();
     }
 
     /// Swaps in a completed snapshot and caches it on the active tab.
@@ -1621,6 +1690,8 @@ impl FilesWindow {
             filter.show_hidden = true;
             self.model.set_filter(filter);
             self.toolbar.set_hidden(true);
+            self.tabs.borrow_mut().active_mut().show_hidden = true;
+            self.save_session();
         }
         if self.model.select_name(&name) {
             let position = self
@@ -1736,6 +1807,7 @@ impl FilesWindow {
         // Keep the active tab's view and model untouched; only the tab strip
         // and chrome need to reflect the new background tab.
         self.refresh_chrome();
+        self.save_session();
     }
 
     /// Closes tab `index`.
@@ -1747,10 +1819,18 @@ impl FilesWindow {
     }
 
     /// Applies a filter query from the toolbar.
+    ///
+    /// The query is recorded on the active tab for persistence, but the session
+    /// file is only written when the query is committed (Enter, focus loss, or
+    /// any other save point), never per keystroke.
     fn apply_filter(self: &Rc<Self>, query: String) {
+        if self.syncing_filter.get() {
+            return;
+        }
         let mut filter = self.model.filter();
-        filter.query = query;
+        filter.query = query.clone();
         self.model.set_filter(filter);
+        self.tabs.borrow_mut().active_mut().query = query;
         self.refresh_status();
     }
 
@@ -2278,8 +2358,10 @@ impl FilesWindow {
         let show_hidden = !filter.show_hidden;
         filter.show_hidden = show_hidden;
         self.model.set_filter(filter);
+        self.tabs.borrow_mut().active_mut().show_hidden = show_hidden;
         self.toolbar.set_hidden(show_hidden);
         self.refresh_status();
+        self.save_session();
     }
 
     /// Renames the selection through a small prompt.
@@ -3300,16 +3382,43 @@ impl FilesWindow {
             .lines()
             .find(|line| line.starts_with("bus="))
             .unwrap_or("bus=");
-        let line = format!(
-            "{bus}\ntabs={}\nselected={}\npath={}\n",
-            self.tab_count(),
+        let tabs = self.tabs.borrow();
+        let mut line = format!(
+            "{bus}\ntabs={}\nselected={}\npath={}\nactive={}\n",
+            tabs.len(),
             selected,
-            self.current_path().display()
+            self.current_path().display(),
+            tabs.active_index()
         );
+        for (index, tab) in tabs.all().iter().enumerate() {
+            line.push_str(&format!(
+                "tab{index}.path={}\ntab{index}.sort={:?}\ntab{index}.hidden={}\ntab{index}.query={}\n",
+                tab.path.display(),
+                tab.sort,
+                tab.show_hidden,
+                tab.query
+            ));
+        }
         let _ = std::fs::write(path, line);
     }
 }
 
+
+/// Finds the toolbar's filter search entry without coupling the window to the
+/// toolbar's private widget layout.
+fn find_filter_entry(widget: &gtk::Widget) -> Option<gtk::SearchEntry> {
+    if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
+        return Some(entry.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        if let Some(found) = find_filter_entry(&next) {
+            return Some(found);
+        }
+        child = next.next_sibling();
+    }
+    None
+}
 
 /// Appends groups of context-menu items, inserting separators between groups.
 fn append_menu_groups(popover: &Popover, body: &GtkBox, groups: Vec<MenuGroup>) {
@@ -3817,7 +3926,12 @@ mod tests {
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();
-        let window = FilesWindow::new(&app, scratch.path().to_path_buf());
+        let config = Scratch::new("confirm-config");
+        let window = FilesWindow::new_with_config(
+            &app,
+            scratch.path().to_path_buf(),
+            config.path().to_path_buf(),
+        );
         window.present();
         let timeout = Duration::from_secs(3);
         assert!(pump_until(
@@ -3951,7 +4065,12 @@ mod tests {
         let registered = application.register(None::<&gtk::gio::Cancellable>);
         assert!(registered.is_ok(), "test application must register");
 
-        let window = FilesWindow::new(&application, root.to_path_buf());
+        let config = Scratch::new("window-extract-config");
+        let window = FilesWindow::new_with_config(
+            &application,
+            root.to_path_buf(),
+            config.path().to_path_buf(),
+        );
         window.present();
         assert!(
             pump_until(
@@ -4065,6 +4184,118 @@ mod tests {
         pump_until(|| false, Duration::from_millis(250));
         assert!(window.window().window().is_visible());
         window.window().window().close();
+    }
+
+    /// Tabs, order, active index and per-tab view flags survive a window
+    /// close/relaunch; a folder deleted between launches drops only its tab.
+    #[gtk::test]
+    fn session_restores_tabs_flags_and_skips_deleted_folder() {
+        use crate::entry::{SortDirection, SortKey};
+
+        let scratch = Scratch::new("window-session");
+        let config = Scratch::new("window-session-config");
+        let folders: Vec<PathBuf> = ["alpha", "beta", "gamma", "delta"]
+            .iter()
+            .map(|name| {
+                let folder = scratch.path().join(name);
+                std::fs::create_dir_all(&folder).unwrap();
+                folder
+            })
+            .collect();
+
+        let application = gtk::Application::builder()
+            .application_id("io.delima.DelimaFilesSessionTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(gtk::gio::Cancellable::NONE)
+            .expect("test application must register");
+
+        let mut size_desc = SortOrder::name_ascending();
+        size_desc.set_key_direction(SortKey::Size, SortDirection::Reversed);
+
+        {
+            let window = FilesWindow::new_with_config(
+                &application,
+                folders[0].clone(),
+                config.path().to_path_buf(),
+            );
+            for folder in &folders[1..] {
+                window.open_tab(folder.clone(), true);
+            }
+            // beta: hidden files on, size-descending.
+            window.switch_to_tab(1);
+            window.toggle_hidden();
+            window.tabs.borrow_mut().active_mut().sort = size_desc;
+            window.save_session();
+            // gamma: filter query.
+            window.switch_to_tab(2);
+            window.apply_filter("report".to_string());
+            window.save_session();
+            // delta: hidden files on and a query.
+            window.switch_to_tab(3);
+            window.toggle_hidden();
+            window.apply_filter("keep".to_string());
+            window.save_session();
+            // Active tab is gamma.
+            window.switch_to_tab(2);
+            window.quit();
+        }
+
+        let session_file = session::session_path(config.path());
+        assert!(session_file.is_file(), "window close must save the session");
+        let saved = session::load_session(config.path()).expect("saved session");
+        assert_eq!(saved.tabs.len(), 4);
+        assert_eq!(saved.active, 2);
+
+        {
+            let window = FilesWindow::new_with_config(
+                &application,
+                folders[0].clone(),
+                config.path().to_path_buf(),
+            );
+            let tabs = window.tabs.borrow();
+            assert_eq!(tabs.len(), 4);
+            assert_eq!(tabs.active_index(), 2);
+            let paths: Vec<PathBuf> = tabs.all().iter().map(|tab| tab.path.clone()).collect();
+            assert_eq!(paths, folders);
+            assert_eq!(tabs.all()[1].sort, size_desc);
+            assert!(tabs.all()[1].show_hidden);
+            assert_eq!(tabs.all()[2].query, "report");
+            assert!(tabs.all()[3].show_hidden);
+            assert_eq!(tabs.all()[3].query, "keep");
+            drop(tabs);
+            assert_eq!(
+                window.model.filter(),
+                crate::entry::Filter {
+                    show_hidden: false,
+                    query: "report".to_string(),
+                }
+            );
+            assert_eq!(window.toolbar.filter_text(), "report");
+            window.quit();
+        }
+
+        // Delete gamma between launches; its tab is skipped and the rest stay.
+        std::fs::remove_dir_all(&folders[2]).unwrap();
+        let window = FilesWindow::new_with_config(
+            &application,
+            folders[0].clone(),
+            config.path().to_path_buf(),
+        );
+        let tabs = window.tabs.borrow();
+        assert_eq!(tabs.len(), 3);
+        let paths: Vec<PathBuf> = tabs.all().iter().map(|tab| tab.path.clone()).collect();
+        assert_eq!(paths, vec![folders[0].clone(), folders[1].clone(), folders[3].clone()]);
+        // Active index 2 pointed at the deleted gamma tab; clamping lands on delta.
+        assert_eq!(tabs.active_index(), 2);
+        assert_eq!(tabs.active().path, folders[3]);
+        assert_eq!(tabs.all()[1].sort, size_desc);
+        assert!(tabs.all()[1].show_hidden);
+        assert!(tabs.all()[2].show_hidden);
+        assert_eq!(tabs.all()[2].query, "keep");
+        drop(tabs);
+        window.quit();
     }
 }
 
