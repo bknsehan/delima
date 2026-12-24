@@ -969,6 +969,7 @@ mod tests {
             visible: workspace == 1,
             geometry,
             parent_id: None,
+            skip_taskbar: false,
         }
     }
 

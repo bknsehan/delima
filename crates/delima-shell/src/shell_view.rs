@@ -4592,6 +4592,7 @@ mod tests {
             visible: false,
             geometry: delima_ipc::WindowGeometry::default(),
             parent_id: None,
+            skip_taskbar: false,
         };
         view.set_windows(vec![hidden.clone()]);
         assert!(
@@ -4635,6 +4636,7 @@ mod tests {
                 height: 100,
             },
             parent_id: None,
+            skip_taskbar: false,
         };
         let windows = vec![
             window(1, "cz.viceverse.serein", false, true, false),

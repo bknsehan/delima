@@ -4091,6 +4091,7 @@ mod tests {
                 height: 500,
             },
             parent_id: None,
+            skip_taskbar: false,
         }
     }
 
