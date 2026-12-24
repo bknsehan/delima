@@ -6,7 +6,11 @@
 //! minimize, launch when nothing runs) unit-testable without a display server.
 
 use std::cell::RefCell;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use delima_ipc::WindowGeometry;
 
@@ -84,6 +88,98 @@ impl WindowFeed {
 /// window visible stops counting after this bound.
 const TRAY_ONLY_PENDING: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Resolves `tray_only.conf` from the environment values it depends on.
+fn tray_only_path_from(
+    override_path: Option<std::ffi::OsString>,
+    config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(path) = override_path {
+        return PathBuf::from(path);
+    }
+    config_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("delima")
+        .join("tray_only.conf")
+}
+
+/// The tray-only identity file: `DELIMA_TRAY_ONLY_FILE` wins so tests (and a
+/// nested session) can redirect persistence without touching the user's config.
+#[must_use]
+pub fn tray_only_file_path() -> PathBuf {
+    tray_only_path_from(
+        std::env::var_os("DELIMA_TRAY_ONLY_FILE"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Parses a `tray_only.conf` body into app identities (one per line, `#`
+/// comments ignored), dropping blanks and duplicates.
+#[must_use]
+pub fn parse_tray_only(text: &str) -> Vec<String> {
+    let mut identities: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !identities.iter().any(|known| known == line) {
+            identities.push(line.to_string());
+        }
+    }
+    identities
+}
+
+/// Serializes the active tray-only identities, one per line.
+#[must_use]
+pub fn serialize_tray_only(active: &[String]) -> String {
+    let mut out = String::new();
+    for identity in active {
+        out.push_str(identity);
+        out.push('\n');
+    }
+    out
+}
+
+/// Writes `tray_only.conf` atomically: a private sibling temp file is flushed
+/// to disk and renamed over the target, so a crash never leaves a partial list.
+pub fn save_tray_only(path: &Path, active: &[String]) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tray_only.conf".into());
+    let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{name}.{}.{serial}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(serialize_tray_only(active).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temp, path)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 /// Application identities explicitly hidden through their tray menu.
 ///
 /// This is deliberately separate from `RunningWindow::minimized`: an ordinary
@@ -94,6 +190,8 @@ const TRAY_ONLY_PENDING: std::time::Duration = std::time::Duration::from_secs(2)
 pub struct TrayOnlyWindows {
     pending: Vec<PendingTrayOnly>,
     active: Vec<String>,
+    /// Where `active` is persisted; `None` keeps the model in memory only.
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +201,29 @@ struct PendingTrayOnly {
 }
 
 impl TrayOnlyWindows {
+    /// Loads the persisted active identities, ready to be re-applied on the
+    /// first window snapshot after start.
+    #[must_use]
+    pub fn load(path: PathBuf) -> Self {
+        let active = fs::read_to_string(&path)
+            .map(|text| parse_tray_only(&text))
+            .unwrap_or_default();
+        Self {
+            pending: Vec::new(),
+            active,
+            path: Some(path),
+        }
+    }
+
+    fn persist(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        if let Err(error) = save_tray_only(path, &self.active) {
+            eprintln!("delima-shell: saving tray_only.conf: {error}");
+        }
+    }
+
     /// Marks `identity` as explicitly hidden to tray, waiting for its window
     /// to report minimized.
     pub fn mark(&mut self, identity: &str) {
@@ -137,6 +258,7 @@ impl TrayOnlyWindows {
     }
 
     fn observe_at(&mut self, windows: &[RunningWindow], now: std::time::Instant) {
+        let previous_active = self.active.clone();
         let pending = std::mem::take(&mut self.pending);
         for mark in pending {
             let mut any = false;
@@ -161,20 +283,20 @@ impl TrayOnlyWindows {
                 self.pending.push(mark);
             }
         }
-        // A restored/focused window is no longer tray-only; neither is an app
-        // that lost every toplevel while its tray item stayed registered.
+        // A focused or visible window clears the marker. An identity with no
+        // matching toplevel yet is kept until `retain_trays` drops it, so a
+        // persisted tray-only app survives the first snapshot after start.
         self.active.retain(|identity| {
-            let mut any = false;
             for window in windows {
-                if identity_matches(identity, window) {
-                    any = true;
-                    if window.focused || window.visible {
-                        return false;
-                    }
+                if identity_matches(identity, window) && (window.focused || window.visible) {
+                    return false;
                 }
             }
-            any
+            true
         });
+        if self.active != previous_active {
+            self.persist();
+        }
     }
 
     /// Whether this window should be absent from the taskbar running set.
@@ -207,10 +329,14 @@ impl TrayOnlyWindows {
     /// path when an application removes its tray icon while its window is
     /// hidden.
     pub fn retain_trays(&mut self, live: &[String]) {
+        let previous_active = self.active.clone();
         self.pending
             .retain(|mark| live.iter().any(|identity| identity == &mark.identity));
         self.active
             .retain(|identity| live.iter().any(|known| known == identity));
+        if self.active != previous_active {
+            self.persist();
+        }
     }
 
     /// Whether any application is currently hidden as tray-only.
@@ -769,6 +895,121 @@ mod tests {
         assert!(tray_only.hides(&hidden));
         tray_only.retain_trays(&[]);
         assert!(!tray_only.hides(&hidden));
+    }
+
+    fn tray_scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "delima-tray-only-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tray_only_identity_survives_a_simulated_restart() {
+        let dir = tray_scratch("restart");
+        let path = dir.join("tray_only.conf");
+        let mut hidden = window(1, "cz.viceverse.serein", 1);
+        hidden.minimized = true;
+        hidden.visible = false;
+        let now = std::time::Instant::now();
+
+        let mut first = TrayOnlyWindows::load(path.clone());
+        first.mark_at("serein", now);
+        first.observe_at(&[hidden.clone()], now + std::time::Duration::from_millis(100));
+        assert!(first.hides(&hidden));
+        assert_eq!(
+            parse_tray_only(&fs::read_to_string(&path).unwrap()),
+            vec!["serein".to_string()]
+        );
+
+        // Simulated restart: the saved identity is re-applied on the first
+        // window snapshot, even if that snapshot initially lacks the window.
+        let mut restarted = TrayOnlyWindows::load(path.clone());
+        let unrelated = window(2, "firefox", 1);
+        restarted.observe(&[unrelated]);
+        restarted.observe(&[hidden.clone()]);
+        assert!(restarted.hides(&hidden));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_visible_window_clears_the_saved_marker() {
+        let dir = tray_scratch("restore");
+        let path = dir.join("tray_only.conf");
+        let mut hidden = window(1, "cz.viceverse.serein", 1);
+        hidden.minimized = true;
+        hidden.visible = false;
+        save_tray_only(&path, &["serein".to_string()]).unwrap();
+
+        let mut restarted = TrayOnlyWindows::load(path.clone());
+        restarted.observe(&[hidden.clone()]);
+        assert!(restarted.hides(&hidden));
+
+        let mut restored = hidden;
+        restored.minimized = false;
+        restored.visible = true;
+        restarted.observe(&[restored.clone()]);
+        assert!(!restarted.hides(&restored));
+        assert!(parse_tray_only(&fs::read_to_string(&path).unwrap()).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unregistered_tray_identity_is_dropped() {
+        let dir = tray_scratch("unregistered");
+        let path = dir.join("tray_only.conf");
+        let mut hidden = window(1, "cz.viceverse.serein", 1);
+        hidden.minimized = true;
+        hidden.visible = false;
+        save_tray_only(&path, &["serein".to_string(), "ghost".to_string()]).unwrap();
+
+        let mut restarted = TrayOnlyWindows::load(path.clone());
+        restarted.observe(&[hidden.clone()]);
+        assert!(restarted.hides(&hidden));
+        restarted.retain_trays(&["serein".to_string()]);
+        let mut ghost = hidden.clone();
+        ghost.app_id = "ghost".into();
+        assert!(!restarted.hides(&ghost));
+        assert_eq!(
+            parse_tray_only(&fs::read_to_string(&path).unwrap()),
+            vec!["serein".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_only_path_precedence_is_override_then_xdg_then_home() {
+        let override_path = tray_only_path_from(
+            Some("/tmp/override.conf".into()),
+            Some("/xdg".into()),
+            Some("/home/user".into()),
+        );
+        assert_eq!(override_path, PathBuf::from("/tmp/override.conf"));
+        assert_eq!(
+            tray_only_path_from(None, Some("/xdg".into()), Some("/home/user".into())),
+            PathBuf::from("/xdg/delima/tray_only.conf")
+        );
+        assert_eq!(
+            tray_only_path_from(None, None, Some("/home/user".into())),
+            PathBuf::from("/home/user/.config/delima/tray_only.conf")
+        );
+    }
+
+    #[test]
+    fn tray_only_save_is_atomic_and_missing_files_start_empty() {
+        let dir = tray_scratch("atomic");
+        let path = dir.join("tray_only.conf");
+        assert!(TrayOnlyWindows::load(path.clone()).is_empty());
+        save_tray_only(&path, &["serein".to_string()]).unwrap();
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["tray_only.conf"], "no temp file survives the rename");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
