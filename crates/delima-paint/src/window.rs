@@ -11,11 +11,11 @@ use delima_paint::document::{BlendMode, Document, LayerId, MAX_DIMENSION};
 use delima_paint::draft::DraftStore;
 use delima_paint::effects::ImageEffects;
 use delima_paint::model::{
-    APP_NAME, BRUSH_PRESETS, BrushMode, BrushPreset, DirtyChoice, FillReference, GradientMode, MOUSE_PRESSURE,
-    PNG_EXTENSION, PROJECT_EXTENSION, PaintError, PaintState, PendingAction,
-    STYLUS_FALLBACK_PRESSURE, StrokeUpdate, TOOL_BRUSH, TOOL_EYEDROPPER, TOOL_FILL,
-    TOOL_GRADIENT, TOOL_PAN, TOOL_SELECT_FREEHAND, TOOL_SELECT_RECT, TOOL_TRANSFORM, Tool,
-    resolve_png_path, resolve_project_path,
+    APP_NAME, BRUSH_PRESETS, BrushMode, BrushPreset, DirtyChoice, FillReference, GradientMode,
+    LassoMode, MOUSE_PRESSURE, PNG_EXTENSION, PROJECT_EXTENSION, PaintError, PaintState,
+    PendingAction, STYLUS_FALLBACK_PRESSURE, StrokeUpdate, TOOL_BRUSH, TOOL_EYEDROPPER, TOOL_FILL,
+    TOOL_GRADIENT, TOOL_MOVE, TOOL_PAN, TOOL_SELECT_FREEHAND, TOOL_SELECT_RECT, TOOL_TRANSFORM,
+    Tool, resolve_png_path, resolve_project_path,
 };
 use delima_paint::palette::{PALETTE_TEMPLATES, PaletteRef, PaletteSet};
 use delima_paint::png::ExportOptions;
@@ -32,11 +32,11 @@ use gtk::gio::prelude::*;
 use gtk::glib::{self, Propagation};
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, CheckButton, CssProvider, DrawingArea, DropDown,
-    DropTarget, Entry, EventControllerKey, EventControllerLegacy, EventControllerMotion,
-    EventControllerScroll, EventControllerScrollFlags, GLArea, GestureDrag, GestureStylus, Image,
-    Label, Orientation, Overlay, PolicyType, Popover, ScrolledWindow, Stack, StackSwitcher,
-    ToggleButton, Window,
+    Align, Box as GtkBox, Button, CheckButton, CssProvider, DrawingArea, DropDown, DropTarget,
+    Entry, EventControllerKey, EventControllerLegacy, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, GLArea, GestureClick, GestureDrag, GestureStylus, Image, Label,
+    Orientation, Overlay, PolicyType, Popover, ScrolledWindow, Stack, StackSwitcher, ToggleButton,
+    Window,
 };
 use tupai::{
     DrawingColor, NumberFieldSpec, ThemeManager, TupaiColorButton, TupaiColorPicker, TupaiDialog,
@@ -107,6 +107,7 @@ fn nav_kind(state: gdk::ModifierType) -> Option<NavKind> {
 fn tool_cursor(tool: Tool) -> &'static str {
     match tool {
         Tool::Pan => "grab",
+        Tool::Move => "move",
         // Brush/eraser draw their own size ring on a dedicated overlay layer;
         // hide the OS pointer so only the ring is visible.
         Tool::Brush => "none",
@@ -975,6 +976,7 @@ pub struct PaintWindow {
     mode_button: Button,
     pen_hold_check: CheckButton,
     status_label: Label,
+    floating_label: Label,
     zoom_label: Label,
     undo_button: Button,
     redo_button: Button,
@@ -996,6 +998,9 @@ pub struct PaintWindow {
     fill_ref_visible: CheckButton,
     gradient_linear: CheckButton,
     gradient_radial: CheckButton,
+    lasso_freehand: CheckButton,
+    lasso_polygon: CheckButton,
+    auto_catch_check: CheckButton,
     transform_scale: TupaiNumberField,
     transform_angle: TupaiNumberField,
     transform_apply_button: Button,
@@ -1282,6 +1287,29 @@ fn tool_glyph(tool: Tool) -> DrawingArea {
                 cr.line_to(w * 0.90, h * 0.50);
                 let _ = cr.stroke();
             }
+            Tool::Move => {
+                cr.move_to(w * 0.50, h * 0.16);
+                cr.line_to(w * 0.50, h * 0.84);
+                cr.move_to(w * 0.16, h * 0.50);
+                cr.line_to(w * 0.84, h * 0.50);
+                cr.move_to(w * 0.50, h * 0.14);
+                cr.line_to(w * 0.38, h * 0.28);
+                cr.move_to(w * 0.50, h * 0.14);
+                cr.line_to(w * 0.62, h * 0.28);
+                cr.move_to(w * 0.50, h * 0.86);
+                cr.line_to(w * 0.38, h * 0.72);
+                cr.move_to(w * 0.50, h * 0.86);
+                cr.line_to(w * 0.62, h * 0.72);
+                cr.move_to(w * 0.14, h * 0.50);
+                cr.line_to(w * 0.28, h * 0.38);
+                cr.move_to(w * 0.14, h * 0.50);
+                cr.line_to(w * 0.28, h * 0.62);
+                cr.move_to(w * 0.86, h * 0.50);
+                cr.line_to(w * 0.72, h * 0.38);
+                cr.move_to(w * 0.86, h * 0.50);
+                cr.line_to(w * 0.72, h * 0.62);
+                let _ = cr.stroke();
+            }
             Tool::Pan => {
                 cr.move_to(w * 0.22, h * 0.62);
                 cr.curve_to(w * 0.18, h * 0.48, w * 0.28, h * 0.34, w * 0.42, h * 0.32);
@@ -1450,6 +1478,11 @@ impl PaintWindow {
             ),
             (TOOL_GRADIENT, Tool::Gradient, "Gradient (G)"),
             (TOOL_TRANSFORM, Tool::Transform, "Transform (T)"),
+            (
+                TOOL_MOVE,
+                Tool::Move,
+                "Move (V) — drag pixels or floating selection",
+            ),
             (TOOL_PAN, Tool::Pan, "Pan (H)"),
         ] {
             let _ = tool_rail.add_tool_widget(id, &tool_glyph(tool), tip);
@@ -1528,12 +1561,24 @@ impl PaintWindow {
         gradient_page.append(&gradient_radial);
         gradient_page.append(&gradient_hint);
 
-        let select_hint = Label::new(Some("Drag to select an area"));
+        let lasso_freehand = CheckButton::with_label("Freehand");
+        let lasso_polygon = CheckButton::with_label("Polygon");
+        lasso_freehand.set_active(true);
+        let auto_catch_check = CheckButton::with_label("Auto-catch");
+        auto_catch_check.set_tooltip_text(Some(
+            "Click a region with Freehand Select to auto-catch its contiguous boundary (uses Fill tolerance)",
+        ));
+        let select_hint = Label::new(Some(
+            "Drag to select · Polygon: click vertices, double-click to close",
+        ));
         select_hint.add_css_class("paint-option-label");
         let select_clear_button = Button::with_label("Clear Selection");
         select_clear_button.add_css_class(style::SECONDARY);
         let select_page = GtkBox::new(Orientation::Horizontal, 10);
         select_page.set_valign(Align::Center);
+        select_page.append(&lasso_freehand);
+        select_page.append(&lasso_polygon);
+        select_page.append(&auto_catch_check);
         select_page.append(&select_hint);
         select_page.append(&select_clear_button);
 
@@ -1651,6 +1696,9 @@ impl PaintWindow {
         status_label.set_hexpand(true);
         status_label.set_xalign(0.0);
         status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let floating_label = Label::new(Some("Floating selection"));
+        floating_label.add_css_class("paint-option-value");
+        floating_label.set_visible(false);
         let zoom_out_button = Button::with_label("−");
         let zoom_out_button = compact_button(zoom_out_button, "Zoom out (−)");
         let zoom_label = Label::new(Some("Fit"));
@@ -1670,6 +1718,7 @@ impl PaintWindow {
         let status_bar = GtkBox::new(Orientation::Horizontal, 6);
         status_bar.add_css_class("paint-statusbar");
         status_bar.append(&status_label);
+        status_bar.append(&floating_label);
         status_bar.append(&rotate_left_button);
         status_bar.append(&rotation_label);
         status_bar.append(&rotate_right_button);
@@ -2177,6 +2226,7 @@ impl PaintWindow {
             mode_button,
             pen_hold_check,
             status_label,
+            floating_label,
             zoom_label,
             undo_button,
             redo_button,
@@ -2198,6 +2248,9 @@ impl PaintWindow {
             fill_ref_visible,
             gradient_linear,
             gradient_radial,
+            lasso_freehand,
+            lasso_polygon,
+            auto_catch_check,
             transform_scale,
             transform_angle,
             transform_apply_button,
@@ -2721,6 +2774,76 @@ impl PaintWindow {
                 window.set_status(format!("Color set to {}.", color.to_hex()));
             });
         }
+        {
+            let weak = Rc::downgrade(self);
+            let polygon = self.lasso_polygon.clone();
+            self.lasso_freehand.connect_toggled(move |freehand| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                if freehand.is_active() {
+                    window
+                        .state
+                        .borrow_mut()
+                        .set_lasso_mode(LassoMode::Freehand);
+                    window.syncing_controls.set(true);
+                    polygon.set_active(false);
+                    window.syncing_controls.set(false);
+                    window.request_render();
+                } else if !polygon.is_active() {
+                    window.syncing_controls.set(true);
+                    freehand.set_active(true);
+                    window.syncing_controls.set(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let freehand = self.lasso_freehand.clone();
+            self.lasso_polygon.connect_toggled(move |polygon| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                if polygon.is_active() {
+                    window.state.borrow_mut().set_lasso_mode(LassoMode::Polygon);
+                    window.syncing_controls.set(true);
+                    freehand.set_active(false);
+                    window.syncing_controls.set(false);
+                    window.request_render();
+                    window.set_status(
+                        "Polygon lasso — click vertices; double-click or click the first vertex to close; Esc cancels.",
+                    );
+                } else if !freehand.is_active() {
+                    window.syncing_controls.set(true);
+                    polygon.set_active(true);
+                    window.syncing_controls.set(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.auto_catch_check.connect_toggled(move |check| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                if check.is_active() {
+                    window.set_status(
+                        "Auto-catch — click a region with Freehand Select (uses Fill tolerance).",
+                    );
+                } else {
+                    window.set_status("Auto-catch off.");
+                }
+            });
+        }
         for button in &self.selection_clear_buttons {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -2856,11 +2979,14 @@ impl PaintWindow {
                 if window.syncing_controls.get() {
                     return;
                 }
-                if window.state.borrow().is_transforming() {
-                    let _ = window
-                        .state
-                        .borrow_mut()
-                        .set_transform_scale((value / 100.0) as f32);
+                let params = window.state.borrow().transform_params();
+                if let Some((dx, dy, _scale, angle)) = params {
+                    let _ = window.state.borrow_mut().update_transform(
+                        dx,
+                        dy,
+                        (value / 100.0) as f32,
+                        angle,
+                    );
                     window.renderer.borrow_mut().invalidate_all();
                     window.request_render();
                 }
@@ -2875,8 +3001,12 @@ impl PaintWindow {
                 if window.syncing_controls.get() {
                     return;
                 }
-                if window.state.borrow().is_transforming() {
-                    let _ = window.state.borrow_mut().set_transform_angle(value as f32);
+                let params = window.state.borrow().transform_params();
+                if let Some((dx, dy, scale, _angle)) = params {
+                    let _ = window
+                        .state
+                        .borrow_mut()
+                        .update_transform(dx, dy, scale, value as f32);
                     window.renderer.borrow_mut().invalidate_all();
                     window.request_render();
                 }
@@ -3156,10 +3286,193 @@ impl PaintWindow {
         }
     }
 
-    fn update_selection_label(&self) {
-        let (text, has) = {
+    fn copy_selection_pressed(self: &Rc<Self>) {
+        match self.state.borrow_mut().copy_selection() {
+            Some(clipboard) => self.set_status(format!(
+                "Copied selection · {}×{} px.",
+                clipboard.width, clipboard.height
+            )),
+            None => self.set_status("No selection to copy."),
+        }
+    }
+
+    fn cut_selection_pressed(self: &Rc<Self>) {
+        let result = self.state.borrow_mut().cut_selection();
+        match result {
+            Ok(true) => {
+                self.renderer.borrow_mut().invalidate_all();
+                self.request_render();
+                self.update_history_buttons();
+                self.update_document_chrome();
+                self.schedule_draft();
+                self.update_selection_label();
+                self.set_status("Cut selection.");
+            }
+            Ok(false) => self.set_status("No selection to cut."),
+            Err(error) => self.set_status(format!("Cut failed: {error}")),
+        }
+    }
+
+    fn paste_selection_pressed(self: &Rc<Self>) {
+        let result = self.state.borrow_mut().paste_selection();
+        match result {
+            Ok(true) => {
+                self.renderer.borrow_mut().invalidate_all();
+                self.request_render();
+                self.sync_floating_controls();
+                self.set_status(
+                    "Pasted floating selection — drag with Move or adjust the transform, then Apply or Esc.",
+                );
+            }
+            Ok(false) => self.set_status("Nothing to paste."),
+            Err(error) => self.set_status(format!("Paste failed: {error}")),
+        }
+    }
+
+    fn duplicate_selection_pressed(self: &Rc<Self>) {
+        let result = self.state.borrow_mut().duplicate_selection();
+        match result {
+            Ok(true) => {
+                self.renderer.borrow_mut().invalidate_all();
+                self.request_render();
+                self.sync_floating_controls();
+                self.set_status(
+                    "Duplicated selection as a floating selection — drag with Move or adjust the transform, then Apply or Esc.",
+                );
+            }
+            Ok(false) => self.set_status("No selection to duplicate."),
+            Err(error) => self.set_status(format!("Duplicate failed: {error}")),
+        }
+    }
+
+    fn commit_floating_selection_pressed(self: &Rc<Self>) {
+        let result = self.state.borrow_mut().commit_floating_selection();
+        match result {
+            Ok(changed) => {
+                self.transform_drag.set(None);
+                self.renderer.borrow_mut().invalidate_all();
+                self.request_render();
+                self.update_history_buttons();
+                self.update_document_chrome();
+                self.sync_floating_controls();
+                if changed {
+                    self.schedule_draft();
+                    self.set_status("Floating selection committed as one undo step.");
+                } else {
+                    self.set_status("Floating selection had no changes.");
+                }
+            }
+            Err(error) => self.set_status(format!("Commit failed: {error}")),
+        }
+    }
+
+    fn cancel_floating_selection_pressed(self: &Rc<Self>) {
+        let result = self.state.borrow_mut().cancel_floating_selection();
+        self.transform_drag.set(None);
+        self.renderer.borrow_mut().invalidate_all();
+        self.request_render();
+        self.sync_floating_controls();
+        match result {
+            Ok(true) => self.set_status("Floating selection cancelled."),
+            Ok(false) => {}
+            Err(error) => self.set_status(format!("Cancel failed: {error}")),
+        }
+    }
+
+    fn auto_catch_at_widget(&self, x: f64, y: f64) {
+        let (doc_x, doc_y) = self.widget_to_doc(x, y);
+        let result = self.state.borrow_mut().auto_catch_selection(doc_x, doc_y);
+        match result {
+            Ok(true) => {
+                self.request_render();
+                self.update_selection_label();
+                self.set_status("Auto-catch selection set — painting and fills stay inside it.");
+            }
+            Ok(false) => {
+                self.request_render();
+                self.update_selection_label();
+                self.set_status("Auto-catch found no region at that point.");
+            }
+            Err(error) => self.set_status(format!("Auto-catch failed: {error}")),
+        }
+    }
+
+    fn handle_selection_click(&self, x: f64, y: f64, n_press: i32) {
+        let (doc_x, doc_y) = self.widget_to_doc(x, y);
+        let (tool, polygon, auto_catch) = {
             let state = self.state.borrow();
-            match (state.selection_shape(), state.selection_mask()) {
+            (
+                state.tool(),
+                state.lasso_mode() == LassoMode::Polygon,
+                self.auto_catch_check.is_active(),
+            )
+        };
+        if tool != Tool::SelectFreehand {
+            return;
+        }
+        if auto_catch {
+            self.auto_catch_at_widget(x, y);
+            return;
+        }
+        if !polygon {
+            return;
+        }
+        let closed = if n_press >= 2 {
+            self.state
+                .borrow_mut()
+                .polygon_lasso_double_click(doc_x, doc_y)
+        } else {
+            self.state
+                .borrow_mut()
+                .polygon_lasso_click(doc_x, doc_y, false)
+        };
+        self.request_render();
+        self.update_selection_label();
+        if closed {
+            self.set_status("Polygon selection set — painting and fills stay inside it.");
+        } else if self.state.borrow().is_drawing_polygon_lasso() {
+            let count = self.state.borrow().polygon_lasso_vertices().len();
+            self.set_status(format!(
+                "Polygon lasso · {count} vertices — click the first vertex or double-click to close; Esc cancels."
+            ));
+        }
+    }
+
+    fn sync_floating_controls(&self) {
+        let (floating, transforming, tool, params) = {
+            let state = self.state.borrow();
+            (
+                state.has_floating_selection(),
+                state.is_transforming(),
+                state.tool(),
+                state.transform_params(),
+            )
+        };
+        if tool == Tool::Move || tool == Tool::Transform {
+            self.sync_tool_options(tool);
+        }
+        if floating {
+            self.transform_apply_button.set_sensitive(true);
+            self.transform_cancel_button.set_sensitive(true);
+            if let Some((_dx, _dy, scale, angle)) = params {
+                let previous = self.syncing_controls.replace(true);
+                self.transform_scale.set_value(f64::from(scale) * 100.0);
+                self.transform_angle.set_value(f64::from(angle));
+                self.syncing_controls.set(previous);
+            }
+        } else if !transforming {
+            self.transform_apply_button.set_sensitive(false);
+            self.transform_cancel_button.set_sensitive(false);
+            self.reset_transform_controls();
+        }
+        self.update_selection_label();
+    }
+
+    fn update_selection_label(&self) {
+        let (text, has, floating) = {
+            let state = self.state.borrow();
+            let floating = state.has_floating_selection();
+            let (text, has) = match (state.selection_shape(), state.selection_mask()) {
                 (Some(shape), Some(mask)) => {
                     let kind = match shape {
                         SelectionShape::Rect { .. } => "Rect",
@@ -3168,9 +3481,13 @@ impl PaintWindow {
                     (format!("{kind} selection · {} px", mask.count()), true)
                 }
                 _ => ("No selection".to_owned(), false),
-            }
+            };
+            (text, has, floating)
         };
         self.selection_label.set_label(&text);
+        self.floating_label
+            .set_label(if floating { "Floating selection" } else { "" });
+        self.floating_label.set_visible(floating);
         for button in &self.selection_clear_buttons {
             button.set_sensitive(has);
         }
@@ -3631,20 +3948,22 @@ impl PaintWindow {
         self.syncing_controls.set(previous);
     }
 
-    fn options_page_for(tool: Tool) -> &'static str {
+    fn options_page_for(tool: Tool, has_floating_selection: bool) -> &'static str {
         match tool {
             Tool::Brush => "ink",
             Tool::Fill => "fill",
             Tool::Gradient => "gradient",
             Tool::SelectRect | Tool::SelectFreehand => "select",
             Tool::Transform => "transform",
+            Tool::Move if has_floating_selection => "transform",
             _ => "simple",
         }
     }
 
     fn sync_tool_options(&self, tool: Tool) {
+        let has_floating = self.state.borrow().has_floating_selection();
         self.options_stack
-            .set_visible_child_name(Self::options_page_for(tool));
+            .set_visible_child_name(Self::options_page_for(tool, has_floating));
     }
 
     fn wire_extra_buttons(
@@ -3795,6 +4114,31 @@ impl PaintWindow {
                 }
             });
             self.window.window().add_controller(motion);
+        }
+        // Click input for polygon lasso vertices and auto-catch.
+        {
+            let weak = Rc::downgrade(self);
+            let click = GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            click.connect_pressed(move |gesture, n_press, x, y| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if is_stylus_event(gesture) {
+                    return;
+                }
+                let tool = window.state.borrow().tool();
+                if tool != Tool::SelectFreehand {
+                    return;
+                }
+                let polygon = window.state.borrow().lasso_mode() == LassoMode::Polygon;
+                let auto_catch = window.auto_catch_check.is_active();
+                if polygon || auto_catch {
+                    window.canvas.grab_focus();
+                    window.handle_selection_click(x, y, n_press);
+                }
+            });
+            self.canvas.add_controller(click);
         }
         // Mouse/pointer drag: paint, erase or pan.
         {
@@ -3964,6 +4308,11 @@ impl PaintWindow {
                         Instant::now(),
                     );
                     window.stylus_stroke.set(started);
+                } else if tool == Tool::SelectFreehand
+                    && (window.state.borrow().lasso_mode() == LassoMode::Polygon
+                        || window.auto_catch_check.is_active())
+                {
+                    window.handle_selection_click(x, y, 1);
                 } else {
                     window.handle_touch_begin(x, y, pressure, Instant::now());
                 }
@@ -4241,6 +4590,25 @@ impl PaintWindow {
                             window.toggle_brush_mode();
                             return Propagation::Stop;
                         }
+                        gdk::Key::Return | gdk::Key::KP_Enter => {
+                            if window.state.borrow().is_drawing_polygon_lasso() {
+                                let closed = window.state.borrow_mut().polygon_lasso_enter();
+                                window.request_render();
+                                window.update_selection_label();
+                                if closed {
+                                    window.set_status(
+                                        "Polygon selection set — painting and fills stay inside it.",
+                                    );
+                                } else {
+                                    window.set_status("Polygon lasso needs at least three vertices.");
+                                }
+                                return Propagation::Stop;
+                            }
+                            if window.state.borrow().has_floating_selection() {
+                                window.commit_floating_selection_pressed();
+                                return Propagation::Stop;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4250,11 +4618,20 @@ impl PaintWindow {
                 if window.state.borrow().is_stroking() {
                     window.cancel_active_stroke();
                     Propagation::Stop
+                } else if window.state.borrow().is_drawing_polygon_lasso() {
+                    if window.state.borrow_mut().polygon_lasso_escape() {
+                        window.request_render();
+                        window.set_status("Polygon lasso cancelled.");
+                    }
+                    Propagation::Stop
                 } else if window.selection_drag.borrow_mut().take().is_some() {
                     window.request_render();
                     Propagation::Stop
                 } else if window.gradient_drag.take().is_some() {
                     window.request_render();
+                    Propagation::Stop
+                } else if window.state.borrow().has_floating_selection() {
+                    window.cancel_floating_selection_pressed();
                     Propagation::Stop
                 } else if window.state.borrow().is_transforming() {
                     window.cancel_transform_pressed();
@@ -4321,6 +4698,7 @@ impl PaintWindow {
             ),
             ("tool-gradient", Box::new(|w| w.set_tool(Tool::Gradient))),
             ("tool-transform", Box::new(|w| w.set_tool(Tool::Transform))),
+            ("tool-move", Box::new(|w| w.set_tool(Tool::Move))),
             ("tool-pan", Box::new(|w| w.set_tool(Tool::Pan))),
             ("zoom-in", Box::new(|w| w.zoom_by(ZOOM_STEP))),
             ("zoom-out", Box::new(|w| w.zoom_by(1.0 / ZOOM_STEP))),
@@ -4333,6 +4711,21 @@ impl PaintWindow {
             ("effects-apply", Box::new(|w| w.apply_effects_pressed())),
             ("effects-cancel", Box::new(|w| w.cancel_effects_preview())),
             ("selection-clear", Box::new(|w| w.clear_selection_pressed())),
+            ("selection-copy", Box::new(|w| w.copy_selection_pressed())),
+            ("selection-cut", Box::new(|w| w.cut_selection_pressed())),
+            ("selection-paste", Box::new(|w| w.paste_selection_pressed())),
+            (
+                "selection-duplicate",
+                Box::new(|w| w.duplicate_selection_pressed()),
+            ),
+            (
+                "floating-commit",
+                Box::new(|w| w.commit_floating_selection_pressed()),
+            ),
+            (
+                "floating-cancel",
+                Box::new(|w| w.cancel_floating_selection_pressed()),
+            ),
             ("transform-apply", Box::new(|w| w.apply_transform_pressed())),
             (
                 "transform-cancel",
@@ -4367,7 +4760,14 @@ impl PaintWindow {
             ("win.tool-select-freehand", vec!["l"]),
             ("win.tool-gradient", vec!["g"]),
             ("win.tool-transform", vec!["t"]),
+            ("win.tool-move", vec!["v"]),
             ("win.tool-pan", vec!["h"]),
+            ("win.selection-copy", vec!["<Control>c"]),
+            ("win.selection-cut", vec!["<Control>x"]),
+            ("win.selection-paste", vec!["<Control>v"]),
+            ("win.selection-duplicate", vec!["<Control>d"]),
+            ("win.floating-commit", vec!["Return", "KP_Enter"]),
+            ("win.floating-cancel", vec!["Escape"]),
             ("win.zoom-in", vec!["plus", "equal"]),
             ("win.zoom-out", vec!["minus"]),
             ("win.fit", vec!["0"]),
@@ -4702,8 +5102,9 @@ impl PaintWindow {
             self.cancel_active_stroke();
         }
         let was_transforming = self.state.borrow().is_transforming();
+        let was_floating = self.state.borrow().has_floating_selection();
         self.state.borrow_mut().set_tool(tool);
-        if was_transforming && tool != Tool::Transform {
+        if was_transforming && !was_floating && tool != Tool::Transform {
             self.renderer.borrow_mut().invalidate_all();
             self.request_render();
             self.transform_apply_button.set_sensitive(false);
@@ -4713,6 +5114,7 @@ impl PaintWindow {
             self.tool_rail.select(tool.id());
         }
         self.sync_tool_options(tool);
+        self.sync_floating_controls();
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
         self.sync_cursor_mode();
         self.sync_cursor_mode();
@@ -4738,6 +5140,9 @@ impl PaintWindow {
             }
             Tool::Gradient => "Gradient — drag start to end; choose Linear or Radial.",
             Tool::Transform => "Transform — drag to move; set Scale/Rotate; then Apply or Cancel.",
+            Tool::Move => {
+                "Move — drag the layer; with a floating selection, drag it and Apply or Cancel."
+            }
             Tool::Pan => "Pan — drag to move the canvas; scroll to zoom.",
         };
         self.set_status(hint);
@@ -4780,6 +5185,7 @@ impl PaintWindow {
             tolerance,
             reference,
             gradient_mode,
+            lasso_mode,
             tool,
             effects,
         ) = {
@@ -4798,6 +5204,7 @@ impl PaintWindow {
                 f64::from(state.fill_tolerance()) / 255.0 * 100.0,
                 state.fill_reference(),
                 state.gradient_mode(),
+                state.lasso_mode(),
                 state.tool(),
                 state.image_effects(),
             )
@@ -4829,6 +5236,10 @@ impl PaintWindow {
             .set_active(matches!(gradient_mode, GradientMode::Linear));
         self.gradient_radial
             .set_active(matches!(gradient_mode, GradientMode::Radial));
+        self.lasso_freehand
+            .set_active(matches!(lasso_mode, LassoMode::Freehand));
+        self.lasso_polygon
+            .set_active(matches!(lasso_mode, LassoMode::Polygon));
         self.sync_tool_options(tool);
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
         self.sync_cursor_mode();
@@ -5727,6 +6138,9 @@ impl PaintWindow {
                 self.apply_stroke_update(&update, input_at);
                 self.update_history_buttons();
                 self.update_document_chrome();
+                if self.state.borrow().has_floating_selection() {
+                    self.sync_floating_controls();
+                }
                 if self.state.borrow().is_dirty() {
                     self.schedule_draft();
                 }
@@ -5787,6 +6201,12 @@ impl PaintWindow {
                 self.pick_color_at_widget(x, y);
             }
             Tool::SelectRect | Tool::SelectFreehand => {
+                let skip_drag = tool == Tool::SelectFreehand
+                    && (self.state.borrow().lasso_mode() == LassoMode::Polygon
+                        || self.auto_catch_check.is_active());
+                if skip_drag {
+                    return;
+                }
                 let (dx, dy) = self.widget_to_doc(x, y);
                 let freehand = tool == Tool::SelectFreehand;
                 *self.selection_drag.borrow_mut() = Some(SelectionDrag {
@@ -5827,6 +6247,18 @@ impl PaintWindow {
                 self.set_status(
                     "Transform preview — drag to move, set Scale/Rotate, then Apply or Cancel.",
                 );
+            }
+            Tool::Move => {
+                let started = self.begin_stroke(x, y, pressure, input_at);
+                self.mouse_stroke.set(started);
+                if started {
+                    let floating = self.state.borrow().has_floating_selection();
+                    self.set_status(if floating {
+                        "Move — dragging floating selection; Apply to commit or Esc to cancel."
+                    } else {
+                        "Move — dragging layer pixels."
+                    });
+                }
             }
             Tool::Pan => {}
         }
@@ -6016,6 +6448,7 @@ impl PaintWindow {
     }
 
     fn apply_transform_pressed(self: &Rc<Self>) {
+        let was_floating = self.state.borrow().has_floating_selection();
         let result = self.state.borrow_mut().apply_transform();
         match result {
             Ok(changed) => {
@@ -6027,11 +6460,20 @@ impl PaintWindow {
                 self.request_render();
                 self.update_history_buttons();
                 self.update_document_chrome();
+                self.sync_floating_controls();
                 if changed {
                     self.schedule_draft();
-                    self.set_status("Transform applied as one undo step.");
+                    self.set_status(if was_floating {
+                        "Floating selection committed as one undo step."
+                    } else {
+                        "Transform applied as one undo step."
+                    });
                 } else {
-                    self.set_status("Transform cancelled (no change).");
+                    self.set_status(if was_floating {
+                        "Floating selection had no changes."
+                    } else {
+                        "Transform cancelled (no change)."
+                    });
                 }
             }
             Err(error) => self.set_status(format!("Transform failed: {error}")),
@@ -6039,6 +6481,7 @@ impl PaintWindow {
     }
 
     fn cancel_transform_pressed(self: &Rc<Self>) {
+        let was_floating = self.state.borrow().has_floating_selection();
         let result = self.state.borrow_mut().cancel_transform();
         self.transform_drag.set(None);
         self.reset_transform_controls();
@@ -6046,8 +6489,13 @@ impl PaintWindow {
         self.transform_cancel_button.set_sensitive(false);
         self.renderer.borrow_mut().invalidate_all();
         self.request_render();
+        self.sync_floating_controls();
         match result {
-            Ok(true) => self.set_status("Transform cancelled."),
+            Ok(true) => self.set_status(if was_floating {
+                "Floating selection cancelled."
+            } else {
+                "Transform cancelled."
+            }),
             Ok(false) => {}
             Err(error) => self.set_status(format!("Transform cancel failed: {error}")),
         }
@@ -6440,8 +6888,33 @@ impl PaintWindow {
             }
             cr.restore().ok();
         }
+        // In-progress polygon lasso vertices and rubber-band segment.
+        if state.is_drawing_polygon_lasso() {
+            let vertices = state.polygon_lasso_vertices();
+            if !vertices.is_empty() {
+                let mut points: Vec<(f64, f64)> = vertices
+                    .iter()
+                    .map(|&(x, y)| to_screen(f64::from(x), f64::from(y)))
+                    .collect();
+                if self.pointer_inside.get() {
+                    let (px, py) = self.last_pointer.get();
+                    let (dx, dy) = view.screen_to_doc(px, py);
+                    points.push(to_screen(dx, dy));
+                }
+                paint_dashed_path(cr, &points, false);
+                cr.save().ok();
+                cr.set_source_rgb(0.95, 0.95, 0.95);
+                for &(sx, sy) in &points[..vertices.len()] {
+                    cr.arc(sx, sy, 3.0, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
+                cr.restore().ok();
+            }
+        }
         // Transform preview outline around the active layer's canvas bounds.
-        if let Some((dx, dy, scale, angle)) = state.transform_params() {
+        if !state.has_floating_selection()
+            && let Some((dx, dy, scale, angle)) = state.transform_params()
+        {
             let doc_w = f64::from(document.width());
             let doc_h = f64::from(document.height());
             let cx = doc_w / 2.0;
