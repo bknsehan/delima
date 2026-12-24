@@ -115,6 +115,38 @@ fn hovered_link_bounds(
     Some((metrics.column_x(start), metrics.column_x(end)))
 }
 
+/// Pixel-snapped horizontal edges of columns `start..end`.
+///
+/// Both edges come from the same fractional grid, so adjacent cells share an
+/// exact boundary instead of blending separately against the backdrop.
+fn column_edges(metrics: &Metrics, start: usize, end: usize) -> (f64, f64) {
+    (
+        (start as f64 * metrics.cell_width).round(),
+        (end as f64 * metrics.cell_width).round(),
+    )
+}
+
+/// Pixel-snapped vertical edges of rows `start..end`.
+fn row_edges(metrics: &Metrics, start: usize, end: usize) -> (f64, f64) {
+    (
+        (start as f64 * metrics.cell_height).round(),
+        (end as f64 * metrics.cell_height).round(),
+    )
+}
+
+/// Cell-aligned rectangle `(x, y, width, height)` with shared snapped edges.
+fn cell_rect(
+    metrics: &Metrics,
+    column: usize,
+    columns: usize,
+    row: usize,
+    rows: usize,
+) -> (f64, f64, f64, f64) {
+    let (x0, x1) = column_edges(metrics, column, column + columns);
+    let (y0, y1) = row_edges(metrics, row, row + rows);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
 fn layout_for(context: &pango::Context, font: &pango::FontDescription) -> pango::Layout {
     let layout = pango::Layout::new(context);
     layout.set_font_description(Some(font));
@@ -391,26 +423,32 @@ impl Renderer {
     fn paint_backgrounds(&self, cr: &cairo::Context, frame: &Frame<'_>) {
         let palette = frame.palette;
         let metrics = &self.metrics;
+        // Fractional advances keep glyphs aligned, but blending each edge
+        // separately lets the backdrop bleed through adjoining opaque cells.
+        cr.save().ok();
+        cr.set_antialias(cairo::Antialias::None);
         for cell in frame.cells.iter().take(frame.columns * frame.rows) {
             if cell.background == palette.background {
                 continue;
             }
             let (r, g, b) = cell.background.components();
             cr.set_source_rgba(r, g, b, 1.0);
-            cr.rectangle(
-                metrics.column_x(cell.column),
-                metrics.row_y(cell.row),
-                metrics.cell_width,
-                metrics.cell_height,
-            );
+            let (x, y, width, height) = cell_rect(metrics, cell.column, 1, cell.row, 1);
+            cr.rectangle(x, y, width, height);
             cr.fill().ok();
         }
+        cr.restore().ok();
     }
 
     fn paint_search(&self, cr: &cairo::Context, frame: &Frame<'_>) {
         let palette = frame.palette;
         let metrics = &self.metrics;
+        cr.save().ok();
+        cr.set_antialias(cairo::Antialias::None);
         for (index, highlight) in frame.search.iter().enumerate() {
+            if highlight.end <= highlight.start {
+                continue;
+            }
             let fill = if frame.search_current == Some(index) {
                 palette.search_current_background
             } else {
@@ -418,14 +456,17 @@ impl Renderer {
             };
             let (r, g, b) = fill.components();
             cr.set_source_rgba(r, g, b, 0.75);
-            cr.rectangle(
-                metrics.column_x(highlight.start),
-                metrics.row_y(highlight.row),
-                metrics.cell_width * (highlight.end - highlight.start) as f64,
-                metrics.cell_height,
+            let (x, y, width, height) = cell_rect(
+                metrics,
+                highlight.start,
+                highlight.end - highlight.start,
+                highlight.row,
+                1,
             );
+            cr.rectangle(x, y, width, height);
             cr.fill().ok();
         }
+        cr.restore().ok();
     }
 
     /// Paints underline and strikethrough runs for one row.
@@ -559,10 +600,7 @@ impl Renderer {
         use alacritty_terminal::vte::ansi::CursorShape;
 
         let metrics = &self.metrics;
-        let x = metrics.column_x(cursor.column);
-        let y = metrics.row_y(cursor.row);
-        let width = metrics.cell_width;
-        let height = metrics.cell_height;
+        let (x, y, width, height) = cell_rect(metrics, cursor.column, 1, cursor.row, 1);
         let (r, g, b) = palette.cursor.components();
         // An unfocused pane dims its caret instead of hiding it, so the user
         // still sees where typing would land after a click. A focused pane
@@ -572,6 +610,8 @@ impl Renderer {
         } else {
             0.45
         };
+        cr.save().ok();
+        cr.set_antialias(cairo::Antialias::None);
         cr.set_source_rgba(r, g, b, alpha);
 
         match cursor.shape {
@@ -598,6 +638,7 @@ impl Renderer {
                 cr.fill().ok();
             }
         }
+        cr.restore().ok();
     }
 }
 
@@ -1013,6 +1054,280 @@ mod tests {
                     && color == "#ffff00000000"),
             "foreground attributes were not byte-indexed: {colors:?}"
         );
+    }
+
+    fn test_palette() -> Palette {
+        Palette::for_theme(
+            true,
+            tupai::AccentColor::OCEAN,
+            false,
+            tupai::SurfaceMode::Solid,
+            100,
+        )
+    }
+
+    fn white_block(columns: usize, rows: usize) -> Vec<RenderCell> {
+        let white = Rgb::new(255, 255, 255);
+        (0..columns * rows)
+            .map(|i| RenderCell {
+                column: i % columns,
+                row: i / columns,
+                background: white,
+                ..cell(' ', white, false)
+            })
+            .collect()
+    }
+
+    /// Renders a block of opaque white cells and counts non-saturated pixels
+    /// inside the block's pixel-snapped bounding rectangle.
+    fn unsaturated_block_pixels(
+        renderer: &mut Renderer,
+        columns: usize,
+        rows: usize,
+    ) -> (usize, usize) {
+        let palette = test_palette();
+        let cells = white_block(columns, rows);
+        let inner_w = (columns as f64 * renderer.metrics.cell_width).round() as i32;
+        let inner_h = (rows as f64 * renderer.metrics.cell_height).round() as i32;
+        let mut surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, inner_w + 4, inner_h + 4).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_operator(cairo::Operator::Source);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            cr.paint().ok();
+            cr.set_operator(cairo::Operator::Over);
+            cr.set_antialias(cairo::Antialias::Best);
+            let frame = Frame {
+                palette: &palette,
+                cells: &cells,
+                columns,
+                rows,
+                cursor: None,
+                smear: None,
+                search: &[],
+                search_current: None,
+                focused: false,
+                cursor_alpha: 1.0,
+                hovered_link: None,
+            };
+            renderer.paint_backgrounds(&cr, &frame);
+            assert_eq!(
+                cr.antialias(),
+                cairo::Antialias::Best,
+                "paint_backgrounds changed the antialias mode"
+            );
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let mut bad = 0;
+        let mut total = 0;
+        for y in 0..inner_h {
+            for x in 0..inner_w {
+                total += 1;
+                let index = y as usize * stride + x as usize * 4;
+                if data[index] != 255
+                    || data[index + 1] != 255
+                    || data[index + 2] != 255
+                    || data[index + 3] != 255
+                {
+                    bad += 1;
+                }
+            }
+        }
+        (bad, total)
+    }
+
+    #[test]
+    fn fractional_cell_backgrounds_leave_no_seams() {
+        let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 4).unwrap();
+        let probe_cr = cairo::Context::new(&probe).unwrap();
+        let context = pangocairo::functions::create_context(&probe_cr);
+        for cell_width in [8.3, 9.6, 10.0, 11.7] {
+            for cell_height in [20.5, 21.0] {
+                let mut renderer = Renderer::new(&context, "Monospace", 14.0);
+                renderer.metrics.cell_width = cell_width;
+                renderer.metrics.cell_height = cell_height;
+                let (bad, total) = unsaturated_block_pixels(&mut renderer, 12, 2);
+                assert_eq!(
+                    bad, 0,
+                    "cell {cell_width}x{cell_height}: {bad}/{total} seam pixels"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measured_font_sizes_leave_no_seams() {
+        let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 4).unwrap();
+        let probe_cr = cairo::Context::new(&probe).unwrap();
+        let context = pangocairo::functions::create_context(&probe_cr);
+        // GTK's widget context does not round glyph positions; keeping the
+        // advance fractional is what exposes the seam at 18 and 23 pt.
+        context.set_round_glyph_positions(false);
+        for size in [18.0, 20.0, 23.0] {
+            let mut renderer = Renderer::new(&context, crate::config::DEFAULT_FONT_FAMILY, size);
+            let cell_width = renderer.metrics.cell_width;
+            let cell_height = renderer.metrics.cell_height;
+            println!("{size}pt: cell_width={cell_width}, cell_height={cell_height}");
+            let (bad, total) = unsaturated_block_pixels(&mut renderer, 12, 2);
+            assert_eq!(
+                bad, 0,
+                "{size}pt cell {cell_width}x{cell_height}: {bad}/{total} seam pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn background_equal_to_palette_is_skipped() {
+        let palette = test_palette();
+        let (columns, rows) = (8usize, 2usize);
+        let cells: Vec<_> = (0..columns * rows)
+            .map(|i| RenderCell {
+                column: i % columns,
+                row: i / columns,
+                background: palette.background,
+                ..cell(' ', palette.background, false)
+            })
+            .collect();
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 50).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_operator(cairo::Operator::Source);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            cr.paint().ok();
+            let context = pangocairo::functions::create_context(&cr);
+            let renderer = Renderer::new(&context, "Monospace", 14.0);
+            let frame = Frame {
+                palette: &palette,
+                cells: &cells,
+                columns,
+                rows,
+                cursor: None,
+                smear: None,
+                search: &[],
+                search_current: None,
+                focused: false,
+                cursor_alpha: 1.0,
+                hovered_link: None,
+            };
+            renderer.paint_backgrounds(&cr, &frame);
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let painted = (0..50).any(|y| {
+            (0..120).any(|x| {
+                let index = y * stride + x * 4;
+                data[index..index + 4].iter().any(|byte| *byte != 0)
+            })
+        });
+        assert!(!painted, "palette-background cells were painted");
+    }
+
+    #[test]
+    fn search_highlights_leave_no_seams_and_restore_antialias() {
+        let palette = test_palette();
+        let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 4).unwrap();
+        let probe_cr = cairo::Context::new(&probe).unwrap();
+        let context = pangocairo::functions::create_context(&probe_cr);
+        let mut renderer = Renderer::new(&context, "Monospace", 14.0);
+        renderer.metrics.cell_width = 9.6;
+        renderer.metrics.cell_height = 20.5;
+        let search = [
+            Match {
+                row: 0,
+                start: 0,
+                end: 4,
+            },
+            Match {
+                row: 0,
+                start: 4,
+                end: 8,
+            },
+        ];
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 90, 50).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_operator(cairo::Operator::Source);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            cr.paint().ok();
+            cr.set_operator(cairo::Operator::Over);
+            cr.set_antialias(cairo::Antialias::Best);
+            let frame = Frame {
+                palette: &palette,
+                cells: &[],
+                columns: 8,
+                rows: 2,
+                cursor: None,
+                smear: None,
+                search: &search,
+                search_current: None,
+                focused: false,
+                cursor_alpha: 1.0,
+                hovered_link: None,
+            };
+            renderer.paint_search(&cr, &frame);
+            assert_eq!(
+                cr.antialias(),
+                cairo::Antialias::Best,
+                "paint_search changed the antialias mode"
+            );
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let inner_w = (8.0 * 9.6f64).round() as usize;
+        let reference = [data[0], data[1], data[2], data[3]];
+        assert!(reference[3] > 0, "search highlight painted nothing");
+        for y in 0..21usize {
+            for x in 0..inner_w {
+                let index = y * stride + x * 4;
+                assert_eq!(
+                    &data[index..index + 4],
+                    &reference,
+                    "search seam at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paint_cursor_restores_antialias() {
+        let palette = test_palette();
+        let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 4).unwrap();
+        let probe_cr = cairo::Context::new(&probe).unwrap();
+        let context = pangocairo::functions::create_context(&probe_cr);
+        let mut renderer = Renderer::new(&context, "Monospace", 14.0);
+        renderer.metrics.cell_width = 9.6;
+        renderer.metrics.cell_height = 20.5;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 30).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_antialias(cairo::Antialias::Best);
+        renderer.paint_cursor(
+            &cr,
+            &palette,
+            CursorInfo {
+                column: 1,
+                row: 0,
+                shape: alacritty_terminal::vte::ansi::CursorShape::Block,
+            },
+            true,
+            1.0,
+        );
+        assert_eq!(
+            cr.antialias(),
+            cairo::Antialias::Best,
+            "paint_cursor changed the antialias mode"
+        );
+    }
+
+    #[test]
+    fn glyph_ink_is_unchanged() {
+        // Measured on v1.2.0 before snapping cell rectangles; glyph painting
+        // must not move by a pixel.
+        assert_eq!(render_ink(&text_cells("Hello, world!"), 13, 1), 298);
     }
 
     #[test]
