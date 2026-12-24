@@ -8,6 +8,10 @@
 //! The keymapper consumes keyboard/mouse/pen input only while a true Waydroid
 //! window is focused. Bound inputs become real `wl_touch` events on distinct
 //! reserved touch slots aimed at that window.
+//!
+//! `auto_click_if` rules sample no faster than
+//! [`MIN_AUTO_CLICK_INTERVAL_MS`]: an omitted `interval_ms`, an explicit `0`,
+//! or any value below the floor is clamped at sampling time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -38,8 +42,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Minimum AutoClickIf sampling interval.
 ///
 /// A rule that samples at the render tick rate forces a full output readback
-/// on every frame. Configurations that omit `interval_ms` (and explicit `0`
-/// values) use this floor instead of sampling continuously.
+/// on every frame. Configurations that omit `interval_ms`, set an explicit
+/// `0`, or request a shorter non-zero interval are clamped to this floor at
+/// sampling time instead of sampling faster.
 pub const MIN_AUTO_CLICK_INTERVAL_MS: u32 = 100;
 
 /// Normalized screen point `(x, y)` in `0.0..=1.0`.
@@ -225,7 +230,8 @@ pub enum KeymapControl {
         priority: i32,
         /// Minimum milliseconds between two taps.
         cooldown_ms: u32,
-        /// Sampling interval in milliseconds.
+        /// Sampling interval in milliseconds, clamped at sampling time to at
+        /// least [`MIN_AUTO_CLICK_INTERVAL_MS`].
         interval_ms: u32,
         /// Whether the rule is active.
         enabled: bool,
@@ -1156,6 +1162,11 @@ impl Default for KeymapperConfig {
 
 impl KeymapperConfig {
     /// Parses the `waydroid-keymapper.conf` format.
+    ///
+    /// A `control.<id>.interval_ms` value on an `auto_click_if` rule is
+    /// preserved as written, but sampling never runs faster than
+    /// [`MIN_AUTO_CLICK_INTERVAL_MS`]: omitted, zero and shorter values are
+    /// clamped at sampling time.
     ///
     /// # Errors
     ///
@@ -3067,6 +3078,7 @@ impl Keymapper {
         profile: &KeymapProfile,
         now: Instant,
     ) -> Vec<(String, NormPoint)> {
+        self.prune_auto_click_state(profile);
         let mut due = Vec::new();
         for rule in profile.active_auto_clicks() {
             let KeymapControl::AutoClickIf {
@@ -3081,13 +3093,10 @@ impl Keymapper {
             else {
                 continue;
             };
-            // Explicit non-zero values are honoured; only an unset/zero
-            // interval is floored, so old configs cannot sample every tick.
-            let interval_ms = if *interval_ms == 0 {
-                MIN_AUTO_CLICK_INTERVAL_MS
-            } else {
-                *interval_ms
-            };
+            // Explicit non-zero values are honoured above the floor; an
+            // unset/zero value or any faster interval is clamped so a config
+            // cannot force a full output readback on every tick.
+            let interval_ms = (*interval_ms).max(MIN_AUTO_CLICK_INTERVAL_MS);
             let ready = self.auto_click_last_sample.get(id).is_none_or(|last| {
                 now.saturating_duration_since(*last)
                     >= Duration::from_millis(u64::from(interval_ms))
@@ -3113,6 +3122,7 @@ impl Keymapper {
         samples: &BTreeMap<String, [u8; 3]>,
         now: Instant,
     ) -> Vec<TouchAction> {
+        self.prune_auto_click_state(profile);
         for rule in profile.active_auto_clicks() {
             let KeymapControl::AutoClickIf {
                 id,
@@ -3164,7 +3174,31 @@ impl Keymapper {
         self.evaluate_auto_clicks(profile, samples, now)
     }
 
+    /// Drops cached sampling and cooldown timestamps for AutoClickIf rules
+    /// that are no longer present in `profile`.
+    ///
+    /// Called before each sampling/evaluation pass so a rule removed and
+    /// later re-added cannot inherit a stale cooldown or sampling timestamp,
+    /// and the maps stay bounded by the active profile's rule count.
+    fn prune_auto_click_state(&mut self, profile: &KeymapProfile) {
+        let live: BTreeSet<&str> = profile
+            .controls
+            .iter()
+            .filter(|control| matches!(control, KeymapControl::AutoClickIf { .. }))
+            .map(KeymapControl::id)
+            .collect();
+        self.auto_click_last_sample
+            .retain(|id, _| live.contains(id.as_str()));
+        self.auto_click_last_fired
+            .retain(|id, _| live.contains(id.as_str()));
+    }
+
     /// Releases every active keymapper touch and clears all held state.
+    ///
+    /// Also clears the AutoClickIf sampling/cooldown timestamps: config
+    /// reloads release through here before the new profile's rules run, so a
+    /// removed rule cannot leave an unbounded entry or give a re-added id a
+    /// stale cooldown.
     pub fn release_all(&mut self) -> Vec<TouchAction> {
         let mut slots = BTreeSet::new();
         slots.extend(self.active_taps.keys().copied());
@@ -3196,6 +3230,8 @@ impl Keymapper {
         self.mouse_point = None;
         self.pen_active = false;
         self.pen_point = None;
+        self.auto_click_last_fired.clear();
+        self.auto_click_last_sample.clear();
         actions
     }
 }
@@ -3789,6 +3825,79 @@ control.auto1.color = #FF0000
                 )
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn auto_click_explicit_interval_below_floor_is_clamped() {
+        let mut profile = KeymapProfile::named("default");
+        profile.controls.push(KeymapControl::auto_click_if(
+            "fast",
+            (0.5, 0.5),
+            (0.1, 0.1, 0.02, 0.02),
+            [255, 0, 0],
+            0,
+            0,
+            0,
+            50,
+            true,
+            "fast",
+        ));
+        let now = Instant::now();
+        let mut keymapper = Keymapper::new();
+        assert_eq!(keymapper.auto_click_rules_due(&profile, now).len(), 1);
+        assert!(
+            keymapper
+                .auto_click_rules_due(&profile, now + Duration::from_millis(99))
+                .is_empty(),
+            "a 50 ms interval is clamped to the 100 ms floor"
+        );
+        assert_eq!(
+            keymapper
+                .auto_click_rules_due(&profile, now + Duration::from_millis(100))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn auto_click_state_prunes_removed_rules_and_release_all_clears_timestamps() {
+        let profile = auto_profile();
+        let now = Instant::now();
+        let mut samples = BTreeMap::new();
+        samples.insert("low".to_string(), [255, 0, 0]);
+        samples.insert("high".to_string(), [255, 0, 0]);
+        let mut k = Keymapper::new();
+        assert_eq!(k.auto_click_rules_due(&profile, now).len(), 2);
+        assert!(!k.evaluate_auto_clicks(&profile, &samples, now).is_empty());
+        assert!(k.auto_click_last_fired.contains_key("high"));
+
+        // A profile that dropped "high" prunes both maps on the next pass.
+        let mut narrowed = KeymapProfile::named("default");
+        narrowed
+            .controls
+            .push(profile.control("low").expect("low rule").clone());
+        let _ = k.auto_click_rules_due(&narrowed, now + Duration::from_millis(10));
+        assert!(!k.auto_click_last_sample.contains_key("high"));
+        assert!(!k.auto_click_last_fired.contains_key("high"));
+
+        // Re-adding the same id cannot inherit the old sample or cooldown.
+        let due = k.auto_click_rules_due(&profile, now + Duration::from_millis(10));
+        assert!(due.iter().any(|(id, _)| id == "high"));
+        assert!(
+            !k.evaluate_auto_clicks(&profile, &samples, now + Duration::from_millis(10))
+                .is_empty(),
+            "the re-added rule's cooldown did not survive the prune"
+        );
+
+        // `release_all` (the config-reload path) drops every timestamp.
+        let _ = k.release_all();
+        assert!(k.auto_click_last_sample.is_empty());
+        assert!(k.auto_click_last_fired.is_empty());
+        assert!(
+            !k.evaluate_auto_clicks(&profile, &samples, now + Duration::from_millis(10))
+                .is_empty(),
+            "release_all clears the cooldown of rules still in the profile"
         );
     }
 

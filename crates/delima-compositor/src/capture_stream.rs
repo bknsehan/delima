@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
 use tracing::{info, warn};
 
@@ -664,6 +665,10 @@ pub struct CaptureServer {
     pending: Vec<PendingClient>,
     streams: Vec<StreamClient>,
     wakeup_armed: Rc<Cell<bool>>,
+    /// Set by the calloop listener watch when a connection may be waiting.
+    listener_ready: bool,
+    /// Whether a calloop fd watch drives acceptance instead of a `poll(2)`.
+    watch_driven: bool,
 }
 
 impl Default for CaptureServer {
@@ -674,6 +679,8 @@ impl Default for CaptureServer {
             pending: Vec::new(),
             streams: Vec::new(),
             wakeup_armed: Rc::new(Cell::new(false)),
+            listener_ready: false,
+            watch_driven: false,
         }
     }
 }
@@ -712,9 +719,24 @@ impl CaptureServer {
         self.listener = None;
         self.pending.clear();
         self.streams.clear();
+        self.listener_ready = false;
+        self.watch_driven = false;
         if let Some(path) = self.path.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Records that the calloop fd watch observed the listener readable.
+    pub(crate) fn note_listener_readable(&mut self) {
+        self.listener_ready = true;
+    }
+
+    /// Routes acceptance through the calloop fd watch instead of `poll(2)`.
+    ///
+    /// Until this is called the server probes readiness itself, so backends
+    /// or tests without a listener watch keep accepting promptly.
+    pub(crate) fn drive_accept_from_watch(&mut self) {
+        self.watch_driven = true;
     }
 
     pub(crate) fn has_streams(&self) -> bool {
@@ -756,8 +778,22 @@ impl CaptureServer {
     /// While `locked` is true, `LIST` remains available but `STREAM` requests
     /// are refused: capture is blocked for the duration of the lock.
     pub(crate) fn poll_requests(&mut self, monitors: &[MonitorRecord], locked: bool) {
+        // Idle ticks must not call `accept(2)`: the calloop watch already
+        // wakes the loop when a connection arrives, and without a watch a
+        // zero-timeout `poll(2)` is one readiness probe instead of a failing
+        // accept. Pending clients are still drained on every tick.
+        let accept_ready = match self.listener.as_ref() {
+            None => false,
+            Some(listener) => {
+                if self.watch_driven {
+                    std::mem::take(&mut self.listener_ready)
+                } else {
+                    listener_readable(listener)
+                }
+            }
+        };
         let mut accepted = Vec::new();
-        if let Some(listener) = self.listener.as_ref() {
+        if accept_ready && let Some(listener) = self.listener.as_ref() {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -800,6 +836,23 @@ impl CaptureServer {
     #[must_use]
     pub(crate) fn active_streams(&self) -> usize {
         self.streams.len()
+    }
+}
+
+/// Whether the non-blocking listener has a connection waiting.
+///
+/// A zero-timeout `poll(2)` avoids the failing `accept(2)` syscall on every
+/// idle tick for servers that have no calloop watch feeding them. A poll
+/// error falls back to `accept`, which is non-blocking.
+fn listener_readable(listener: &UnixListener) -> bool {
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(ready) => ready > 0 && fds[0].revents().intersects(PollFlags::IN),
+        Err(_) => true,
     }
 }
 
@@ -1318,6 +1371,41 @@ mod tests {
         assert_eq!(try_enqueue(&sender, vec![3]), EnqueueOutcome::Dropped);
         drop(receiver);
         assert_eq!(try_enqueue(&sender, vec![4]), EnqueueOutcome::Disconnected);
+    }
+
+    #[test]
+    fn watch_driven_accept_skips_idle_ticks_until_the_watch_reports_ready() {
+        let path = std::env::temp_dir().join(format!(
+            "delima-capture-watch-test-{}-{:?}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let monitors = vec![monitor("DP-1", true, 0, 0, 1920, 1080, 60_000, 1000)];
+        let mut server = CaptureServer::default();
+        server.bind(&path).expect("bind temp capture socket");
+        server.drive_accept_from_watch();
+
+        let client = UnixStream::connect(&path).expect("connect");
+        server.poll_requests(&monitors, false);
+        assert!(
+            server.pending.is_empty(),
+            "a watch-driven idle tick must not accept before the watch fires"
+        );
+
+        server.note_listener_readable();
+        server.poll_requests(&monitors, false);
+        assert_eq!(
+            server.pending.len(),
+            1,
+            "the watch wakeup lets the next tick accept the connection"
+        );
+        assert!(!server.listener_ready, "readiness is consumed by the tick");
+
+        drop(client);
+        server.shutdown();
     }
 
     #[test]

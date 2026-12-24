@@ -896,17 +896,21 @@ pub fn run(config: Config, resolved: Resolved) -> Result<(), Box<dyn std::error:
         Ok(()) => {
             info!(path = %capture_path.display(), "capture stream socket bound");
             if let Some(fd) = state.capture_stream_fd() {
-                if let Err(error) = event_loop.handle().insert_source(
+                match event_loop.handle().insert_source(
                     smithay::reexports::calloop::generic::Generic::new(
                         fd,
                         smithay::reexports::calloop::Interest::READ,
                         smithay::reexports::calloop::Mode::Level,
                     ),
-                    |_, _, _state: &mut State| {
+                    |_, _, state: &mut State| {
+                        state.capture_stream.note_listener_readable();
                         Ok(smithay::reexports::calloop::PostAction::Continue)
                     },
                 ) {
-                    warn!(%error, "failed to register capture stream listener");
+                    Ok(_) => state.capture_stream.drive_accept_from_watch(),
+                    Err(error) => {
+                        warn!(%error, "failed to register capture stream listener");
+                    }
                 }
             }
         }
@@ -1960,12 +1964,13 @@ impl Kms {
         // e) Chained state and raster caches that the frame reads.
         state.refresh_ssd();
         let frame_program = self.scene.frame_program().cloned();
-        // Capture timing is opt-in together with the perf log: no timer is
-        // constructed at all when `DELIMA_PERF_LOG` is unset.
-        let capture_start = self.perf.as_ref().map(|_| Instant::now());
-        let mut capture_bytes = 0u64;
-        crate::scene::capture_thumbnails(state, &mut self.renderer, frame_program.as_ref());
-        if state.screenshot_pending() || state.keymapper_pixel_sampling_pending() {
+        // Pending screenshot and keymapper pixel samples capture the output
+        // under the pointer, else the first enabled one. Resolve that target
+        // with the frame's own output geometry; the offscreen renders run
+        // after `render_dirty`, so their readbacks cannot delay the flip.
+        let capture_requests =
+            state.screenshot_pending() || state.keymapper_pixel_sampling_pending();
+        let capture_target = if capture_requests {
             // The output under the pointer, else the first enabled one. The
             // pointer is in logical coordinates while an output's mode size is
             // physical, so each candidate carries its *logical* extent for the
@@ -1983,12 +1988,56 @@ impl Kms {
                     scale: output.output.current_scale().fractional_scale(),
                 })
                 .collect();
-            let active = screenshot_output(pointer, &candidates);
-            if let Some((origin, size)) = active {
+            screenshot_output(pointer, &candidates).map(|(origin, size)| {
                 let scale = candidates
                     .iter()
                     .find(|candidate| candidate.location == origin && candidate.size == size)
                     .map_or(1.0, |candidate| candidate.scale);
+                (origin, size, scale)
+            })
+        } else {
+            None
+        };
+
+        // f) Capture-only wakeups are serviced unconditionally after
+        // render_dirty. Do not spend a scanout pass on a timer or fence.
+        let (state_scene, state_cursor) = state.take_kms_redraw_flags();
+        let scene_damaged = scene_changed || state_scene;
+
+        // g) One frame per ~16ms while an animation runs, so a 60Hz scene does
+        //    not chase every VBlank of a 144Hz panel.
+        if scene_damaged || state_cursor {
+            for output_state in self.outputs.values_mut() {
+                if scene_damaged {
+                    output_state.scene_dirty = true;
+                }
+                if state_cursor {
+                    output_state.cursor_dirty = true;
+                }
+            }
+        }
+        if (state.is_camera_animating() || state.is_window_animating())
+            && last_frame.elapsed() >= Duration::from_millis(16)
+        {
+            for output_state in self.outputs.values_mut() {
+                output_state.scene_dirty = true;
+            }
+            *last_frame = Instant::now();
+        }
+
+        self.render_dirty(state);
+
+        // Captures run after the scanout flip is submitted: their readbacks
+        // can no longer delay this tick's `render_frame`/`queue_frame`. A
+        // capture-only wakeup still reaches them because this block runs on
+        // every tick, whether or not `render_dirty` queued a frame.
+        // Capture timing is opt-in together with the perf log: no timer is
+        // constructed at all when `DELIMA_PERF_LOG` is unset.
+        let capture_start = self.perf.as_ref().map(|_| Instant::now());
+        let mut capture_bytes = 0u64;
+        crate::scene::capture_thumbnails(state, &mut self.renderer, frame_program.as_ref());
+        if capture_requests {
+            if let Some((origin, size, scale)) = capture_target {
                 if state.keymapper_pixel_sampling_pending() {
                     capture_bytes += crate::scene::service_keymapper_pixel_samples(
                         state,
@@ -2023,38 +2072,6 @@ impl Kms {
             perf.readback_bytes += capture_bytes;
         }
 
-        // f) Capture-only wakeups are serviced unconditionally after
-        // render_dirty. Do not spend a scanout pass on a timer or fence.
-        let (state_scene, state_cursor) = state.take_kms_redraw_flags();
-        let scene_damaged = scene_changed || state_scene;
-
-        // g) One frame per ~16ms while an animation runs, so a 60Hz scene does
-        //    not chase every VBlank of a 144Hz panel.
-        if scene_damaged || state_cursor {
-            for output_state in self.outputs.values_mut() {
-                if scene_damaged {
-                    output_state.scene_dirty = true;
-                }
-                if state_cursor {
-                    output_state.cursor_dirty = true;
-                }
-            }
-        }
-        if (state.is_camera_animating() || state.is_window_animating())
-            && last_frame.elapsed() >= Duration::from_millis(16)
-        {
-            for output_state in self.outputs.values_mut() {
-                output_state.scene_dirty = true;
-            }
-            *last_frame = Instant::now();
-        }
-
-        self.render_dirty(state);
-
-        // Captures run after the scanout flip is submitted: their readbacks
-        // can no longer delay this tick's `render_frame`/`queue_frame`. A
-        // capture-only wakeup still reaches them because this block runs on
-        // every tick, whether or not `render_dirty` queued a frame.
         let capture_start = self.perf.as_ref().map(|_| Instant::now());
         let mut pipeline = std::mem::take(&mut state.capture_pipeline);
         pipeline.begin_tick(state);
