@@ -571,6 +571,7 @@ mod tests {
 
     #[test]
     fn page_ids_are_unique_and_parse_both_ways() {
+        let _guard = english_lock();
         let mut ids: Vec<&str> = Page::ALL.iter().map(|page| page.id()).collect();
         ids.sort_unstable();
         ids.dedup();
