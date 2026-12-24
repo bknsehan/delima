@@ -6,7 +6,7 @@
 #   cd packaging/arch && makepkg -p PKGBUILD.local -fi
 #
 pkgname=delima-desktop
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
 arch=('x86_64')
@@ -308,6 +308,10 @@ package() {
   install -Dm644 "$sounds_root/index.theme" "$pkgdir/usr/share/sounds/sleepy-fox/index.theme"
   install -d "$pkgdir/usr/share/sounds/sleepy-fox/stereo"
   install -m644 "$sounds_root"/stereo/*.ogg "$pkgdir/usr/share/sounds/sleepy-fox/stereo/"
+
+  # Locale catalogs (en/id/es) for runtime translation lookup.
+  install -d "$pkgdir/usr/share/delima/locale"
+  install -m644 "$_delima_root"/assets/locale/{en,id,es}.cat "$pkgdir/usr/share/delima/locale/"
 
   install -Dm644 "$_delima_root/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 "$_delima_root/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
