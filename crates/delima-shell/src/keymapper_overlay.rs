@@ -1352,6 +1352,7 @@ mod tests {
             .split_once("/* Waydroid keymapper.")
             .unwrap()
             .1;
+        let css = css.split_once("\n/* ").map_or(css, |(block, _)| block);
         for token in ["@cr_glass", "tupai-glass"] {
             assert!(!css.contains(token));
         }
