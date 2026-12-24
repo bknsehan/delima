@@ -279,6 +279,7 @@ fn start_ipc_bridge(view: &Rc<shell_view::ShellView>) {
                             visible: record.visible,
                             geometry: record.geometry,
                             parent_id: record.parent_id,
+                            skip_taskbar: record.skip_taskbar,
                         };
                         pending.borrow_mut().push(window);
                     }

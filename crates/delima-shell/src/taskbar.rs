@@ -40,6 +40,9 @@ pub struct RunningWindow {
     pub geometry: WindowGeometry,
     /// Parent toplevel id for transient/child dialogs.
     pub parent_id: Option<u32>,
+    /// Mirrors the client's `_NET_WM_STATE_SKIP_TASKBAR` request. Always
+    /// `false` for Wayland windows.
+    pub skip_taskbar: bool,
 }
 
 /// Live window snapshot shared by the taskbar and the workspace overview.
@@ -318,7 +321,7 @@ impl TrayOnlyWindows {
     pub fn taskbar_windows(&self, windows: &[RunningWindow]) -> Vec<RunningWindow> {
         windows
             .iter()
-            .filter(|window| !self.hides(window))
+            .filter(|window| !window.skip_taskbar && !self.hides(window))
             .cloned()
             .collect()
     }
@@ -620,7 +623,13 @@ impl Taskbar {
     }
 
     /// Replaces the window snapshot.
+    ///
+    /// `skip_taskbar` clients never produce a running-window entry. Filtering
+    /// here as well as in `taskbar_windows()` keeps them off the panel even
+    /// when the caller passes the raw snapshot (the tray-only list is empty).
     pub fn set_windows(&mut self, windows: Vec<RunningWindow>) {
+        let mut windows = windows;
+        windows.retain(|window| !window.skip_taskbar);
         self.windows = windows;
     }
 
@@ -848,6 +857,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skip_taskbar_windows_never_reach_the_taskbar_in_any_state() {
+        for minimized in [false, true] {
+            for focused in [false, true] {
+                for visible in [false, true] {
+                    let mut skipped = window(1, "cz.viceverse.serein", 1);
+                    skipped.minimized = minimized;
+                    skipped.focused = focused;
+                    skipped.visible = visible;
+                    skipped.skip_taskbar = true;
+
+                    let tray_only = TrayOnlyWindows::default();
+                    assert!(
+                        tray_only.taskbar_windows(&[skipped.clone()]).is_empty(),
+                        "skip_taskbar must filter minimized={minimized} focused={focused} visible={visible}"
+                    );
+
+                    let mut marked = TrayOnlyWindows::default();
+                    marked.mark("serein");
+                    marked.observe(&[skipped.clone()]);
+                    assert!(
+                        marked.taskbar_windows(&[skipped]).is_empty(),
+                        "the tray-only active list must not re-admit a skipped window"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skip_taskbar_keeps_a_pinned_launcher_without_a_running_marker() {
+        let mut skipped = window(1, "cz.viceverse.serein", 1);
+        skipped.skip_taskbar = true;
+        let mut taskbar = Taskbar::new(vec![app("serein", "Serein")]);
+
+        // The filtered tray path drops only the running marker.
+        taskbar.set_windows(TrayOnlyWindows::default().taskbar_windows(&[skipped.clone()]));
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1, "the pinned shortcut stays");
+        assert!(entries[0].pinned);
+        assert!(!entries[0].running(), "the running marker is gone");
+        assert_eq!(
+            taskbar.activate("serein"),
+            Some(TaskbarAction::Launch("serein".into()))
+        );
+
+        // The raw snapshot path (empty tray-only list) behaves the same.
+        taskbar.set_windows(vec![skipped]);
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].pinned);
+        assert!(!entries[0].running());
+    }
+
+    #[test]
+    fn skip_taskbar_absent_unpinned_entry_when_set_directly() {
+        let mut skipped = window(1, "cz.viceverse.serein", 1);
+        skipped.skip_taskbar = true;
+        let taskbar = taskbar(Vec::new(), vec![skipped]);
+        assert!(taskbar.entries().is_empty());
+    }
+
+    #[test]
     fn tray_only_requires_an_explicit_mark_and_a_minimized_window() {
         let mut ordinary = window(1, "cz.viceverse.serein", 1);
         ordinary.focused = false;
@@ -1071,6 +1142,7 @@ mod tests {
                 height: 500,
             },
             parent_id: None,
+            skip_taskbar: false,
         }
     }
 

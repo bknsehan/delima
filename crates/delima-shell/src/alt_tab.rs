@@ -459,6 +459,7 @@ mod tests {
             visible: workspace == 1,
             geometry: WindowGeometry::default(),
             parent_id: None,
+            skip_taskbar: false,
         }
     }
 
