@@ -1150,6 +1150,9 @@ pub struct State {
     /// Counter identifying the current selection, so a late retry cannot
     /// capture a selection that has already been replaced.
     clipboard_generation: u64,
+    /// Counter identifying the current X11 PRIMARY offer, so a superseded
+    /// offer can never read a newer owner's selection.
+    primary_generation: u64,
     /// Capture attempts made for the current selection.
     clipboard_attempts: u32,
     /// A shell asked for live workspace thumbnails and the next loop pass has
@@ -1623,6 +1626,7 @@ impl State {
             clipboard_captured: None,
             clipboard_pending_mime: None,
             clipboard_generation: 0,
+            primary_generation: 0,
             clipboard_attempts: 0,
             thumbnail_request: false,
             thumbnail_generation: 0,
@@ -6689,6 +6693,15 @@ impl State {
         }
     }
 
+    /// Whether an X11 selection offer still names the active owner and
+    /// generation for `target`.
+    fn x11_offer_is_current(&self, target: SelectionTarget, generation: u64) -> bool {
+        matches!(
+            self.selection_userdata(target),
+            Some(SelectionData::X11(owner, current)) if owner == target && current == generation
+        )
+    }
+
     /// Whether the active seat selection for `target` is compositor text.
     fn selection_is_replay(&self, target: SelectionTarget) -> bool {
         match target {
@@ -6755,12 +6768,13 @@ impl State {
                 self.schedule_clipboard_text_capture(&mime_types);
             }
             SelectionTarget::Primary => {
+                self.primary_generation = self.primary_generation.wrapping_add(1);
                 let dh = self.dh.clone();
                 set_primary_selection::<State>(
                     &dh,
                     &self.seat,
                     mime_types,
-                    SelectionData::X11(SelectionTarget::Primary, self.clipboard_generation),
+                    SelectionData::X11(SelectionTarget::Primary, self.primary_generation),
                 );
             }
         }
@@ -6790,6 +6804,7 @@ impl State {
                     debug!("clipboard: ignoring a stale X11 primary clear");
                     return;
                 }
+                self.primary_generation = self.primary_generation.wrapping_add(1);
                 let dh = self.dh.clone();
                 clear_primary_selection::<State>(&dh, &self.seat);
             }
@@ -14268,8 +14283,11 @@ impl SelectionHandler for State {
     ) {
         // Every CLIPBOARD owner transition invalidates the old capture and its
         // timers before any early exit, including clear and MIME-only offers.
+        // PRIMARY advances its own generation so an old X11 offer is retired.
         if target == SelectionTarget::Clipboard {
             self.invalidate_clipboard_capture();
+        } else {
+            self.primary_generation = self.primary_generation.wrapping_add(1);
         }
         // Every offer is bridged to XWayland untouched, whatever its MIME
         // types (`text/uri-list`, `image/png`, ...): only the history capture
@@ -14317,15 +14335,7 @@ impl SelectionHandler for State {
             }
             SelectionData::X11(selection, generation) => {
                 // An old data offer must never read a newer owner's copy.
-                if target != *selection {
-                    return;
-                }
-                if target == SelectionTarget::Clipboard
-                    && !matches!(
-                        self.selection_userdata(target),
-                        Some(SelectionData::X11(_, current)) if current == *generation
-                    )
-                {
+                if target != *selection || !self.x11_offer_is_current(target, *generation) {
                     return;
                 }
                 if target == SelectionTarget::Clipboard
@@ -16913,6 +16923,36 @@ mod tests {
             .read_to_string(&mut received)
             .expect("read served text");
         received
+    }
+
+    #[test]
+    fn stale_primary_offer_cannot_serve_a_newer_request() {
+        let (_display, _event_loop, mut state) = clipboard_test_state();
+        let primary = SelectionTarget::Primary;
+        state.x11_new_selection(primary, vec!["text/plain".into()]);
+        let Some(SelectionData::X11(owner, stale_generation)) =
+            state.selection_userdata(primary)
+        else {
+            panic!("X11 primary offer must carry a generation");
+        };
+        assert_eq!(owner, primary);
+        assert!(state.x11_offer_is_current(primary, stale_generation));
+
+        // A newer X11 primary owner supersedes the old offer.
+        state.x11_new_selection(primary, vec!["text/plain".into()]);
+        assert!(!state.x11_offer_is_current(primary, stale_generation));
+        let Some(SelectionData::X11(_, current_generation)) =
+            state.selection_userdata(primary)
+        else {
+            panic!("new X11 primary offer must carry a generation");
+        };
+        assert_ne!(stale_generation, current_generation);
+        assert!(state.x11_offer_is_current(primary, current_generation));
+
+        // A clear also retires the offer.
+        state.x11_clear_selection(primary);
+        assert!(!state.x11_offer_is_current(primary, current_generation));
+        assert!(state.selection_userdata(primary).is_none());
     }
 
     #[test]
