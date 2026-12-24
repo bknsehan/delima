@@ -13,6 +13,7 @@ pub mod effects;
 pub mod format;
 pub mod gpu;
 pub mod model;
+pub mod palette;
 pub mod pixel;
 pub mod png;
 pub mod render;

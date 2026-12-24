@@ -252,9 +252,16 @@ button.paint-brush-row.paint-brush-row-selected {
 
 .paint-tab-switcher button {
   min-height: 26px;
-  padding: 2px 10px;
+  /* The system theme gives stackswitcher buttons a 100px minimum; three tabs
+     must still fit the 272px inspector column. */
+  min-width: 0;
+  padding: 2px 8px;
   border-radius: 5px;
   font-size: 12px;
+}
+
+.paint-palette-scroll {
+  background: transparent;
 }
 
 /* Layer list and its toolbar. */
@@ -297,6 +304,83 @@ button.paint-layer-tool-button:hover {
 
 .paint-layer-type-icon {
   opacity: 0.7;
+}
+
+/* Per-layer preview: the layer's own content over a transparency grid. */
+.paint-layer-preview {
+  min-width: 36px;
+  min-height: 22px;
+  border: 1px solid @cr_border;
+  border-radius: 3px;
+}
+
+/* Reorder feedback. The dragged row fades and follows the pointer; the row
+   a drop will land inside (a group) is outlined. */
+.paint-layer-row.paint-layer-dragging {
+  opacity: 0.55;
+  border-color: alpha(@cr_accent, 0.42);
+  background-color: alpha(@cr_accent, 0.10);
+}
+
+.paint-layer-row.paint-layer-dragging .paint-layer-handle {
+  opacity: 1;
+}
+
+.paint-layer-row.paint-layer-drop-target {
+  border-color: @cr_accent;
+  box-shadow: inset 0 0 0 1px @cr_accent;
+  background-color: alpha(@cr_accent, 0.16);
+}
+
+/* The line between rows showing where the dragged layer will be inserted. */
+.paint-layer-insert {
+  min-height: 2px;
+  margin: 1px 2px 1px 10px;
+  border-radius: 1px;
+  background-color: @cr_accent;
+}
+
+/* Palette: one header line (name + add) over a compact 8-column grid. */
+.paint-palette-header {
+  margin-top: 2px;
+}
+
+button.paint-palette-name {
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text;
+  font-size: 12px;
+  font-weight: bold;
+  box-shadow: none;
+}
+
+button.paint-palette-name:hover {
+  background-color: @cr_hover;
+}
+
+.paint-palette-action {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+button.paint-palette-choice {
+  min-height: 26px;
+  padding: 2px 8px;
+}
+
+button.paint-palette-choice.paint-palette-choice-active {
+  font-weight: bold;
+  background-color: @cr_accent_soft;
+}
+
+/* Swatches in the palette popover (per-swatch actions). */
+.paint-entry-error {
+  color: @cr_error;
 }
 
 togglebutton.paint-layer-toggle {

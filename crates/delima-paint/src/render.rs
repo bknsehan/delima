@@ -9,6 +9,7 @@
 
 use crate::document::{BlendMode, Document, DocumentError, LayerId, LayerKind};
 use crate::pixel::{scale_u8, Rgba8};
+use crate::tile::TILE_SIZE;
 
 #[derive(Clone, Copy)]
 struct ClipBase {
@@ -48,6 +49,56 @@ pub fn composite_region(
     let mut buffer = vec![Rgba8::TRANSPARENT; (width as usize) * (height as usize)];
     for node in nodes {
         composite_node(document, &node, x, y, width, height, &mut buffer);
+    }
+    Ok(buffer)
+}
+
+/// Composite the pixels of ONE paint layer — no blending, no opacity, no
+/// clipping, no visibility check — for `width` x `height` document pixels
+/// starting at `(x, y)` into a row-major straight RGBA8 buffer. Pixels the
+/// layer does not cover are transparent. Only tiles that intersect the
+/// region are visited, so no full-document buffer is ever allocated.
+pub fn composite_layer_region(
+    document: &Document,
+    layer: LayerId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Rgba8>, DocumentError> {
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let x_end = x.checked_add(width).ok_or(DocumentError::InvalidDimensions)?;
+    let y_end = y.checked_add(height).ok_or(DocumentError::InvalidDimensions)?;
+    if x_end > document.width() || y_end > document.height() {
+        return Err(DocumentError::InvalidDimensions);
+    }
+    let layer_ref = document
+        .layer(layer)
+        .ok_or(DocumentError::LayerNotFound(layer))?;
+    let LayerKind::Paint(paint) = &layer_ref.kind else {
+        return Err(DocumentError::LayerNotPaint(layer));
+    };
+    let mut buffer = vec![Rgba8::TRANSPARENT; (width as usize) * (height as usize)];
+    for coord in paint.tiles.sorted_coords() {
+        let tile_x = u32::from(coord.tx) * TILE_SIZE;
+        let tile_y = u32::from(coord.ty) * TILE_SIZE;
+        // Tiles outside the requested region contribute nothing.
+        if tile_x >= x_end || tile_y >= y_end || tile_x + TILE_SIZE <= x || tile_y + TILE_SIZE <= y
+        {
+            continue;
+        }
+        let from_x = tile_x.max(x);
+        let to_x = (tile_x + TILE_SIZE).min(x_end);
+        let from_y = tile_y.max(y);
+        let to_y = (tile_y + TILE_SIZE).min(y_end);
+        for doc_y in from_y..to_y {
+            let row = ((doc_y - y) as usize) * (width as usize);
+            for doc_x in from_x..to_x {
+                buffer[row + (doc_x - x) as usize] = paint.tiles.pixel(doc_x, doc_y);
+            }
+        }
     }
     Ok(buffer)
 }
