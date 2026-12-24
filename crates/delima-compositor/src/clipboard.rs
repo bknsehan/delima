@@ -282,15 +282,19 @@ impl ClipboardCapture {
             return Pump::Complete;
         };
         let mut chunk = [0_u8; 8192];
-        let mut wrote = false;
         let outcome = loop {
             match reader.read(&mut chunk) {
                 Ok(0) => {
+                    // Data and EOF may arrive in separate readiness callbacks.
+                    // Only an empty transfer should enter the retry path.
+                    if self.current.as_ref().is_some_and(|c| !c.bytes.is_empty()) {
+                        break Pump::Complete;
+                    }
                     self.eofs += 1;
-                    break if wrote { Pump::Complete } else { Pump::Eof };
+                    break Pump::Eof;
                 }
                 Ok(count) => match self.push(&chunk[..count]) {
-                    Chunk::Stored => wrote = true,
+                    Chunk::Stored => continue,
                     Chunk::TooLarge | Chunk::Inactive => break Pump::Complete,
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -323,6 +327,48 @@ impl ClipboardCapture {
     }
 }
 
+/// Serve an already captured copy without blocking the compositor if the
+/// receiving application waits for the next frame before draining its pipe.
+pub fn send_cached(text: &str, fd: OwnedFd, handle: Option<&LoopHandle<'static, State>>) {
+    use smithay::reexports::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{ErrorKind, Write};
+    let mut file = std::fs::File::from(fd);
+    if let Err(error) =
+        fcntl_getfl(&file).and_then(|flags| fcntl_setfl(&file, flags | OFlags::NONBLOCK))
+    {
+        warn!(%error, "clipboard: cannot configure transfer");
+        return;
+    }
+    let offset = match file.write(text.as_bytes()) {
+        Ok(n) if n == text.len() => return,
+        Ok(n) => n,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => 0,
+        Err(_) => return,
+    };
+    let Some(handle) = handle else { return };
+    let pending = text.as_bytes()[offset..].to_vec();
+    let mut sent = 0;
+    if let Err(error) = handle.insert_source(
+        Generic::new(file, Interest::WRITE, Mode::Level),
+        move |_, file, _| {
+            match (&**file).write(&pending[sent..]) {
+                Ok(0) => return Ok(PostAction::Remove),
+                Ok(n) => sent += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return Ok(PostAction::Remove),
+            }
+            Ok(if sent == pending.len() {
+                PostAction::Remove
+            } else {
+                PostAction::Continue
+            })
+        },
+    ) {
+        warn!(%error, "clipboard: cannot resume transfer");
+    }
+}
+
+#[cfg(test)]
 /// Sends `text` to a client that requested our selection.
 ///
 /// Returns the number of bytes delivered.
@@ -438,6 +484,24 @@ mod tests {
         assert!(supports_text_mime("TEXT/PLAIN;CHARSET=UTF-8"));
         assert!(!supports_text_mime("image/png"));
         assert!(!supports_text_mime("text/uri-list"));
+    }
+
+    #[test]
+    fn eof_after_a_separate_data_wakeup_completes_immediately() {
+        use std::io::Write;
+        let (reader, writer) = clipboard_pipe().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut writer = std::fs::File::from(writer);
+        let mut capture = ClipboardCapture {
+            current: Some(Capture { bytes: Vec::new() }),
+            reader: Some(reader),
+            ..Default::default()
+        };
+        writer.write_all(b"latest").unwrap();
+        assert_eq!(capture.pump(), Pump::Pending);
+        drop(writer);
+        assert_eq!(capture.pump(), Pump::Complete);
+        assert_eq!(capture.current.unwrap().bytes, b"latest");
     }
 
     #[test]

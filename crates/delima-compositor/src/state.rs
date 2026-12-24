@@ -753,7 +753,7 @@ pub enum SelectionData {
     /// Text owned by the compositor (clipboard history replay).
     Text(String),
     /// A selection currently owned by an X11 client; read it back from XWayland.
-    X11(SelectionTarget),
+    X11(SelectionTarget, u64),
 }
 
 /// An X11 override-redirect window (menus, tooltips, Wine dialogs).
@@ -1143,7 +1143,7 @@ pub struct State {
     /// carries [`SelectionData::Text`]. Kept for the `clipboard_owned()`
     /// borrow-returning API; serving and echo checks use the seat directly.
     clipboard_owned: Option<String>,
-    /// Last client text accepted into the history.
+    /// Captured text for the current selection only. Never use an older history row.
     clipboard_captured: Option<String>,
     /// Mime type of the selection waiting to be captured, if any.
     clipboard_pending_mime: Option<String>,
@@ -6707,6 +6707,7 @@ impl State {
         self.clipboard_pending_mime = None;
         self.clipboard_attempts = 0;
         self.clipboard_owned = None;
+        self.clipboard_captured = None;
         if let Some(handle) = self.loop_handle.clone() {
             self.clipboard_capture.abandon(&handle);
         }
@@ -6749,7 +6750,7 @@ impl State {
                     &dh,
                     &self.seat,
                     mime_types.clone(),
-                    SelectionData::X11(SelectionTarget::Clipboard),
+                    SelectionData::X11(SelectionTarget::Clipboard, self.clipboard_generation),
                 );
                 self.schedule_clipboard_text_capture(&mime_types);
             }
@@ -6759,7 +6760,7 @@ impl State {
                     &dh,
                     &self.seat,
                     mime_types,
-                    SelectionData::X11(SelectionTarget::Primary),
+                    SelectionData::X11(SelectionTarget::Primary, self.clipboard_generation),
                 );
             }
         }
@@ -6772,7 +6773,7 @@ impl State {
             SelectionTarget::Clipboard => {
                 if !matches!(
                     self.selection_userdata(SelectionTarget::Clipboard),
-                    Some(SelectionData::X11(SelectionTarget::Clipboard))
+                    Some(SelectionData::X11(SelectionTarget::Clipboard, _))
                 ) {
                     debug!("clipboard: ignoring a stale X11 clipboard clear");
                     return;
@@ -6784,7 +6785,7 @@ impl State {
             SelectionTarget::Primary => {
                 if !matches!(
                     self.selection_userdata(SelectionTarget::Primary),
-                    Some(SelectionData::X11(SelectionTarget::Primary))
+                    Some(SelectionData::X11(SelectionTarget::Primary, _))
                 ) {
                     debug!("clipboard: ignoring a stale X11 primary clear");
                     return;
@@ -6807,8 +6808,7 @@ impl State {
                 if selection == SelectionTarget::Clipboard
                     && crate::clipboard::supports_text_mime(&mime_type)
                 {
-                    let written = crate::clipboard::serve_text(&text, fd);
-                    debug!(written, mime = %mime_type, "clipboard: served replay to X11 client");
+                    crate::clipboard::send_cached(&text, fd, self.loop_handle.as_ref());
                 } else {
                     debug!(
                         ?selection,
@@ -6818,7 +6818,7 @@ impl State {
                 }
                 return;
             }
-            Some(SelectionData::X11(owner)) => {
+            Some(SelectionData::X11(owner, _)) => {
                 if owner != selection {
                     debug!(
                         ?selection,
@@ -6842,6 +6842,13 @@ impl State {
                 return;
             }
             None => {}
+        }
+        if selection == SelectionTarget::Clipboard
+            && crate::clipboard::supports_text_mime(&mime_type)
+            && let Some(text) = &self.clipboard_captured
+        {
+            crate::clipboard::send_cached(text, fd, self.loop_handle.as_ref());
+            return;
         }
         // No compositor-published selection is active: relay a Wayland client
         // selection through Smithay's request path.
@@ -14008,7 +14015,7 @@ impl State {
         self.loop_handle = Some(handle);
     }
 
-    /// Text most recently captured from a client.
+    /// Text captured from the current client selection.
     #[must_use]
     pub fn clipboard_captured(&self) -> Option<&str> {
         self.clipboard_captured.as_deref()
@@ -14110,7 +14117,7 @@ impl State {
             }
         };
         match self.selection_userdata(SelectionTarget::Clipboard) {
-            Some(SelectionData::X11(owner)) if owner == SelectionTarget::Clipboard => {
+            Some(SelectionData::X11(owner, _)) if owner == SelectionTarget::Clipboard => {
                 let Some(wm) = self.xwm.as_mut() else {
                     debug!(mime = %mime_type, "clipboard: X11 owner has no XWayland manager");
                     self.invalidate_clipboard_capture();
@@ -14306,10 +14313,28 @@ impl SelectionHandler for State {
                 if !crate::clipboard::supports_text_mime(&mime_type) {
                     return;
                 }
-                let written = crate::clipboard::serve_text(text, fd);
-                debug!(written, mime = %mime_type, "clipboard: served the replayed selection");
+                crate::clipboard::send_cached(text, fd, self.loop_handle.as_ref());
             }
-            SelectionData::X11(selection) => {
+            SelectionData::X11(selection, generation) => {
+                // An old data offer must never read a newer owner's copy.
+                if target != *selection {
+                    return;
+                }
+                if target == SelectionTarget::Clipboard
+                    && !matches!(
+                        self.selection_userdata(target),
+                        Some(SelectionData::X11(_, current)) if current == *generation
+                    )
+                {
+                    return;
+                }
+                if target == SelectionTarget::Clipboard
+                    && crate::clipboard::supports_text_mime(&mime_type)
+                    && let Some(text) = &self.clipboard_captured
+                {
+                    crate::clipboard::send_cached(text, fd, self.loop_handle.as_ref());
+                    return;
+                }
                 let Some(handle) = self.loop_handle.clone() else {
                     return;
                 };
@@ -16888,6 +16913,39 @@ mod tests {
             .read_to_string(&mut received)
             .expect("read served text");
         received
+    }
+
+    #[test]
+    fn bridge_uses_only_the_current_text_capture() {
+        let (_display, _event_loop, mut state) = clipboard_test_state();
+        let clip = SelectionTarget::Clipboard;
+        state.clipboard_captured = Some("wayland copy".into());
+        assert_eq!(x11_serve_text(&mut state, clip, "text/plain"), "wayland copy");
+        assert_eq!(x11_serve_text(&mut state, clip, "image/png"), "");
+        assert_eq!(x11_serve_text(&mut state, SelectionTarget::Primary, "text/plain"), "");
+
+        state.x11_new_selection(clip, vec!["text/plain".into()]);
+        assert_eq!(state.clipboard_captured(), None);
+        state.clipboard_captured = Some("x11 copy".into());
+        let offer = state.selection_userdata(clip).unwrap();
+        let read = |state: &mut State| {
+            use std::io::Read;
+            let (mut reader, fd) = crate::clipboard::clipboard_pipe().unwrap();
+            SelectionHandler::send_selection(
+                state, clip, "text/plain".into(), fd, state.seat.clone(),
+                &offer,
+            );
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        };
+        assert_eq!(read(&mut state), "x11 copy");
+        state.x11_new_selection(clip, vec!["text/plain".into()]);
+        state.clipboard_captured = Some("private next copy".into());
+        assert_eq!(read(&mut state), "");
+        state.x11_clear_selection(clip);
+        assert_eq!(read(&mut state), "");
+        assert_eq!(x11_serve_text(&mut state, clip, "text/plain"), "");
     }
 
     #[test]
