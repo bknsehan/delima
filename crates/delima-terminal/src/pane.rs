@@ -205,6 +205,12 @@ struct DragState {
     terminal_button: Option<u32>,
 }
 
+impl DragState {
+    fn track(&mut self, x: f64, y: f64) {
+        self.moved |= (x - self.start.0).abs() > 2.0 || (y - self.start.1).abs() > 2.0;
+    }
+}
+
 /// Explicit navigation input awaiting PTY-confirmed cursor movement.
 #[derive(Clone, Copy, Debug)]
 struct PendingNav {
@@ -222,12 +228,61 @@ enum ClipboardTarget {
     Primary,
 }
 
+impl ClipboardTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Clipboard => "CLIPBOARD",
+            Self::Primary => "PRIMARY",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Clipboard => 0,
+            Self::Primary => 1,
+        }
+    }
+}
+
 /// Maps the engine's clipboard kind to the GTK clipboard that owns it.
 fn clipboard_target(kind: ClipboardType) -> ClipboardTarget {
     match kind {
         ClipboardType::Clipboard => ClipboardTarget::Clipboard,
         ClipboardType::Selection => ClipboardTarget::Primary,
     }
+}
+
+/// Whether `DELIMA_TERMINAL_CLIPBOARD_TRACE=1` is set for this event.
+fn clipboard_trace_enabled() -> bool {
+    std::env::var_os("DELIMA_TERMINAL_CLIPBOARD_TRACE")
+        .is_some_and(|value| value == "1")
+}
+
+/// Length and a short non-reversible fingerprint, never clipboard contents.
+fn clipboard_marker(text: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("len:{},fnv1a64:{hash:016x}", text.len())
+}
+
+/// Emits one trace line per clipboard decision when tracing is enabled.
+fn trace_clipboard(
+    event: &str,
+    target: ClipboardTarget,
+    path: &str,
+    details: impl FnOnce() -> String,
+) {
+    if !clipboard_trace_enabled() {
+        return;
+    }
+    eprintln!(
+        "DELIMA_TERMINAL_CLIPBOARD_TRACE event={event} target={} path={path} {}",
+        target.label(),
+        details()
+    );
 }
 
 /// Builds pasted bytes, wrapping with bracketed-paste markers when active.
@@ -243,28 +298,79 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     bytes
 }
 
-/// Generation counter shared by async clipboard reads in one pane.
+/// An offer can change while GDK is fetching text or converting a file list.
+/// Keep the same guard through file-to-text fallback and disconnect it when
+/// the last callback finishes. Never paste a replacement without a new request.
+struct PasteOffer {
+    clipboard: gdk::Clipboard,
+    changed: Option<glib::SignalHandlerId>,
+    stale: Rc<Cell<bool>>,
+}
+
+impl PasteOffer {
+    fn watch(
+        clipboard: &gdk::Clipboard,
+        target: ClipboardTarget,
+        path: &'static str,
+        generation: u64,
+    ) -> Rc<Self> {
+        let stale = Rc::new(Cell::new(false));
+        let mark = stale.clone();
+        let changed = clipboard.connect_changed(move |_| {
+            mark.set(true);
+            trace_clipboard("offer-changed", target, path, || {
+                format!("gen={generation} stale=true")
+            });
+        });
+        trace_clipboard("offer-watch", target, path, || format!("gen={generation}"));
+        Rc::new(Self {
+            clipboard: clipboard.clone(),
+            changed: Some(changed),
+            stale,
+        })
+    }
+}
+
+impl Drop for PasteOffer {
+    fn drop(&mut self) {
+        if let Some(handler) = self.changed.take() {
+            self.clipboard.disconnect(handler);
+        }
+    }
+}
+
+/// Per-target generation counters for async clipboard reads in one pane.
 ///
-/// Each new paste or middle-click read supersedes earlier callbacks, and pane
-/// teardown cancels them so a closed pane never writes to its PTY.
+/// A new paste on one selection supersedes earlier callbacks for that target
+/// only; CLIPBOARD and PRIMARY never cancel each other. Pane teardown cancels
+/// both so a closed pane never writes to its PTY.
 #[derive(Default)]
 struct PasteRequests {
-    generation: Cell<u64>,
+    generations: [Cell<u64>; 2],
 }
 
 impl PasteRequests {
-    fn begin(&self) -> u64 {
-        let next = self.generation.get().wrapping_add(1);
-        self.generation.set(next);
+    fn begin(&self, target: ClipboardTarget) -> u64 {
+        let cell = &self.generations[target.index()];
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
         next
     }
 
-    fn is_current(&self, generation: u64) -> bool {
-        self.generation.get() == generation
+    fn is_current(&self, target: ClipboardTarget, generation: u64) -> bool {
+        self.generations[target.index()].get() == generation
     }
 
-    fn cancel(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
+    #[cfg(test)]
+    fn generation(&self, target: ClipboardTarget) -> u64 {
+        self.generations[target.index()].get()
+    }
+
+    fn cancel(&self, path: &str) {
+        for target in [ClipboardTarget::Clipboard, ClipboardTarget::Primary] {
+            let generation = self.begin(target);
+            trace_clipboard("cancel", target, path, || format!("gen={generation}"));
+        }
     }
 }
 
@@ -365,7 +471,7 @@ impl Drop for Inner {
         if let Some(id) = self.smear_tick.borrow_mut().take() {
             id.remove();
         }
-        self.paste_requests.cancel();
+        self.paste_requests.cancel("pane-drop");
     }
 }
 
@@ -889,30 +995,32 @@ impl TerminalPane {
         Some(text)
     }
 
-    /// Publishes text to one GTK clipboard and flushes the Wayland connection
-    /// immediately, so a paste in the next focused app cannot race a queued
-    /// `set_selection` request and read the previous owner's text.
-    fn publish_clipboard_text(&self, target: ClipboardTarget, text: &str) {
+    /// Complete the selection request before returning to the caller. A flush
+    /// only queues bytes on the socket. If a focus change overtakes them,
+    /// Wayland rejects the copy while GTK still has the local text.
+    fn publish_clipboard_text(&self, target: ClipboardTarget, path: &str, text: &str) {
+        trace_clipboard("publish", target, path, || {
+            format!("marker={}", clipboard_marker(text))
+        });
         match target {
             ClipboardTarget::Clipboard => self.inner.area.clipboard().set_text(text),
             ClipboardTarget::Primary => self.inner.area.primary_clipboard().set_text(text),
         }
-        self.inner.area.display().flush();
+        self.inner.area.display().sync();
     }
 
     /// Copies the selection to `CLIPBOARD` (explicit `Copy`).
     pub fn copy_selection(&self) {
         if let Some(text) = self.selection_for_clipboard() {
-            self.publish_clipboard_text(ClipboardTarget::Clipboard, &text);
+            self.publish_clipboard_text(ClipboardTarget::Clipboard, "explicit-copy", &text);
         }
     }
 
-    /// A completed drag supports both middle-click paste and desktop copy.
-    /// Only CLIPBOARD feeds the shell history. Publish once, on release.
+    /// A completed drag publishes `PRIMARY` only, once, on release. Explicit
+    /// Copy remains the only terminal writer of `CLIPBOARD`.
     fn copy_drag_selection(&self) {
         if let Some(text) = self.selection_for_clipboard() {
-            self.inner.area.primary_clipboard().set_text(&text);
-            self.publish_clipboard_text(ClipboardTarget::Clipboard, &text);
+            self.publish_clipboard_text(ClipboardTarget::Primary, "drag-release", &text);
         }
     }
 
@@ -940,28 +1048,79 @@ impl TerminalPane {
     /// Copied files (`GdkFileList` / `text/uri-list`) become shell-quoted
     /// paths; everything else is pasted verbatim.
     pub fn paste(&self) {
-        let generation = self.inner.paste_requests.begin();
+        const TARGET: ClipboardTarget = ClipboardTarget::Clipboard;
+        const PATH: &str = "paste";
+        let generation = self.inner.paste_requests.begin(TARGET);
+        trace_clipboard("paste-request", TARGET, PATH, || {
+            format!("gen={generation}")
+        });
+        let weak = Rc::downgrade(&self.inner);
+        // Let the display dispatch pending selection events and GTK finish
+        // normal-priority idle work before we snapshot the offer.
+        glib::idle_add_local_full(glib::Priority::LOW, move || {
+            if let Some(inner) = weak.upgrade() {
+                if inner.paste_requests.is_current(TARGET, generation) {
+                    Self { inner }.read_paste(generation);
+                } else {
+                    trace_clipboard("supersede", TARGET, PATH, || {
+                        format!("gen={generation} reason=generation-superseded stage=idle")
+                    });
+                }
+            }
+            ControlFlow::Break
+        });
+    }
+
+    fn read_paste(&self, generation: u64) {
+        const TARGET: ClipboardTarget = ClipboardTarget::Clipboard;
+        const PATH: &str = "paste";
         let weak = Rc::downgrade(&self.inner);
         let clipboard = self.inner.area.clipboard();
+        let offer = PasteOffer::watch(&clipboard, TARGET, PATH, generation);
         let formats = clipboard.formats();
         let has_files = formats.contains_type(gdk::FileList::static_type())
             || formats.contain_mime_type("text/uri-list");
+        trace_clipboard("read-start", TARGET, PATH, || {
+            format!("gen={generation} has_files={has_files}")
+        });
         let read_text = {
+            let offer = offer.clone();
             let weak = weak.clone();
             let clipboard = clipboard.clone();
             move || {
                 let weak = weak.clone();
                 let clipboard = clipboard.clone();
+                let offer = offer.clone();
                 clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
                     let Ok(Some(text)) = result else {
+                        trace_clipboard("read-empty", TARGET, PATH, || {
+                            format!("gen={generation}")
+                        });
                         return;
                     };
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
-                    if !inner.paste_requests.is_current(generation) {
+                    if offer.stale.get() || !inner.paste_requests.is_current(TARGET, generation) {
+                        trace_clipboard("supersede", TARGET, PATH, || {
+                            let reason = if offer.stale.get() {
+                                "offer-changed"
+                            } else {
+                                "generation-superseded"
+                            };
+                            format!(
+                                "gen={generation} reason={reason} marker={}",
+                                clipboard_marker(text.as_str())
+                            )
+                        });
                         return;
                     }
+                    trace_clipboard("read-result", TARGET, PATH, || {
+                        format!(
+                            "gen={generation} marker={}",
+                            clipboard_marker(text.as_str())
+                        )
+                    });
                     let text = text_to_paste(text.as_str());
                     Self::write_pasted(&inner, &text);
                 });
@@ -979,7 +1138,15 @@ impl TerminalPane {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if !inner.paste_requests.is_current(generation) {
+                if offer.stale.get() || !inner.paste_requests.is_current(TARGET, generation) {
+                    trace_clipboard("supersede", TARGET, PATH, || {
+                        let reason = if offer.stale.get() {
+                            "offer-changed"
+                        } else {
+                            "generation-superseded"
+                        };
+                        format!("gen={generation} reason={reason} stage=file-list")
+                    });
                     return;
                 }
                 let paths = result
@@ -990,7 +1157,14 @@ impl TerminalPane {
                 if paths.is_empty() {
                     read_text();
                 } else {
-                    Self::write_pasted(&inner, &format_dropped_paths(&paths));
+                    let text = format_dropped_paths(&paths);
+                    trace_clipboard("read-result", TARGET, PATH, || {
+                        format!(
+                            "gen={generation} marker={}",
+                            clipboard_marker(&text)
+                        )
+                    });
+                    Self::write_pasted(&inner, &text);
                 }
             },
         );
@@ -1026,23 +1200,46 @@ impl TerminalPane {
 
     /// Pastes the primary selection (middle click).
     fn paste_primary(&self) {
-        let generation = self.inner.paste_requests.begin();
+        const TARGET: ClipboardTarget = ClipboardTarget::Primary;
+        const PATH: &str = "paste-primary";
+        let generation = self.inner.paste_requests.begin(TARGET);
+        trace_clipboard("paste-request", TARGET, PATH, || {
+            format!("gen={generation}")
+        });
         let weak = Rc::downgrade(&self.inner);
-        self.inner.area.primary_clipboard().read_text_async(
-            None::<&gio::Cancellable>,
-            move |result| {
-                let Ok(Some(text)) = result else {
-                    return;
-                };
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                if !inner.paste_requests.is_current(generation) {
-                    return;
-                }
-                Self::write_pasted(&inner, text.as_str());
-            },
-        );
+        let clipboard = self.inner.area.primary_clipboard();
+        let offer = PasteOffer::watch(&clipboard, TARGET, PATH, generation);
+        trace_clipboard("read-start", TARGET, PATH, || format!("gen={generation}"));
+        clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+            let Ok(Some(text)) = result else {
+                trace_clipboard("read-empty", TARGET, PATH, || format!("gen={generation}"));
+                return;
+            };
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if offer.stale.get() || !inner.paste_requests.is_current(TARGET, generation) {
+                trace_clipboard("supersede", TARGET, PATH, || {
+                    let reason = if offer.stale.get() {
+                        "offer-changed"
+                    } else {
+                        "generation-superseded"
+                    };
+                    format!(
+                        "gen={generation} reason={reason} marker={}",
+                        clipboard_marker(text.as_str())
+                    )
+                });
+                return;
+            }
+            trace_clipboard("read-result", TARGET, PATH, || {
+                format!(
+                    "gen={generation} marker={}",
+                    clipboard_marker(text.as_str())
+                )
+            });
+            Self::write_pasted(&inner, text.as_str());
+        });
     }
 
     /// Palette derived from the current appearance.
@@ -1581,7 +1778,7 @@ impl TerminalPane {
                 }
             }
             SessionEvent::ClipboardStore(kind, text) => {
-                self.publish_clipboard_text(clipboard_target(kind), &text);
+                self.publish_clipboard_text(clipboard_target(kind), "osc52-store", &text);
             }
             SessionEvent::Bell => self.inner.area.queue_draw(),
             SessionEvent::Exited => {
@@ -1754,9 +1951,7 @@ impl TerminalPane {
             if !drag.pressed {
                 (false, false)
             } else {
-                if (x - drag.start.0).abs() > 2.0 || (y - drag.start.1).abs() > 2.0 {
-                    drag.moved = true;
-                }
+                drag.track(x, y);
                 (true, drag.terminal_button.is_some())
             }
         };
@@ -1789,7 +1984,11 @@ impl TerminalPane {
     fn on_release(&self, button: u32, x: f64, y: f64) {
         let mode = self.inner.session.borrow().mode();
         let reporting = mouse::mouse_reporting(mode);
-        let (row, column) = self.cell_at(x, y);
+        let metrics = self.inner.renderer.borrow().metrics().clone();
+        let (row, column, side) = {
+            let session = self.inner.session.borrow();
+            cell_and_side_at(&metrics, x, y, session.columns(), session.rows())
+        };
         if button == gdk::BUTTON_SECONDARY {
             let consumed = {
                 let mut drag = self.inner.drag.borrow_mut();
@@ -1814,7 +2013,9 @@ impl TerminalPane {
             return;
         }
 
-        let drag = std::mem::take(&mut *self.inner.drag.borrow_mut());
+        let mut drag = std::mem::take(&mut *self.inner.drag.borrow_mut());
+        // Motion can be coalesced. The release has the final coordinates.
+        drag.track(x, y);
         let state = self.current_modifiers();
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = state.contains(gdk::ModifierType::ALT_MASK);
@@ -1912,6 +2113,8 @@ impl TerminalPane {
             }
             ClickAction::Select => {
                 if drag.moved {
+                    self.inner.session.borrow_mut().extend_selection(row, column, side);
+                    self.inner.area.queue_draw();
                     self.copy_drag_selection();
                 }
             }
@@ -2214,7 +2417,7 @@ impl TerminalPane {
     }
 
     fn copy_text(&self, text: &str) {
-        self.publish_clipboard_text(ClipboardTarget::Clipboard, text);
+        self.publish_clipboard_text(ClipboardTarget::Clipboard, "copy-text", text);
     }
 
     /// Cursor cell rectangle in widget coordinates.
@@ -2553,18 +2756,103 @@ mod tests {
         assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
     }
 
+    #[gtk::test]
+    fn paste_after_queued_selection_change_reaches_pty() {
+        check_paste_handoff(false);
+    }
+
+    #[gtk::test]
+    fn paste_during_selection_handoff_reaches_pty() {
+        check_paste_handoff(true);
+    }
+
+    fn check_paste_handoff(change_after_shortcut: bool) {
+        let _lock = crate::gtk_test_lock::lock();
+        let theme_path = temp_theme_path("paste-change");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let clipboard = pane.area().clipboard();
+        if clipboard_usable(&clipboard, "OLD_OFFER") {
+            // Queue a new offer on the same main loop turn as the shortcut.
+            let next = clipboard.clone();
+            if change_after_shortcut {
+                pane.paste();
+                glib::idle_add_local_once(move || next.set_text("NEW_OFFER"));
+            } else {
+                glib::idle_add_local_once(move || next.set_text("NEW_OFFER"));
+                pane.paste();
+            }
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                context.iteration(false);
+                let text = pane.inner.session.borrow().visible_lines().join("\n");
+                assert!(!text.contains("OLD_OFFER"));
+                if text.contains("NEW_OFFER") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "new offer never reached PTY");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        win.window().destroy();
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    #[gtk::test]
+    fn clipboard_change_invalidates_only_the_pending_offer() {
+        let _lock = crate::gtk_test_lock::lock();
+        let display = gdk::Display::default().unwrap();
+        let clipboard = display.clipboard();
+        let old = PasteOffer::watch(&clipboard, ClipboardTarget::Clipboard, "test", 1);
+        clipboard.emit_by_name::<()>("changed", &[]);
+        assert!(old.stale.get());
+        let latest = PasteOffer::watch(&clipboard, ClipboardTarget::Clipboard, "test", 2);
+        drop(old);
+        assert!(!latest.stale.get());
+        clipboard.emit_by_name::<()>("changed", &[]);
+        assert!(latest.stale.get());
+    }
+
     #[test]
-    fn paste_requests_supersede_and_cancel_old_callbacks() {
+    fn paste_requests_supersede_per_target_and_cancel_all() {
         let requests = PasteRequests::default();
-        let first = requests.begin();
-        assert!(requests.is_current(first));
+        let first_clipboard = requests.begin(ClipboardTarget::Clipboard);
+        let first_primary = requests.begin(ClipboardTarget::Primary);
+        assert!(requests.is_current(ClipboardTarget::Clipboard, first_clipboard));
+        assert!(requests.is_current(ClipboardTarget::Primary, first_primary));
 
-        let second = requests.begin();
-        assert!(!requests.is_current(first));
-        assert!(requests.is_current(second));
+        let second_clipboard = requests.begin(ClipboardTarget::Clipboard);
+        assert!(!requests.is_current(ClipboardTarget::Clipboard, first_clipboard));
+        assert!(requests.is_current(ClipboardTarget::Clipboard, second_clipboard));
+        assert!(
+            requests.is_current(ClipboardTarget::Primary, first_primary),
+            "a clipboard paste must not supersede a primary paste"
+        );
 
-        requests.cancel();
-        assert!(!requests.is_current(second));
+        let second_primary = requests.begin(ClipboardTarget::Primary);
+        assert!(!requests.is_current(ClipboardTarget::Primary, first_primary));
+        assert!(requests.is_current(ClipboardTarget::Primary, second_primary));
+        assert!(
+            requests.is_current(ClipboardTarget::Clipboard, second_clipboard),
+            "a primary paste must not supersede a clipboard paste"
+        );
+
+        requests.cancel("test");
+        assert!(!requests.is_current(ClipboardTarget::Clipboard, second_clipboard));
+        assert!(!requests.is_current(ClipboardTarget::Primary, second_primary));
+    }
+
+    #[test]
+    fn clipboard_marker_is_length_and_hash_without_contents() {
+        let marker = clipboard_marker("SECRET_CLIPBOARD_TEXT");
+        assert!(marker.starts_with("len:21,fnv1a64:"));
+        assert!(!marker.contains("SECRET"));
+        assert!(!marker.contains("CLIPBOARD"));
+        assert_eq!(marker, clipboard_marker("SECRET_CLIPBOARD_TEXT"));
+        assert_ne!(marker, clipboard_marker("SECRET_CLIPBOARD_TEXU"));
     }
 
     #[test]
@@ -2698,6 +2986,24 @@ mod tests {
     fn feed_output_chunk(pane: &TerminalPane, chunk: &[u8]) {
         pane.inner.session.borrow_mut().feed(chunk);
         pane.on_pane_output();
+    }
+
+    /// Pumps the main context until every marker is visible in the session.
+    fn pump_visible_all(pane: &TerminalPane, markers: &[&str]) -> String {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            context.iteration(false);
+            let text = pane.inner.session.borrow().visible_lines().join("\n");
+            if markers.iter().all(|marker| text.contains(marker)) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "markers {markers:?} never reached PTY:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn pump_visible(pane: &TerminalPane, marker: &str) -> String {
@@ -2905,7 +3211,7 @@ mod tests {
     }
 
     #[gtk::test]
-    fn drag_publishes_both_selections_only_on_release() {
+    fn drag_publishes_primary_only_on_release() {
         let _lock = crate::gtk_test_lock::lock();
         if gtk::init().is_err() || gdk::Display::default().is_none() {
             return;
@@ -2951,8 +3257,8 @@ mod tests {
         );
         assert_eq!(
             read_clipboard(&clipboard).as_deref(),
-            Some(selected.as_str()),
-            "a completed mouse drag must also reach desktop CLIPBOARD"
+            Some(KEEP),
+            "a mouse drag must not overwrite desktop CLIPBOARD"
         );
 
         clipboard.set_text(KEEP);
@@ -2963,9 +3269,211 @@ mod tests {
         let _ = std::fs::remove_file(theme_path);
     }
 
+    #[gtk::test]
+    fn drag_without_motion_completes_selection_and_middle_paste() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gdk::Display::default().is_none() {
+            return;
+        }
+        let theme_path = temp_theme_path("drag-no-motion");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let clipboard = pane.area().clipboard();
+        let primary = pane.area().primary_clipboard();
+        if !clipboard_usable(&clipboard, "DRAG_KEEP")
+            || !clipboard_usable(&primary, "primary-seed")
+        {
+            drop(win);
+            let _ = std::fs::remove_file(theme_path);
+            return;
+        }
+        pane.publish_clipboard_text(ClipboardTarget::Clipboard, "test-seed", "DRAG_KEEP");
+        pane.publish_clipboard_text(ClipboardTarget::Primary, "test-seed", "primary-seed");
+        pane.inner
+            .session
+            .borrow_mut()
+            .feed(b"\x1b[2J\x1b[H0123456789abcdefghijklmnopqrstuvwxyz");
+        let (x0, y0) = cell_center(&pane, 0, 2);
+        let (x1, y1) = cell_center(&pane, 0, 8);
+        // No motion events: release coordinates must complete the selection.
+        pane.on_press(gdk::BUTTON_PRIMARY, x0, y0);
+        pane.on_release(gdk::BUTTON_PRIMARY, x1, y1);
+        assert_eq!(
+            pane.selection_for_clipboard().as_deref(),
+            Some("345678"),
+            "release coordinates must complete the drag selection"
+        );
+        assert_eq!(
+            read_clipboard(&primary).as_deref(),
+            Some("345678"),
+            "drag release must publish PRIMARY"
+        );
+        assert_eq!(
+            read_clipboard(&clipboard).as_deref(),
+            Some("DRAG_KEEP"),
+            "drag release must leave CLIPBOARD untouched"
+        );
+        // Middle-click pastes the freshly dragged PRIMARY into the PTY.
+        pane.on_press(gdk::BUTTON_MIDDLE, x0, y0);
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            context.iteration(false);
+            let text = pane.inner.session.borrow().visible_lines().join("\n");
+            if text.matches("345678").count() >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "middle click did not paste the dragged text: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(win);
+        let _ = std::fs::remove_file(theme_path);
+    }
+
+    #[gtk::test]
+    fn middle_click_and_keyboard_paste_do_not_cancel_each_other() {
+        let _lock = crate::gtk_test_lock::lock();
+        if gtk::init().is_err() || gdk::Display::default().is_none() {
+            return;
+        }
+        let theme_path = temp_theme_path("paste-both-targets");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let clipboard = pane.area().clipboard();
+        let primary = pane.area().primary_clipboard();
+        if !clipboard_usable(&clipboard, "seed-clip")
+            || !clipboard_usable(&primary, "seed-primary")
+        {
+            drop(win);
+            let _ = std::fs::remove_file(theme_path);
+            return;
+        }
+        let (middle_x, middle_y) = cell_center(&pane, 0, 0);
+        for round in 0..10 {
+            let clipboard_marker = format!("C0000{round}");
+            let primary_marker = format!("P0000{round}");
+            pane.publish_clipboard_text(
+                ClipboardTarget::Clipboard,
+                "test-seed",
+                &clipboard_marker,
+            );
+            pane.publish_clipboard_text(ClipboardTarget::Primary, "test-seed", &primary_marker);
+            pane.inner.session.borrow_mut().feed(b"\x1b[2J\x1b[H");
+            glib::MainContext::default().iteration(false);
+            if round % 2 == 0 {
+                win.paste();
+                pane.on_press(gdk::BUTTON_MIDDLE, middle_x, middle_y);
+            } else {
+                pane.on_press(gdk::BUTTON_MIDDLE, middle_x, middle_y);
+                win.paste();
+            }
+            pump_visible_all(&pane, &[&clipboard_marker, &primary_marker]);
+        }
+        drop(win);
+        let _ = std::fs::remove_file(theme_path);
+    }
+
     /// Run only inside an isolated, focus-granting Wayland compositor.
     /// A second connection forces a real data-device transfer, bypassing
     /// GDK's in-process clipboard cache.
+    #[gtk::test]
+    #[ignore = "requires an isolated DELIMA display with no other windows"]
+    fn cross_process_terminal_paste() {
+        use std::io::Write;
+        let dir = PathBuf::from(std::env::var_os("DELIMA_TEST_RUNTIME").unwrap());
+        assert_eq!(std::env::var_os("XDG_RUNTIME_DIR").unwrap(), dir);
+        assert_eq!(std::env::var("WAYLAND_DISPLAY").unwrap(), "dtest");
+        let child = std::env::var_os("DELIMA_SECOND_TERMINAL").is_some();
+        let theme_path = temp_theme_path("two-terminals");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        let mut ipc =
+            std::os::unix::net::UnixStream::connect(dir.join("delima-shell.sock")).unwrap();
+        let wait = |condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal handoff timed out, child={child}"
+                );
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        win.present();
+        wait(&|| win.window().is_active());
+        // Initial mapping re-announces keyboard focus. Wait through the
+        // first frame before using activation as a signal to paste.
+        let settled = Instant::now() + Duration::from_millis(120);
+        wait(&|| Instant::now() >= settled && win.window().is_active());
+        let mut peer = None;
+        if !child {
+            select_text(&pane, "FIRST");
+            pane.copy_selection();
+            peer = Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "cross_process_terminal_paste", "--nocapture"])
+                    .env("DELIMA_SECOND_TERMINAL", "1")
+                    .spawn()
+                    .unwrap(),
+            );
+            wait(&|| !win.window().is_active());
+        }
+        for index in 0..60 {
+            wait(&|| win.window().is_active());
+            let expected = if child && index == 0 {
+                "FIRST".to_string()
+            } else if child {
+                format!("PARENT{}", index - 1)
+            } else {
+                format!("CHILD{index}")
+            };
+            // The previous iteration alternates explicit copy (CLIPBOARD)
+            // and drag release (PRIMARY); read the matching target.
+            if index >= 2 && index % 2 == 0 {
+                pane.paste_primary();
+            } else {
+                pane.paste();
+            }
+            wait(&|| {
+                pane.inner
+                    .session
+                    .borrow()
+                    .visible_lines()
+                    .join("")
+                    .contains(&expected)
+            });
+            let message = if child {
+                format!("CHILD{index}")
+            } else {
+                format!("PARENT{index}")
+            };
+            select_text(&pane, &message);
+            if index % 2 == 0 {
+                pane.copy_selection();
+            } else {
+                pane.copy_drag_selection();
+            }
+            writeln!(ipc, "focus-window {}", if child { 1 } else { 2 }).unwrap();
+            wait(&|| !win.window().is_active());
+        }
+        wait(&|| win.window().is_active());
+        if let Some(mut process) = peer {
+            assert!(process.wait().unwrap().success());
+        }
+        win.window().destroy();
+        let _ = std::fs::remove_file(theme_path);
+    }
+
     #[gtk::test]
     #[ignore = "requires two focused windows on an isolated Wayland display"]
     fn drag_reaches_another_wayland_client() {
@@ -2988,10 +3496,11 @@ mod tests {
         pane.inner.session.borrow_mut().feed(b"\x1b[2J\x1b[H0123456789");
         let (x0, y0) = cell_center(&pane, 0, 2);
         let (x1, y1) = cell_center(&pane, 0, 8);
+        // A quick drag can release before GTK delivers any motion. A
+        // previous clipboard value must not survive that gesture.
+        pane.publish_clipboard_text(ClipboardTarget::Clipboard, "test-old", "OLD");
         pane.on_press(gdk::BUTTON_PRIMARY, x0, y0);
-        pane.on_motion(x1, y1);
         pane.on_release(gdk::BUTTON_PRIMARY, x1, y1);
-        pane.area().display().flush();
 
         let other = gdk::Display::open(None).expect("second Wayland connection");
         let receiver = gtk::Window::new();
@@ -2999,7 +3508,11 @@ mod tests {
         receiver.present();
         wait_active(&receiver);
         assert!(!other.clipboard().is_local());
-        assert_eq!(read_clipboard(&other.clipboard()).as_deref(), Some("345678"));
+        assert_eq!(
+            read_clipboard(&other.clipboard()).as_deref(),
+            Some("OLD"),
+            "a drag must leave CLIPBOARD untouched"
+        );
         assert_eq!(read_clipboard(&other.primary_clipboard()).as_deref(), Some("345678"));
         receiver.destroy();
         win.window().destroy();
@@ -3277,7 +3790,16 @@ mod tests {
             "a split focuses the new pane"
         );
 
-        let generation = |pane: &TerminalPane| pane.inner.paste_requests.generation.get();
+        let clipboard_generation = |pane: &TerminalPane| {
+            pane.inner
+                .paste_requests
+                .generation(ClipboardTarget::Clipboard)
+        };
+        let primary_generation = |pane: &TerminalPane| {
+            pane.inner
+                .paste_requests
+                .generation(ClipboardTarget::Primary)
+        };
         let clipboard = first.area().clipboard();
         let clipboard_ready = clipboard_usable(&clipboard, "split-sentinel");
 
@@ -3295,11 +3817,11 @@ mod tests {
 
         // Middle click focuses and pastes into the clicked pane.
         let (middle_x, middle_y) = cell_center(&first, 0, 0);
-        let before = generation(&first);
+        let before = primary_generation(&first);
         first.on_press(gdk::BUTTON_MIDDLE, middle_x, middle_y);
         assert_eq!(win.active_pane().map(|pane| pane.id()), Some(first_id));
         assert!(
-            generation(&first) > before,
+            primary_generation(&first) > before,
             "middle click must paste into the pane it focused"
         );
 
@@ -3332,27 +3854,30 @@ mod tests {
 
         // `paste()` reads the clipboard for the focused pane only.
         win.focus_direction(crate::layout::Direction::Right);
-        let (first_before, second_before) = (generation(&first), generation(&second));
+        let (first_before, second_before) = (
+            clipboard_generation(&first),
+            clipboard_generation(&second),
+        );
         win.paste();
         assert!(
-            generation(&second) > second_before,
+            clipboard_generation(&second) > second_before,
             "paste must target the focused second pane"
         );
         assert_eq!(
-            generation(&first),
+            clipboard_generation(&first),
             first_before,
             "paste must not touch the unfocused pane"
         );
 
         win.focus_direction(crate::layout::Direction::Left);
-        let first_before = generation(&first);
-        let second_before = generation(&second);
+        let first_before = clipboard_generation(&first);
+        let second_before = clipboard_generation(&second);
         win.paste();
         assert!(
-            generation(&first) > first_before,
+            clipboard_generation(&first) > first_before,
             "paste must follow directional focus"
         );
-        assert_eq!(generation(&second), second_before);
+        assert_eq!(clipboard_generation(&second), second_before);
 
         drop(win);
         let _ = std::fs::remove_file(theme_path);
