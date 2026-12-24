@@ -1746,6 +1746,16 @@ button.tupai-inspector-section-header:focus-visible {
   padding: 2px 10px 12px;
 }
 
+/* Static section: the header is a plain label, not a toggle button. */
+.tupai-inspector-section-static > .tupai-inspector-section-header {
+  min-height: 26px;
+  padding: 4px 10px;
+}
+
+.tupai-inspector-section-static > .tupai-inspector-section-header:hover {
+  background-color: transparent;
+}
+
 /* --------------------------------------------------------- drawing color */
 
 button.tupai-color-button {
@@ -1754,7 +1764,7 @@ button.tupai-color-button {
 }
 
 .tupai-color-picker {
-  min-width: 210px;
+  min-width: 0;
 }
 
 .popover.tupai-color-popover > contents {
@@ -1782,4 +1792,41 @@ button.tupai-color-button {
 .tupai-palette-swatch-wrap.tupai-palette-selected {
   border-color: @cr_accent;
   box-shadow: 0 0 0 1px alpha(@cr_accent, 0.55);
+}
+
+/* --------------------------------------------------------- number fields */
+/* Compact numeric entry that doubles as a drag slider. */
+.tupai-number-field {
+  min-height: 26px;
+}
+
+entry.tupai-number-entry {
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid @cr_border;
+  background-color: @cr_bg;
+  background-image: none;
+  color: @cr_text;
+  font-family: monospace;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+entry.tupai-number-entry:focus-within {
+  border-color: @cr_accent;
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
+}
+
+.tupai-number-suffix {
+  font-size: 11px;
+  color: @cr_text_muted;
+  min-width: 10px;
+}
+
+/* Horizontal tool rail variant (placed inside a top bar). */
+.tupai-tool-rail-horizontal {
+  padding: 2px 0;
+  background-color: transparent;
+  border-right: none;
 }

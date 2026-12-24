@@ -169,3 +169,169 @@ button.paint-layer-icon-button:hover {
 .paint-dialog-error {
   color: @cr_error;
 }
+
+/* Left column: brush list on top, color picker below. */
+.paint-left-panel {
+  background-color: @cr_surface;
+  border-right: 1px solid @cr_border;
+}
+
+.paint-panel-header {
+  padding: 5px 10px 3px;
+}
+
+.paint-section-title {
+  font-weight: bold;
+  font-size: 12px;
+}
+
+.paint-panel-scroll {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.paint-panel-scroll > viewport {
+  background-color: transparent;
+}
+
+.paint-brush-list {
+  padding: 0 6px 4px;
+}
+
+button.paint-brush-row {
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-image: none;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+button.paint-brush-row:hover {
+  background-image: none;
+  background-color: @cr_hover;
+}
+
+button.paint-brush-row:active {
+  background-image: none;
+  background-color: @cr_active;
+}
+
+button.paint-brush-row.paint-brush-row-selected {
+  background-image: none;
+  background-color: @cr_accent_soft;
+  border-color: alpha(@cr_accent, 0.48);
+}
+
+.paint-brush-name {
+  font-weight: bold;
+  font-size: 12px;
+}
+
+.paint-color-panel {
+  border-top: 1px solid @cr_border;
+}
+
+.paint-color-body {
+  padding: 0 10px 10px;
+}
+
+/* Right side panel tabs. */
+.paint-side-panel {
+  background-color: @cr_surface;
+}
+
+.paint-tab-page {
+  background-color: @cr_surface;
+}
+
+.paint-tab-switcher {
+  background-color: transparent;
+}
+
+.paint-tab-switcher button {
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+/* Layer list and its toolbar. */
+.paint-layer-tools {
+  margin-bottom: 2px;
+}
+
+button.paint-layer-tool-button {
+  min-width: 30px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text_muted;
+  box-shadow: none;
+}
+
+button.paint-layer-tool-button:hover {
+  background-image: none;
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.paint-layer-scroll {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.paint-layer-scroll > viewport {
+  background-color: transparent;
+}
+
+.paint-layer-handle {
+  opacity: 0.45;
+  margin-right: 2px;
+}
+
+.paint-layer-type-icon {
+  opacity: 0.7;
+}
+
+togglebutton.paint-layer-toggle {
+  min-height: 26px;
+  padding: 2px 6px;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+  background-image: none;
+  background-color: transparent;
+  color: @cr_text_muted;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+togglebutton.paint-layer-toggle:hover {
+  background-color: @cr_hover;
+}
+
+togglebutton.paint-layer-toggle:checked {
+  background-color: @cr_accent_soft;
+  border-color: alpha(@cr_accent, 0.48);
+  color: @cr_accent;
+}
+
+/* The cursor ring overlay draws its own brush indicator; no background. */
+.paint-cursor-ring {
+  background-color: transparent;
+}
+
+/* Keep the options bar a constant height so switching tools never resizes
+   the window: every page is a single row of 30px-tall controls. */
+.paint-options-bar {
+  min-height: 40px;
+}
+
+.paint-options-content {
+  min-height: 32px;
+}

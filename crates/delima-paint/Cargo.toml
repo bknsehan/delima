@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 tupai = { path = "../tupai" }
 gtk.workspace = true
+delima-paint-gl = { path = "../delima-paint-gl" }
 
 [lints]
 workspace = true

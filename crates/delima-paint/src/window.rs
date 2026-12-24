@@ -11,13 +11,14 @@ use delima_paint::document::{BlendMode, Document, LayerId, MAX_DIMENSION};
 use delima_paint::draft::DraftStore;
 use delima_paint::effects::ImageEffects;
 use delima_paint::model::{
-    APP_NAME, BRUSH_PRESETS, DirtyChoice, FillReference, GradientMode, MOUSE_PRESSURE,
+    APP_NAME, BRUSH_PRESETS, BrushMode, BrushPreset, DirtyChoice, FillReference, GradientMode, MOUSE_PRESSURE,
     PNG_EXTENSION, PROJECT_EXTENSION, PaintError, PaintState, PendingAction,
-    STYLUS_FALLBACK_PRESSURE, StrokeUpdate, TOOL_BRUSH, TOOL_ERASER, TOOL_EYEDROPPER, TOOL_FILL,
+    STYLUS_FALLBACK_PRESSURE, StrokeUpdate, TOOL_BRUSH, TOOL_EYEDROPPER, TOOL_FILL,
     TOOL_GRADIENT, TOOL_PAN, TOOL_SELECT_FREEHAND, TOOL_SELECT_RECT, TOOL_TRANSFORM, Tool,
     resolve_png_path, resolve_project_path,
 };
 use delima_paint::png::ExportOptions;
+use delima_paint::gpu::{CanvasPalette, GpuCanvas};
 use delima_paint::renderer::{DirtyTileTracker, TileCache};
 use delima_paint::selection::SelectionShape;
 use delima_paint::stroke::StabilizationMode;
@@ -30,21 +31,24 @@ use gtk::gio::prelude::*;
 use gtk::glib::{self, Propagation};
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, CheckButton, CssProvider, DrawingArea, DropDown, DropTarget,
-    Entry, EventControllerKey, EventControllerMotion, EventControllerScroll,
-    EventControllerScrollFlags, GestureDrag, GestureStylus, Image, Label, Orientation, PolicyType,
-    Popover, Scale, ScrolledWindow, Separator, Stack, Window,
+    Align, Box as GtkBox, Button, CheckButton, CssProvider, DrawingArea, DropDown,
+    DropTarget, Entry, EventControllerKey, EventControllerLegacy, EventControllerMotion,
+    EventControllerScroll, EventControllerScrollFlags, GLArea, GestureDrag, GestureStylus, Image,
+    Label, Orientation, Overlay, PolicyType, Popover, ScrolledWindow, Stack, StackSwitcher,
+    ToggleButton, Window,
 };
 use tupai::{
-    DrawingColor, ThemeManager, TupaiColorButton, TupaiColorPicker, TupaiDialog, TupaiFileFilter,
-    TupaiFilePicker, TupaiFilePickerMode, TupaiInspector, TupaiPalette, TupaiToolRail, TupaiWindow,
-    context_menu, style,
+    DrawingColor, NumberFieldSpec, ThemeManager, TupaiColorButton, TupaiColorPicker, TupaiDialog,
+    TupaiFileFilter, TupaiFilePicker, TupaiFilePickerMode, TupaiNumberField, TupaiPalette,
+    TupaiSection, TupaiToolRail, TupaiWindow, context_menu, style,
 };
 
 const APP_CSS: &str = include_str!("style.css");
 const DRAFT_DELAY_MS: u64 = 900;
 const DEFAULT_DOC_WIDTH: f64 = 1024.0;
 const DEFAULT_DOC_HEIGHT: f64 = 640.0;
+/// Keyboard/button view rotation step (15 degrees).
+const ROTATE_STEP: f64 = std::f64::consts::PI / 12.0;
 
 thread_local! {
     static STYLE_INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -90,6 +94,9 @@ fn rgba8(color: DrawingColor) -> delima_paint::Rgba8 {
 fn tool_cursor(tool: Tool) -> &'static str {
     match tool {
         Tool::Pan => "grab",
+        // Brush/eraser draw their own size ring on a dedicated overlay layer;
+        // hide the OS pointer so only the ring is visible.
+        Tool::Brush => "none",
         _ => "crosshair",
     }
 }
@@ -655,6 +662,7 @@ struct CanvasRenderer {
     cache: TileCache,
     surfaces: HashMap<TileCoord, Option<cairo::ImageSurface>>,
     dirty: DirtyTileTracker,
+    full_upload: bool,
 }
 
 impl CanvasRenderer {
@@ -663,6 +671,7 @@ impl CanvasRenderer {
             cache: TileCache::new(),
             surfaces: HashMap::new(),
             dirty: DirtyTileTracker::new(),
+            full_upload: true,
         }
     }
 
@@ -674,21 +683,118 @@ impl CanvasRenderer {
         self.cache.clear();
         self.surfaces.clear();
         self.dirty.clear();
+        self.full_upload = true;
     }
 
-    fn prepare_tile(&mut self, document: &Document, coord: TileCoord, effects: ImageEffects) {
-        if self.surfaces.contains_key(&coord) && !self.dirty.is_dirty(coord) {
-            return;
+    fn mark_full_upload(&mut self) {
+        self.full_upload = true;
+    }
+
+    fn take_full_upload(&mut self) -> bool {
+        std::mem::replace(&mut self.full_upload, false)
+    }
+
+    /// Prepares `coord` for drawing and returns whether its composited bytes
+    /// were refreshed (changed or first time).
+    /// Refreshes `coord` only when it is dirty or not cached yet. The cache
+    /// itself is the source of truth for both the GL and Cairo paths; the
+    /// Cairo surface map is an extra layer used only by the CPU fallback.
+    fn prepare_tile(
+        &mut self,
+        document: &Document,
+        coord: TileCoord,
+        effects: ImageEffects,
+        want_surface: bool,
+    ) -> bool {
+        let cached = self.cache.get(coord).is_some();
+        let dirty = self.dirty.take(coord);
+        if cached && !dirty {
+            // CPU fallback may need a surface for a tile cached by the GL path.
+            if want_surface && !self.surfaces.contains_key(&coord) {
+                let surface = self.cache.get(coord).and_then(make_surface);
+                self.surfaces.insert(coord, surface);
+            }
+            return false;
         }
-        let _ = self.dirty.take(coord);
         let changed = match self.cache.refresh_with_effects(document, coord, effects) {
             Ok(changed) => changed,
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if changed || !self.surfaces.contains_key(&coord) {
+        if want_surface && (changed || !self.surfaces.contains_key(&coord)) {
             let surface = self.cache.get(coord).and_then(make_surface);
             self.surfaces.insert(coord, surface);
         }
+        changed
+    }
+
+    /// Composites and uploads every tile of the document (used on resize,
+    /// undo, effect changes, and the first frame).
+    fn upload_all_tiles(
+        &mut self,
+        gpu: &mut GpuCanvas,
+        document: &Document,
+        effects: ImageEffects,
+    ) {
+        let tiles_x = document.width().div_ceil(TILE_SIZE);
+        let tiles_y = document.height().div_ceil(TILE_SIZE);
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let coord = TileCoord::new(tx as u16, ty as u16);
+                self.prepare_tile(document, coord, effects, false);
+                self.upload_tile(gpu, document, tx, ty, coord);
+            }
+        }
+    }
+
+    /// Uploads the tiles that were marked dirty since the last frame. The GL
+    /// path never rebuilds surfaces, so this is O(dirty tiles), not O(document).
+    fn upload_dirty_tiles(
+        &mut self,
+        gpu: &mut GpuCanvas,
+        document: &Document,
+        effects: ImageEffects,
+    ) {
+        let coords = self.dirty.drain();
+        for coord in coords {
+            let tx = u32::from(coord.tx);
+            let ty = u32::from(coord.ty);
+            if tx * TILE_SIZE >= document.width() || ty * TILE_SIZE >= document.height() {
+                continue;
+            }
+            let changed = match self.cache.refresh_with_effects(document, coord, effects) {
+                Ok(changed) => changed,
+                Err(_) => continue,
+            };
+            if !changed {
+                continue;
+            }
+            self.upload_tile(gpu, document, tx, ty, coord);
+        }
+    }
+
+    fn upload_tile(
+        &self,
+        gpu: &mut GpuCanvas,
+        document: &Document,
+        tx: u32,
+        ty: u32,
+        coord: TileCoord,
+    ) {
+        let Some(bytes) = self.cache.get(coord) else {
+            return;
+        };
+        let x0 = tx * TILE_SIZE;
+        let y0 = ty * TILE_SIZE;
+        let tile_w = (document.width() - x0).min(TILE_SIZE) as i32;
+        let tile_h = (document.height() - y0).min(TILE_SIZE) as i32;
+        gpu.upload_tile(
+            x0 as i32,
+            y0 as i32,
+            tile_w,
+            tile_h,
+            TILE_SIZE as i32,
+            bytes,
+        );
     }
 
     fn surface(&self, coord: &TileCoord) -> Option<&cairo::ImageSurface> {
@@ -722,42 +828,6 @@ fn make_surface(rgba: &[u8]) -> Option<cairo::ImageSurface> {
     cairo::ImageSurface::create_for_data(premul, cairo::Format::ARgb32, side, side, side * 4).ok()
 }
 
-fn paint_checkerboard(
-    cr: &cairo::Context,
-    clip: (f64, f64, f64, f64),
-    canvas: (f64, f64, f64, f64),
-) {
-    let cell = 12.0_f64;
-    let x0 = clip.0.max(canvas.0);
-    let y0 = clip.1.max(canvas.1);
-    let x1 = (clip.0 + clip.2).min(canvas.0 + canvas.2);
-    let y1 = (clip.1 + clip.3).min(canvas.1 + canvas.3);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    cr.save().ok();
-    cr.rectangle(canvas.0, canvas.1, canvas.2, canvas.3);
-    cr.clip();
-    let start_col = ((x0 - canvas.0) / cell).floor() as i64;
-    let end_col = ((x1 - canvas.0) / cell).ceil() as i64;
-    let start_row = ((y0 - canvas.1) / cell).floor() as i64;
-    let end_row = ((y1 - canvas.1) / cell).ceil() as i64;
-    for row in start_row..end_row {
-        for col in start_col..end_col {
-            if (row + col).rem_euclid(2) == 0 {
-                cr.set_source_rgb(0.93, 0.94, 0.96);
-            } else {
-                cr.set_source_rgb(0.84, 0.86, 0.90);
-            }
-            let x = canvas.0 + col as f64 * cell;
-            let y = canvas.1 + row as f64 * cell;
-            cr.rectangle(x, y, cell, cell);
-            let _ = cr.fill();
-        }
-    }
-    cr.restore().ok();
-}
-
 fn paint_dashed_path(cr: &cairo::Context, points: &[(f64, f64)], closed: bool) {
     if points.len() < 2 {
         return;
@@ -784,16 +854,28 @@ fn paint_dashed_path(cr: &cairo::Context, points: &[(f64, f64)], closed: bool) {
     cr.restore().ok();
 }
 
-fn doc_to_widget(canvas_x: f64, canvas_y: f64, scale: f64, point: (f64, f64)) -> (f64, f64) {
-    (canvas_x + point.0 * scale, canvas_y + point.1 * scale)
-}
-
 // --------------------------------------------------------------- window
 
 #[derive(Clone, Copy)]
 struct PanBase {
     view: ViewTransform,
 }
+
+/// Ctrl+drag navigation gesture: horizontal drag rotates the view around its
+/// center, vertical drag zooms around the gesture's anchor point.
+#[derive(Clone, Copy)]
+struct NavGesture {
+    start_x: f64,
+    start_y: f64,
+    anchor_x: f64,
+    anchor_y: f64,
+    base_view: ViewTransform,
+}
+
+/// Vertical drag pixels per e-fold zoom, matching Artana's pen zoom feel.
+const NAV_ZOOM_SCALE: f64 = 180.0;
+/// Horizontal drag radians per pixel for Ctrl+drag rotation.
+const NAV_ROTATE_PER_PX: f64 = 0.008;
 
 #[derive(Clone)]
 struct SelectionDrag {
@@ -816,17 +898,20 @@ struct TransformDrag {
     start_dy: f32,
 }
 
+/// Active pointer-driven layer reorder: source layer and pointer y in list
+/// coordinates at press time.
+#[derive(Clone, Copy)]
+struct LayerDrag {
+    source: LayerId,
+    start_list_y: f64,
+}
+
 struct EffectControls {
-    brightness: Scale,
-    brightness_value: Label,
-    contrast: Scale,
-    contrast_value: Label,
-    saturation: Scale,
-    saturation_value: Label,
-    hue: Scale,
-    hue_value: Label,
-    blur: Scale,
-    blur_value: Label,
+    brightness: TupaiNumberField,
+    contrast: TupaiNumberField,
+    saturation: TupaiNumberField,
+    hue: TupaiNumberField,
+    blur: TupaiNumberField,
     apply: Button,
     cancel: Button,
 }
@@ -834,62 +919,75 @@ struct EffectControls {
 pub struct PaintWindow {
     window: TupaiWindow,
     state: RefCell<PaintState>,
-    canvas: DrawingArea,
+    canvas: GLArea,
+    overlay: DrawingArea,
     renderer: RefCell<CanvasRenderer>,
+    gpu: RefCell<GpuCanvas>,
+    gl_ready: Cell<bool>,
+    theme: ThemeManager,
     view: Cell<ViewTransform>,
     fit_mode: Cell<bool>,
+    rotation: Cell<f64>,
+    mirror: Cell<bool>,
+    last_pressure: Cell<(f32, f32, f32)>,
+    rotation_label: Label,
     pan_drag: Cell<Option<PanBase>>,
     mouse_stroke: Cell<bool>,
     stylus_stroke: Cell<bool>,
     last_pointer: Cell<(f64, f64)>,
     window_pointer: Cell<(f64, f64)>,
+    pointer_inside: Cell<bool>,
+    cursor_ring: DrawingArea,
+    eraser_tip_active: Cell<bool>,
+    pen_button_eraser: Cell<bool>,
+    pan_button_active: Cell<bool>,
+    nav_gesture: Cell<Option<NavGesture>>,
+    stylus_nav: Cell<bool>,
+    stroke_mode_override: Cell<Option<BrushMode>>,
+    mode_button: Button,
+    pen_hold_check: CheckButton,
     status_label: Label,
     zoom_label: Label,
-    tool_label: Label,
     undo_button: Button,
     redo_button: Button,
     layer_list: GtkBox,
     tool_rail: TupaiToolRail,
     color_picker: TupaiColorPicker,
     color_button: TupaiColorButton,
-    size_scale: Scale,
-    size_value: Label,
-    opacity_scale: Scale,
-    opacity_value: Label,
-    stabilizer_scale: Scale,
-    stabilizer_value: Label,
+    size_field: TupaiNumberField,
+    opacity_field: TupaiNumberField,
+    stabilizer_field: TupaiNumberField,
     stabilization_dropdown: DropDown,
-    hardness_scale: Scale,
-    hardness_value: Label,
-    flow_scale: Scale,
-    flow_value: Label,
-    pressure_curve_scale: Scale,
-    pressure_curve_value: Label,
+    hardness_field: TupaiNumberField,
+    flow_field: TupaiNumberField,
+    pressure_curve_field: TupaiNumberField,
     tilt_check: CheckButton,
-    tilt_strength_scale: Scale,
-    tilt_strength_value: Label,
-    fill_tolerance_scale: Scale,
-    fill_tolerance_value: Label,
+    tilt_strength_field: TupaiNumberField,
+    fill_tolerance_field: TupaiNumberField,
     fill_ref_active: CheckButton,
     fill_ref_visible: CheckButton,
     gradient_linear: CheckButton,
     gradient_radial: CheckButton,
-    transform_scale: Scale,
-    transform_scale_value: Label,
-    transform_angle: Scale,
-    transform_angle_value: Label,
+    transform_scale: TupaiNumberField,
+    transform_angle: TupaiNumberField,
     transform_apply_button: Button,
     transform_cancel_button: Button,
     options_stack: Stack,
     preset_buttons: Vec<(usize, Button)>,
+    brush_previews: Vec<DrawingArea>,
+    brush_preview_color: Rc<Cell<DrawingColor>>,
+    selected_preset: Cell<Option<usize>>,
     color_palette: TupaiPalette,
     selection_label: Label,
     selection_clear_buttons: Vec<Button>,
-    layer_opacity_scale: Scale,
-    layer_opacity_value: Label,
+    layer_opacity_field: TupaiNumberField,
     blend_dropdown: DropDown,
-    alpha_lock_check: CheckButton,
-    clipping_check: CheckButton,
+    alpha_lock_toggle: ToggleButton,
+    clipping_toggle: ToggleButton,
+    layer_tool_buttons: Vec<(Button, &'static str)>,
+    layer_rows: RefCell<Vec<(LayerId, GtkBox, Image, bool)>>,
+    layer_drag: Cell<Option<LayerDrag>>,
+    dummy_effect_buttons: Vec<(Button, &'static str)>,
     effects_controls: EffectControls,
     effects_preview: RefCell<Option<ImageEffects>>,
     selection_drag: RefCell<Option<SelectionDrag>>,
@@ -907,33 +1005,130 @@ pub struct PaintWindow {
     pending_input_at: Cell<Option<Instant>>,
 }
 
-fn scale_group(
+fn number_group(
     title: &str,
     tooltip: &str,
-    min: f64,
-    max: f64,
-    step: f64,
+    spec: NumberFieldSpec,
     value: f64,
-    width: i32,
-) -> (GtkBox, Scale, Label) {
+) -> (GtkBox, TupaiNumberField) {
     let label = Label::new(Some(title));
     label.add_css_class("paint-option-label");
-    let scale = Scale::with_range(Orientation::Horizontal, min, max, step);
-    scale.set_draw_value(false);
-    scale.set_size_request(width, -1);
-    scale.set_value(value);
-    scale.set_tooltip_text(Some(tooltip));
-    scale.update_property(&[gtk::accessible::Property::Label(tooltip)]);
-    let value_label = Label::new(Some(""));
-    value_label.add_css_class("paint-option-value");
-    value_label.set_width_chars(6);
-    value_label.set_xalign(0.0);
+    let field = TupaiNumberField::new(spec, value);
+    field.widget().set_tooltip_text(Some(tooltip));
+    field
+        .entry()
+        .update_property(&[gtk::accessible::Property::Label(tooltip)]);
     let group = GtkBox::new(Orientation::Horizontal, 6);
     group.set_valign(Align::Center);
     group.append(&label);
-    group.append(&scale);
-    group.append(&value_label);
-    (group, scale, value_label)
+    group.append(field.widget());
+    (group, field)
+}
+
+/// Toolbar icon button for the layer list.
+fn layer_tool_button(icon_name: &str, tooltip: &str) -> Button {
+    let button = Button::from_icon_name(icon_name);
+    button.add_css_class("paint-layer-tool-button");
+    button.add_css_class(style::FLAT);
+    button.set_tooltip_text(Some(tooltip));
+    button.set_hexpand(true);
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
+}
+
+/// Pointer y in the layer list's own coordinates for a raw pointer `event`.
+fn layer_drag_list_y(window: &PaintWindow, event: &gdk::Event) -> Option<f64> {
+    let bounds = window.layer_list.compute_bounds(window.window.window())?;
+    let (_, wy) = event.position()?;
+    Some(wy - f64::from(bounds.y()))
+}
+
+/// Paints a sample stroke for `preset` across `width`x`height`, using the
+/// preset's size, opacity, hardness, flow and pressure response so each brush
+/// row shows what it will look like.
+fn paint_brush_preview(
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    preset: &BrushPreset,
+    color: DrawingColor,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let rgb = (f64::from(color.r) / 255.0, f64::from(color.g) / 255.0, f64::from(color.b) / 255.0);
+    // Light checkerboard backdrop so strokes read in any drawing color.
+    let cell: f64 = 5.0;
+    let mut row = 0usize;
+    let mut y = 0.0;
+    while y < height {
+        let mut col = 0usize;
+        let mut x = 0.0;
+        while x < width {
+            if (row + col) % 2 == 0 {
+                cr.set_source_rgb(0.93, 0.94, 0.96);
+            } else {
+                cr.set_source_rgb(0.83, 0.85, 0.89);
+            }
+            cr.rectangle(x, y, cell.min(width - x), cell.min(height - y));
+            let _ = cr.fill();
+            x += cell;
+            col += 1;
+        }
+        y += cell;
+        row += 1;
+    }
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.18);
+    cr.set_line_width(1.0);
+    cr.rectangle(0.5, 0.5, (width - 1.0).max(0.0), (height - 1.0).max(0.0));
+    let _ = cr.stroke();
+    // The sample line is a gentle S-curve, like a pen flick.
+    let steps = (width.max(8.0)) as usize;
+    let mut points = Vec::with_capacity(steps);
+    for step in 0..=steps {
+        let t = step as f64 / steps as f64;
+        let x = 4.0 + t * (width - 8.0);
+        let y = height * 0.5 + (t * std::f64::consts::TAU).sin() * height * 0.22;
+        let pressure = (0.35 + 0.65 * (t * std::f64::consts::PI).sin()).clamp(0.0, 1.0);
+        points.push((x, y, pressure));
+    }
+    // Match the engine: radius scales with pressure, flow and opacity give the
+    // stroke's alpha, hardness gives a soft edge below 1.0.
+    let shaped = |pressure: f64| -> f64 { pressure.powf(f64::from(preset.pressure_curve)) };
+    let base_radius = (f64::from(preset.size) * 0.5).clamp(1.0, height * 0.5 - 1.0);
+    let alpha = (f64::from(preset.opacity) * f64::from(preset.flow)).clamp(0.05, 1.0);
+    let hardness = f64::from(preset.hardness);
+    cr.save().ok();
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    for pair in points.windows(2) {
+        let (x0, y0, p0) = pair[0];
+        let (x1, y1, p1) = pair[1];
+        let pressure = shaped((p0 + p1) * 0.5);
+        let radius = (base_radius * (0.25 + 0.75 * pressure)).max(0.6);
+        let width = radius * 2.0;
+        if hardness >= 0.85 {
+            cr.set_source_rgba(rgb.0, rgb.1, rgb.2, alpha);
+            cr.set_line_width(width);
+            cr.move_to(x0, y0);
+            cr.line_to(x1, y1);
+            let _ = cr.stroke();
+        } else {
+            // Soft brush: layered strokes approximate the hardness falloff.
+            let layers = 4;
+            for layer in 0..layers {
+                let t = (layer + 1) as f64 / layers as f64;
+                let layer_radius = radius * (0.35 + 0.65 * t);
+                let layer_alpha = alpha * (0.35 + 0.65 * t) * (1.0 - hardness * 0.5);
+                cr.set_source_rgba(rgb.0, rgb.1, rgb.2, layer_alpha.clamp(0.03, 1.0));
+                cr.set_line_width(layer_radius * 2.0);
+                cr.move_to(x0, y0);
+                cr.line_to(x1, y1);
+                let _ = cr.stroke();
+            }
+        }
+    }
+    cr.restore().ok();
 }
 
 fn tool_glyph(tool: Tool) -> DrawingArea {
@@ -956,17 +1151,6 @@ fn tool_glyph(tool: Tool) -> DrawingArea {
                 cr.curve_to(w * 0.46, h * 0.76, w * 0.34, h * 0.84, w * 0.22, h * 0.78);
                 cr.close_path();
                 let _ = cr.fill();
-            }
-            Tool::Eraser => {
-                cr.save().ok();
-                cr.translate(w * 0.5, h * 0.5);
-                cr.rotate(-0.72);
-                cr.rectangle(-w * 0.32, -h * 0.24, w * 0.64, h * 0.48);
-                let _ = cr.stroke();
-                cr.move_to(0.0, -h * 0.24);
-                cr.line_to(0.0, h * 0.24);
-                let _ = cr.stroke();
-                cr.restore().ok();
             }
             Tool::Fill => {
                 cr.move_to(w * 0.20, h * 0.52);
@@ -1094,6 +1278,12 @@ fn stylus_input(gesture: &GestureStylus) -> (f32, f32, f32) {
     )
 }
 
+fn stylus_is_eraser(gesture: &GestureStylus) -> bool {
+    gesture
+        .device_tool()
+        .is_some_and(|tool| tool.tool_type() == gdk::DeviceToolType::Eraser)
+}
+
 fn is_stylus_event(gesture: &impl IsA<gtk::Gesture>) -> bool {
     let controller: &gtk::EventController = gesture.as_ref().upcast_ref();
     controller
@@ -1132,18 +1322,9 @@ impl PaintWindow {
         let initial_color = drawing_color(state.color());
 
         let window = TupaiWindow::new(application, APP_NAME);
-        window.window().set_default_size(1080, 700);
-        // Open at a comfortable editing size (matching the compositor's
-        // minimum-request behaviour), then allow narrowing once mapped.
-        window.window().set_size_request(920, 620);
+        window.window().set_default_size(1180, 720);
         window.window().set_title(Some(APP_NAME));
         window.header().set_subtitle(Some("Untitled · 1024×640"));
-        {
-            let handle = window.window().clone();
-            glib::timeout_add_local_once(Duration::from_millis(160), move || {
-                handle.set_size_request(760, 480);
-            });
-        }
 
         // Header: File menu, Undo, Redo.
         let menu_body = context_menu::body();
@@ -1190,11 +1371,10 @@ impl PaintWindow {
         window.header().pack_end(&redo_button);
         window.header().pack_end(&undo_button);
 
-        // Tool rail.
-        let tool_rail = TupaiToolRail::new();
+        // Tools live in the header bar, to the right of the File menu.
+        let tool_rail = TupaiToolRail::new_horizontal();
         for (id, tool, tip) in [
-            (TOOL_BRUSH, Tool::Brush, "Brush (B)"),
-            (TOOL_ERASER, Tool::Eraser, "Eraser (E)"),
+            (TOOL_BRUSH, Tool::Brush, "Brush (B) — X switches paint/erase"),
             (TOOL_FILL, Tool::Fill, "Fill (F)"),
             (TOOL_EYEDROPPER, Tool::Eyedropper, "Eyedropper (I)"),
             (TOOL_SELECT_RECT, Tool::SelectRect, "Rect Select (M)"),
@@ -1209,40 +1389,27 @@ impl PaintWindow {
         ] {
             let _ = tool_rail.add_tool_widget(id, &tool_glyph(tool), tip);
         }
+        window.header().pack_start(tool_rail.widget());
 
         // Contextual options bar.
-        let tool_label = Label::new(Some("Brush"));
-        tool_label.add_css_class("paint-options-title");
-        let (size_group, size_scale, size_value) = scale_group(
+        let (size_group, size_field) = number_group(
             "Size",
-            "Brush diameter in pixels",
-            1.0,
-            96.0,
-            1.0,
+            "Brush diameter in pixels — type or drag",
+            NumberFieldSpec::new(1.0, 96.0, 1.0, 0, "px"),
             f64::from(state.brush_size()),
-            80,
         );
-        size_value.set_label(&format!("{:.0} px", state.brush_size()));
-        let (opacity_group, opacity_scale, opacity_value) = scale_group(
+        let (opacity_group, opacity_field) = number_group(
             "Opacity",
-            "Brush or eraser opacity percentage",
-            0.0,
-            100.0,
-            1.0,
+            "Brush or eraser opacity percentage — type or drag",
+            NumberFieldSpec::new(0.0, 100.0, 1.0, 0, "%"),
             f64::from(state.opacity()) * 100.0,
-            68,
         );
-        opacity_value.set_label(&format!("{:.0}%", state.opacity() * 100.0));
-        let (stabilizer_group, stabilizer_scale, stabilizer_value) = scale_group(
+        let (stabilizer_group, stabilizer_field) = number_group(
             "Stabilizer",
-            "Stroke stabilization strength (0 follows the pointer directly)",
-            0.0,
-            10.0,
-            0.5,
+            "Stroke stabilization strength — type or drag",
+            NumberFieldSpec::new(0.0, 10.0, 0.5, 1, ""),
             f64::from(state.stabilizer()),
-            56,
         );
-        stabilizer_value.set_label(&format!("{:.1}", state.stabilizer()));
         let stabilization_dropdown =
             DropDown::from_strings(&StabilizationMode::ALL.map(StabilizationMode::label));
         stabilization_dropdown.set_tooltip_text(Some("Stroke stabilization mode"));
@@ -1257,25 +1424,25 @@ impl PaintWindow {
         );
         let stabilization_label = Label::new(Some("Smooth"));
         stabilization_label.add_css_class("paint-option-label");
+        let mode_button = Button::with_label("Paint");
+        mode_button.add_css_class(style::SECONDARY);
+        mode_button.set_tooltip_text(Some(
+            "Switch brush mode: paint or erase (X, or pen barrel button)",
+        ));
+        mode_button.update_property(&[gtk::accessible::Property::Label("Brush mode")]);
         let ink_page = GtkBox::new(Orientation::Horizontal, 10);
         ink_page.set_valign(Align::Center);
+        ink_page.append(&mode_button);
         ink_page.append(&size_group);
         ink_page.append(&opacity_group);
-        ink_page.append(&stabilizer_group);
-        ink_page.append(&stabilization_label);
-        ink_page.append(&stabilization_dropdown);
 
         let tol_percent = f64::from(state.fill_tolerance()) / 255.0 * 100.0;
-        let (tolerance_group, fill_tolerance_scale, fill_tolerance_value) = scale_group(
+        let (tolerance_group, fill_tolerance_field) = number_group(
             "Tolerance",
-            "Fill tolerance (max channel or alpha difference)",
-            0.0,
-            100.0,
-            1.0,
+            "Fill tolerance percentage — type or drag",
+            NumberFieldSpec::new(0.0, 100.0, 1.0, 0, "%"),
             tol_percent,
-            80,
         );
-        fill_tolerance_value.set_label(&format!("{tol_percent:.0}%"));
         let fill_ref_active = CheckButton::with_label("Active layer");
         let fill_ref_visible = CheckButton::with_label("All visible layers");
         fill_ref_active.set_active(true);
@@ -1305,26 +1472,18 @@ impl PaintWindow {
         select_page.append(&select_hint);
         select_page.append(&select_clear_button);
 
-        let (transform_scale_group, transform_scale, transform_scale_value) = scale_group(
+        let (transform_scale_group, transform_scale) = number_group(
             "Scale",
-            "Transform scale percentage",
-            10.0,
-            400.0,
-            1.0,
+            "Transform scale percentage — type or drag",
+            NumberFieldSpec::new(10.0, 400.0, 1.0, 0, "%"),
             100.0,
-            78,
         );
-        transform_scale_value.set_label("100%");
-        let (transform_angle_group, transform_angle, transform_angle_value) = scale_group(
+        let (transform_angle_group, transform_angle) = number_group(
             "Rotate",
-            "Transform rotation degrees",
-            -180.0,
-            180.0,
-            1.0,
+            "Transform rotation degrees — type or drag",
+            NumberFieldSpec::new(-180.0, 180.0, 1.0, 0, "°"),
             0.0,
-            78,
         );
-        transform_angle_value.set_label("0°");
         let transform_apply_button = Button::with_label("Apply");
         transform_apply_button.add_css_class(style::PRIMARY);
         transform_apply_button.set_sensitive(false);
@@ -1347,6 +1506,8 @@ impl PaintWindow {
         let options_stack = Stack::new();
         options_stack.set_transition_type(gtk::StackTransitionType::None);
         options_stack.set_valign(Align::Center);
+        options_stack.set_hhomogeneous(false);
+        options_stack.set_vhomogeneous(false);
         options_stack.add_named(&ink_page, Some("ink"));
         options_stack.add_named(&fill_page, Some("fill"));
         options_stack.add_named(&gradient_page, Some("gradient"));
@@ -1357,19 +1518,15 @@ impl PaintWindow {
 
         let color_button = TupaiColorButton::new(initial_color);
         color_button.set_label_visible(false);
-        let color_label = Label::new(Some("Color"));
-        color_label.add_css_class("paint-option-label");
+        color_button.widget().set_tooltip_text(Some(
+            "Drawing color — click to open the compact picker",
+        ));
         let color_box = GtkBox::new(Orientation::Horizontal, 6);
         color_box.set_valign(Align::Center);
-        color_box.append(&color_label);
         color_box.append(color_button.widget());
         let options_content = GtkBox::new(Orientation::Horizontal, 10);
         options_content.add_css_class("paint-options-content");
         options_content.set_valign(Align::Center);
-        options_content.append(&tool_label);
-        let separator = Separator::new(Orientation::Vertical);
-        separator.add_css_class("paint-option-separator");
-        options_content.append(&separator);
         options_content.append(&options_stack);
         options_content.append(&color_box);
         let options_scroller = ScrolledWindow::builder()
@@ -1387,16 +1544,38 @@ impl PaintWindow {
         options_bar.append(&options_scroller);
 
         // Canvas.
-        let canvas = DrawingArea::new();
+        let canvas = GLArea::new();
         canvas.add_css_class("paint-canvas-viewport");
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
         canvas.set_focusable(true);
+        canvas.set_has_depth_buffer(false);
+        canvas.set_has_stencil_buffer(false);
         canvas.set_cursor_from_name(Some(tool_cursor(state.tool())));
-        canvas.set_tooltip_text(Some("Drag to paint · Scroll to zoom · H pans"));
+        canvas.set_tooltip_text(Some("Drag to paint · Scroll to zoom · H pans · 4/6 rotate · 5 reset · M mirror"));
         canvas.update_property(&[gtk::accessible::Property::Label(
             "Paint canvas: drag with the pointer or stylus to draw",
         )]);
+        let overlay = DrawingArea::new();
+        overlay.set_hexpand(true);
+        overlay.set_vexpand(true);
+        overlay.set_can_target(false);
+        overlay.set_can_focus(false);
+        // Dedicated lightweight cursor ring: repainted on pointer motion with a
+        // full-widget redraw of just this layer, so the ring tracks at input
+        // rate without waiting for a GL frame.
+        let cursor_ring = DrawingArea::new();
+        cursor_ring.set_hexpand(true);
+        cursor_ring.set_vexpand(true);
+        cursor_ring.set_can_target(false);
+        cursor_ring.set_can_focus(false);
+        cursor_ring.add_css_class("paint-cursor-ring");
+        let canvas_overlay = Overlay::new();
+        canvas_overlay.set_hexpand(true);
+        canvas_overlay.set_vexpand(true);
+        canvas_overlay.set_child(Some(&canvas));
+        canvas_overlay.add_overlay(&overlay);
+        canvas_overlay.add_overlay(&cursor_ring);
 
         // Status bar.
         let status_label = Label::new(Some("Brush ready — drag on the canvas to paint."));
@@ -1413,9 +1592,22 @@ impl PaintWindow {
         zoom_label.set_xalign(0.5);
         let zoom_in_button = compact_button(Button::with_label("+"), "Zoom in (+)");
         let fit_button = compact_button(Button::with_label("Fit"), "Fit canvas to window (0)");
+        let rotate_left_button = compact_button(Button::with_label("↺"), "Rotate view left (4)");
+        let rotate_right_button = compact_button(Button::with_label("↻"), "Rotate view right (6)");
+        let rotate_reset_button = compact_button(Button::with_label("0°"), "Reset view rotation (5)");
+        let mirror_button = compact_button(Button::with_label("Mirror"), "Mirror view horizontally (M)");
+        let rotation_label = Label::new(Some("0°"));
+        rotation_label.add_css_class("paint-option-value");
+        rotation_label.set_width_chars(5);
+        rotation_label.set_xalign(0.5);
         let status_bar = GtkBox::new(Orientation::Horizontal, 6);
         status_bar.add_css_class("paint-statusbar");
         status_bar.append(&status_label);
+        status_bar.append(&rotate_left_button);
+        status_bar.append(&rotation_label);
+        status_bar.append(&rotate_right_button);
+        status_bar.append(&rotate_reset_button);
+        status_bar.append(&mirror_button);
         status_bar.append(&zoom_out_button);
         status_bar.append(&zoom_label);
         status_bar.append(&zoom_in_button);
@@ -1424,57 +1616,69 @@ impl PaintWindow {
         canvas_area.add_css_class("paint-canvas-area");
         canvas_area.set_hexpand(true);
         canvas_area.set_vexpand(true);
-        canvas_area.append(&canvas);
+        canvas_area.append(&canvas_overlay);
         canvas_area.append(&status_bar);
 
-        // Inspector: Layers, Brush, Color, Selection, Effects.
-        let inspector = TupaiInspector::new("Inspector", 280);
-        let layers_section = inspector.add_section("Layers");
-        let add_layer_button = Button::with_label("Add Layer");
-        add_layer_button.add_css_class(style::SECONDARY);
-        add_layer_button.set_tooltip_text(Some("Add a paint layer above the active layer"));
-        add_layer_button.update_property(&[gtk::accessible::Property::Label("Add layer")]);
-        layers_section.content().append(&add_layer_button);
-        let layer_list = GtkBox::new(Orientation::Vertical, 2);
-        layer_list.set_hexpand(true);
-        layers_section.content().append(&layer_list);
-        let layer_props = GtkBox::new(Orientation::Vertical, 6);
-        layer_props.set_margin_top(6);
-        let (layer_opacity_group, layer_opacity_scale, layer_opacity_value) = scale_group(
-            "Opacity",
-            "Active layer opacity percentage",
-            0.0,
-            100.0,
-            1.0,
-            100.0,
-            96,
-        );
-        layer_opacity_value.set_label("100%");
-        layer_props.append(&layer_opacity_group);
-        let blend_label = Label::new(Some("Blend mode"));
-        blend_label.add_css_class("paint-option-label");
-        blend_label.set_halign(Align::Start);
-        let blend_dropdown = DropDown::from_strings(&BlendMode::ALL.map(BlendMode::label));
-        blend_dropdown.set_tooltip_text(Some("Active layer blend mode"));
-        blend_dropdown.update_property(&[gtk::accessible::Property::Label("Layer blend mode")]);
-        layer_props.append(&blend_label);
-        layer_props.append(&blend_dropdown);
-        let alpha_lock_check = CheckButton::with_label("Alpha lock");
-        alpha_lock_check.set_tooltip_text(Some("Paint and fill preserve existing transparency"));
-        let clipping_check = CheckButton::with_label("Clipping mask");
-        clipping_check
-            .set_tooltip_text(Some("Show this layer only where the layer below has alpha"));
-        layer_props.append(&alpha_lock_check);
-        layer_props.append(&clipping_check);
-        layers_section.content().append(&layer_props);
+        // Left column: brushes on top, colors below.
+        let left_panel = GtkBox::new(Orientation::Vertical, 0);
+        left_panel.add_css_class("paint-left-panel");
+        left_panel.set_size_request(196, -1);
+        left_panel.set_hexpand(false);
+        left_panel.set_valign(Align::Fill);
 
-        let brush_section = inspector.add_section("Brush Presets");
-        let preset_row = GtkBox::new(Orientation::Horizontal, 4);
-        preset_row.set_homogeneous(true);
+        let brush_panel = GtkBox::new(Orientation::Vertical, 0);
+        brush_panel.set_vexpand(true);
+        let brush_title = Label::new(Some("Brushes"));
+        brush_title.add_css_class("paint-section-title");
+        brush_title.set_halign(Align::Start);
+        let brush_panel_header = GtkBox::new(Orientation::Horizontal, 6);
+        brush_panel_header.add_css_class("paint-panel-header");
+        brush_panel_header.append(&brush_title);
+        brush_panel.append(&brush_panel_header);
+        let preset_row = GtkBox::new(Orientation::Vertical, 3);
+        preset_row.add_css_class("paint-brush-list");
+        let brush_preview_color = Rc::new(Cell::new(initial_color));
         let mut preset_buttons = Vec::new();
+        let mut brush_previews = Vec::new();
         for (index, preset) in BRUSH_PRESETS.iter().enumerate() {
-            let button = Button::with_label(preset.name);
-            button.add_css_class(style::SECONDARY);
+            let preview = DrawingArea::new();
+            preview.set_content_width(52);
+            preview.set_content_height(26);
+            preview.set_valign(Align::Center);
+            preview.set_can_target(false);
+            {
+                let color = Rc::clone(&brush_preview_color);
+                preview.set_draw_func(move |_, cr, width, height| {
+                    paint_brush_preview(
+                        cr,
+                        f64::from(width),
+                        f64::from(height),
+                        &BRUSH_PRESETS[index],
+                        color.get(),
+                    );
+                });
+            }
+            let name = Label::new(Some(preset.name));
+            name.add_css_class("paint-brush-name");
+            name.set_halign(Align::Start);
+            let detail = Label::new(Some(&format!(
+                "{:.0}px · {:.0}%",
+                preset.size,
+                preset.opacity * 100.0
+            )));
+            detail.add_css_class("paint-option-label");
+            detail.set_halign(Align::Start);
+            let text = GtkBox::new(Orientation::Vertical, 0);
+            text.set_valign(Align::Center);
+            text.append(&name);
+            text.append(&detail);
+            let content = GtkBox::new(Orientation::Horizontal, 6);
+            content.append(&preview);
+            content.append(&text);
+            let button = Button::new();
+            button.add_css_class("paint-brush-row");
+            button.add_css_class(style::FLAT);
+            button.set_child(Some(&content));
             button.set_tooltip_text(Some(&format!(
                 "{}: {:.0}px, {:.0}% opacity, {:.0}% flow, hardness {:.2}, {} {:.1}",
                 preset.name,
@@ -1491,60 +1695,190 @@ impl PaintWindow {
             ))]);
             preset_row.append(&button);
             preset_buttons.push((index, button));
+            brush_previews.push(preview);
         }
-        brush_section.content().append(&preset_row);
+        let brush_scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .min_content_height(120)
+            .vexpand(true)
+            .child(&preset_row)
+            .build();
+        brush_scroller.add_css_class("paint-panel-scroll");
+        brush_panel.append(&brush_scroller);
 
+        let color_panel = GtkBox::new(Orientation::Vertical, 0);
+        color_panel.add_css_class("paint-color-panel");
+        let color_title = Label::new(Some("Color"));
+        color_title.add_css_class("paint-section-title");
+        color_title.set_halign(Align::Start);
+        let color_header = GtkBox::new(Orientation::Horizontal, 6);
+        color_header.add_css_class("paint-panel-header");
+        color_header.append(&color_title);
+        color_panel.append(&color_header);
+        let color_body = GtkBox::new(Orientation::Vertical, 4);
+        color_body.add_css_class("paint-color-body");
+        let color_picker = TupaiColorPicker::with_wheel_size(initial_color, 148);
+        color_body.append(color_picker.widget());
+        let palette_label = Label::new(Some("Palette"));
+        palette_label.add_css_class("paint-option-label");
+        palette_label.set_halign(Align::Start);
+        color_body.append(&palette_label);
+        let palette_values: Vec<DrawingColor> = PALETTE_COLORS
+            .iter()
+            .map(|color| drawing_color(*color))
+            .collect();
+        let color_palette = TupaiPalette::with_columns(&palette_values, Some(initial_color), 4);
+        color_body.append(color_palette.widget());
+        color_panel.append(&color_body);
+        left_panel.append(&brush_panel);
+        left_panel.append(&color_panel);
+
+        // Right column: two tabs — Layers (default) and Brush settings.
+        let tab_stack = Stack::new();
+        tab_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        tab_stack.set_hexpand(true);
+        tab_stack.set_vexpand(true);
+        tab_stack.set_hhomogeneous(true);
+        tab_stack.set_vhomogeneous(true);
+        let tab_switcher = StackSwitcher::new();
+        tab_switcher.set_stack(Some(&tab_stack));
+        tab_switcher.add_css_class("paint-tab-switcher");
+        tab_switcher.set_halign(Align::Fill);
+        let right_header = GtkBox::new(Orientation::Horizontal, 6);
+        right_header.add_css_class("tupai-inspector-header");
+        right_header.append(&tab_switcher);
+
+        let layers_page = GtkBox::new(Orientation::Vertical, 0);
+        layers_page.add_css_class("paint-tab-page");
+        let layers_section = TupaiSection::new("Layers");
+        let layer_tools = GtkBox::new(Orientation::Horizontal, 2);
+        layer_tools.add_css_class("paint-layer-tools");
+        layer_tools.set_homogeneous(true);
+        let add_layer_button = layer_tool_button("list-add-symbolic", "Add Layer (Ctrl+Shift+N)");
+        let duplicate_layer_button =
+            layer_tool_button("edit-copy-symbolic", "Duplicate Layer");
+        let merge_layer_button = layer_tool_button("go-down-symbolic", "Merge Down");
+        let group_layer_button = layer_tool_button("folder-new-symbolic", "Group Layer");
+        let delete_layer_button = layer_tool_button("edit-delete-symbolic", "Delete Layer");
+        for button in [
+            &add_layer_button,
+            &duplicate_layer_button,
+            &merge_layer_button,
+            &group_layer_button,
+            &delete_layer_button,
+        ] {
+            layer_tools.append(button);
+        }
+        layers_section.content().append(&layer_tools);
+        let layer_list = GtkBox::new(Orientation::Vertical, 2);
+        layer_list.set_hexpand(true);
+        let layer_scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .min_content_height(120)
+            .vexpand(true)
+            .child(&layer_list)
+            .build();
+        layer_scroller.add_css_class("paint-layer-scroll");
+        layers_section.content().append(&layer_scroller);
+        let layer_props = GtkBox::new(Orientation::Vertical, 6);
+        layer_props.set_margin_top(6);
+        let (layer_opacity_group, layer_opacity_field) = number_group(
+            "Opacity",
+            "Active layer opacity percentage — type or drag",
+            NumberFieldSpec::new(0.0, 100.0, 1.0, 0, "%"),
+            100.0,
+        );
+        layer_props.append(&layer_opacity_group);
+        let blend_label = Label::new(Some("Blend mode"));
+        blend_label.add_css_class("paint-option-label");
+        blend_label.set_halign(Align::Start);
+        let blend_dropdown = DropDown::from_strings(&BlendMode::ALL.map(BlendMode::label));
+        blend_dropdown.set_tooltip_text(Some("Active layer blend mode"));
+        blend_dropdown.update_property(&[gtk::accessible::Property::Label("Layer blend mode")]);
+        layer_props.append(&blend_label);
+        layer_props.append(&blend_dropdown);
+        let alpha_lock_toggle = ToggleButton::with_label("Alpha lock");
+        alpha_lock_toggle.add_css_class("paint-layer-toggle");
+        alpha_lock_toggle.set_tooltip_text(Some("Paint and fill preserve existing transparency"));
+        alpha_lock_toggle.update_property(&[gtk::accessible::Property::Label("Alpha lock")]);
+        let clipping_toggle = ToggleButton::with_label("Clipping mask");
+        clipping_toggle.add_css_class("paint-layer-toggle");
+        clipping_toggle
+            .set_tooltip_text(Some("Show this layer only where the layer below has alpha"));
+        clipping_toggle.update_property(&[gtk::accessible::Property::Label("Clipping mask")]);
+        let toggles_row = GtkBox::new(Orientation::Horizontal, 6);
+        toggles_row.set_homogeneous(true);
+        toggles_row.append(&alpha_lock_toggle);
+        toggles_row.append(&clipping_toggle);
+        layer_props.append(&toggles_row);
+        layers_section.content().append(&layer_props);
+        layers_page.append(layers_section.widget());
+        let layers_scroller = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Never)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&layers_page)
+            .build();
+        layers_scroller.add_css_class("tupai-inspector-scroll");
+        tab_stack.add_titled(&layers_scroller, Some("layers-tab"), "Layers");
+
+        let brush_page = GtkBox::new(Orientation::Vertical, 0);
+        brush_page.add_css_class("paint-tab-page");
+        let brush_dynamics_section = TupaiSection::new("Brush Dynamics");
+        let stabilizer_row = GtkBox::new(Orientation::Vertical, 4);
+        stabilizer_row.append(&stabilizer_group);
+        let smooth_row = GtkBox::new(Orientation::Horizontal, 8);
+        smooth_row.append(&stabilization_label);
+        smooth_row.append(&stabilization_dropdown);
+        stabilizer_row.append(&smooth_row);
+        brush_dynamics_section.content().append(&stabilizer_row);
         // Brush engine settings: dab shape and pen response.
         let engine_hint = Label::new(Some("Dab and pen response"));
         engine_hint.set_halign(Align::Start);
         engine_hint.set_xalign(0.0);
         engine_hint.set_margin_top(8);
         engine_hint.add_css_class("paint-option-label");
-        brush_section.content().append(&engine_hint);
+        brush_dynamics_section.content().append(&engine_hint);
         let engine_body = GtkBox::new(Orientation::Vertical, 6);
-        let (hardness_group, hardness_scale, hardness_value) = scale_group(
+        let (hardness_group, hardness_field) = number_group(
             "Hardness",
             "Brush edge hardness (1 is crisp, lower is softer)",
-            0.0,
-            1.0,
-            0.05,
+            NumberFieldSpec::new(0.0, 1.0, 0.05, 2, ""),
             f64::from(state.hardness()),
-            96,
         );
-        hardness_value.set_label(&format!("{:.2}", state.hardness()));
-        let (flow_group, flow_scale, flow_value) = scale_group(
+        let (flow_group, flow_field) = number_group(
             "Flow",
             "Base brush flow multiplied by pressure response",
-            0.0,
-            1.0,
-            0.05,
+            NumberFieldSpec::new(0.0, 1.0, 0.05, 2, ""),
             f64::from(state.flow()),
-            96,
         );
-        flow_value.set_label(&format!("{:.2}", state.flow()));
-        let (pressure_curve_group, pressure_curve_scale, pressure_curve_value) = scale_group(
+        let (pressure_curve_group, pressure_curve_field) = number_group(
             "Pressure curve",
             "Pressure gamma for size and flow (0.1..8)",
-            0.1,
-            8.0,
-            0.1,
+            NumberFieldSpec::new(0.1, 8.0, 0.1, 1, ""),
             f64::from(state.pressure_curve()),
-            96,
         );
-        pressure_curve_value.set_label(&format!("{:.1}", state.pressure_curve()));
         let tilt_check = CheckButton::with_label("Pen tilt orients the dab");
         tilt_check.set_active(state.tilt_enabled());
         tilt_check.set_tooltip_text(Some("Use pen tilt to orient the dab ellipse"));
-        let (tilt_strength_group, tilt_strength_scale, tilt_strength_value) = scale_group(
+        let (tilt_strength_group, tilt_strength_field) = number_group(
             "Tilt strength",
             "Pen tilt ellipse strength (0..1)",
-            0.0,
-            1.0,
-            0.05,
+            NumberFieldSpec::new(0.0, 1.0, 0.05, 2, ""),
             f64::from(state.tilt_strength()),
-            96,
         );
-        tilt_strength_value.set_label(&format!("{:.2}", state.tilt_strength()));
         for group in [
             &hardness_group,
             &flow_group,
@@ -1554,24 +1888,24 @@ impl PaintWindow {
             engine_body.append(group);
         }
         engine_body.append(&tilt_check);
-        brush_section.content().append(&engine_body);
+        brush_dynamics_section.content().append(&engine_body);
 
-        let color_section = inspector.add_section("Color");
-        let color_picker = TupaiColorPicker::new(initial_color);
-        color_section.content().append(color_picker.widget());
-        let palette_label = Label::new(Some("Palette"));
-        palette_label.add_css_class("paint-option-label");
-        palette_label.set_halign(Align::Start);
-        palette_label.set_margin_top(6);
-        color_section.content().append(&palette_label);
-        let palette_values: Vec<DrawingColor> = PALETTE_COLORS
-            .iter()
-            .map(|color| drawing_color(*color))
-            .collect();
-        let color_palette = TupaiPalette::new(&palette_values, Some(initial_color));
-        color_section.content().append(color_palette.widget());
-
-        let selection_section = inspector.add_section("Selection");
+        brush_page.append(brush_dynamics_section.widget());
+        let pen_section = TupaiSection::new("Pen & Input");
+        let pen_hold_check = CheckButton::with_label("Hold pen button to erase");
+        pen_hold_check.set_active(state.pen_button_hold());
+        pen_hold_check.set_tooltip_text(Some(
+            "On: holding the pen's eraser button erases while held. Off: each press toggles paint/erase.",
+        ));
+        let pen_hint = Label::new(Some("X toggles paint/erase. Ctrl+drag zooms (vertical) and rotates (horizontal)."));
+        pen_hint.add_css_class("paint-option-label");
+        pen_hint.set_halign(Align::Start);
+        pen_hint.set_xalign(0.0);
+        pen_hint.set_wrap(true);
+        pen_section.content().append(&pen_hold_check);
+        pen_section.content().append(&pen_hint);
+        brush_page.append(pen_section.widget());
+        let selection_section = TupaiSection::new("Selection");
         let selection_label = Label::new(Some("No selection"));
         selection_label.set_halign(Align::Start);
         selection_label.set_xalign(0.0);
@@ -1585,51 +1919,38 @@ impl PaintWindow {
             .append(&inspector_clear_selection);
         let selection_clear_buttons = vec![select_clear_button.clone(), inspector_clear_selection];
 
-        let effects_section = inspector.add_section_with_state("Effects & Adjustments", false);
+        let effects_section = TupaiSection::new("Effects & Adjustments");
         let effects_body = GtkBox::new(Orientation::Vertical, 6);
-        let (brightness_group, brightness, brightness_value) = scale_group(
+        let (brightness_group, brightness) = number_group(
             "Brightness",
-            "Image brightness",
-            -100.0,
-            100.0,
-            1.0,
+            "Image brightness — type or drag",
+            NumberFieldSpec::new(-100.0, 100.0, 1.0, 0, ""),
             0.0,
-            96,
         );
-        brightness_value.set_label("0");
-        let (contrast_group, contrast, contrast_value) =
-            scale_group("Contrast", "Image contrast", -100.0, 100.0, 1.0, 0.0, 96);
-        contrast_value.set_label("0");
-        let (saturation_group, saturation, saturation_value) = scale_group(
+        let (contrast_group, contrast) = number_group(
+            "Contrast",
+            "Image contrast — type or drag",
+            NumberFieldSpec::new(-100.0, 100.0, 1.0, 0, ""),
+            0.0,
+        );
+        let (saturation_group, saturation) = number_group(
             "Saturation",
-            "Image saturation",
-            -100.0,
-            100.0,
-            1.0,
+            "Image saturation — type or drag",
+            NumberFieldSpec::new(-100.0, 100.0, 1.0, 0, ""),
             0.0,
-            96,
         );
-        saturation_value.set_label("0");
-        let (hue_group, hue, hue_value) = scale_group(
+        let (hue_group, hue) = number_group(
             "Hue",
-            "Hue rotation in degrees",
-            -180.0,
-            180.0,
-            1.0,
+            "Hue rotation in degrees — type or drag",
+            NumberFieldSpec::new(-180.0, 180.0, 1.0, 0, "°"),
             0.0,
-            96,
         );
-        hue_value.set_label("0°");
-        let (blur_group, blur, blur_value) = scale_group(
+        let (blur_group, blur) = number_group(
             "Blur",
-            "Gaussian-style blur radius in pixels",
+            "Gaussian-style blur radius in pixels — type or drag",
+            NumberFieldSpec::new(0.0, 50.0, 1.0, 0, "px"),
             0.0,
-            50.0,
-            1.0,
-            0.0,
-            96,
         );
-        blur_value.set_label("0 px");
         for group in [
             &brightness_group,
             &contrast_group,
@@ -1654,81 +1975,137 @@ impl PaintWindow {
         effects_buttons.append(&effects_apply);
         effects_buttons.append(&effects_cancel);
         effects_body.append(&effects_buttons);
+        let dummy_label = Label::new(Some("More adjustments"));
+        dummy_label.add_css_class("paint-option-label");
+        dummy_label.set_halign(Align::Start);
+        dummy_label.set_margin_top(6);
+        effects_body.append(&dummy_label);
+        let mut dummy_effect_buttons = Vec::new();
+        for (label, id) in [
+            ("Sharpen", "sharpen"),
+            ("Gaussian Blur", "gaussian-blur"),
+            ("Noise", "noise"),
+            ("Vignette", "vignette"),
+        ] {
+            let button = Button::with_label(label);
+            button.add_css_class(style::SECONDARY);
+            button.set_tooltip_text(Some("Not implemented yet — placeholder"));
+            effects_body.append(&button);
+            dummy_effect_buttons.push((button, id));
+        }
         effects_section.content().append(&effects_body);
         let effects_controls = EffectControls {
             brightness,
-            brightness_value,
             contrast,
-            contrast_value,
             saturation,
-            saturation_value,
             hue,
-            hue_value,
             blur,
-            blur_value,
             apply: effects_apply,
             cancel: effects_cancel,
         };
+
+        brush_page.append(selection_section.widget());
+        brush_page.append(effects_section.widget());
+        let brush_scroller2 = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(0)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&brush_page)
+            .build();
+        brush_scroller2.add_css_class("tupai-inspector-scroll");
+        tab_stack.add_titled(&brush_scroller2, Some("brush-tab"), "Brush");
+        tab_stack.set_visible_child_name("layers-tab");
+
+        let right_panel = GtkBox::new(Orientation::Vertical, 0);
+        right_panel.add_css_class("tupai-inspector");
+        right_panel.add_css_class("paint-side-panel");
+        right_panel.set_size_request(272, -1);
+        right_panel.set_hexpand(false);
+        right_panel.append(&right_header);
+        right_panel.append(&tab_stack);
 
         let this = Rc::new(Self {
             window,
             state: RefCell::new(state),
             canvas: canvas.clone(),
+            overlay: overlay.clone(),
             renderer: RefCell::new(CanvasRenderer::new()),
+            gpu: RefCell::new(GpuCanvas::new()),
+            gl_ready: Cell::new(false),
+            theme: theme.clone(),
             view: Cell::new(ViewTransform::new(0.0, 0.0, 1.0)),
             fit_mode: Cell::new(true),
+            rotation: Cell::new(0.0),
+            mirror: Cell::new(false),
+            last_pressure: Cell::new((MOUSE_PRESSURE, 0.0, 0.0)),
+            rotation_label,
             pan_drag: Cell::new(None),
             mouse_stroke: Cell::new(false),
             stylus_stroke: Cell::new(false),
             last_pointer: Cell::new((0.0, 0.0)),
             window_pointer: Cell::new((0.0, 0.0)),
+            pointer_inside: Cell::new(false),
+            cursor_ring,
+            eraser_tip_active: Cell::new(false),
+            pen_button_eraser: Cell::new(false),
+            pan_button_active: Cell::new(false),
+            nav_gesture: Cell::new(None),
+            stylus_nav: Cell::new(false),
+            stroke_mode_override: Cell::new(None),
+            mode_button,
+            pen_hold_check,
             status_label,
             zoom_label,
-            tool_label,
             undo_button,
             redo_button,
             layer_list,
             tool_rail,
             color_picker,
             color_button,
-            size_scale,
-            size_value,
-            opacity_scale,
-            opacity_value,
-            stabilizer_scale,
-            stabilizer_value,
+            size_field,
+            opacity_field,
+            stabilizer_field,
             stabilization_dropdown,
-            hardness_scale,
-            hardness_value,
-            flow_scale,
-            flow_value,
-            pressure_curve_scale,
-            pressure_curve_value,
+            hardness_field,
+            flow_field,
+            pressure_curve_field,
             tilt_check,
-            tilt_strength_scale,
-            tilt_strength_value,
-            fill_tolerance_scale,
-            fill_tolerance_value,
+            tilt_strength_field,
+            fill_tolerance_field,
             fill_ref_active,
             fill_ref_visible,
             gradient_linear,
             gradient_radial,
             transform_scale,
-            transform_scale_value,
             transform_angle,
-            transform_angle_value,
             transform_apply_button,
             transform_cancel_button,
             options_stack,
             preset_buttons,
+            brush_previews,
+            brush_preview_color,
+            selected_preset: Cell::new(Some(0)),
             color_palette,
             selection_label,
             selection_clear_buttons,
-            layer_opacity_scale,
-            layer_opacity_value,
+            layer_opacity_field,
             blend_dropdown,
-            alpha_lock_check,
-            clipping_check,
+            alpha_lock_toggle,
+            clipping_toggle,
+            layer_tool_buttons: vec![
+                (add_layer_button.clone(), "add"),
+                (duplicate_layer_button.clone(), "duplicate"),
+                (merge_layer_button.clone(), "merge-down"),
+                (group_layer_button.clone(), "group"),
+                (delete_layer_button.clone(), "delete"),
+            ],
+            layer_rows: RefCell::new(Vec::new()),
+            layer_drag: Cell::new(None),
+            dummy_effect_buttons,
             effects_controls,
             effects_preview: RefCell::new(None),
             selection_drag: RefCell::new(None),
@@ -1754,9 +2131,13 @@ impl PaintWindow {
             &zoom_out_button,
             &zoom_in_button,
             &fit_button,
-            &add_layer_button,
+            &rotate_left_button,
+            &rotate_right_button,
+            &rotate_reset_button,
+            &mirror_button,
         );
         this.wire_canvas();
+        this.wire_layer_drag();
         this.wire_file_drop();
         this.wire_actions();
         this.wire_close();
@@ -1770,9 +2151,9 @@ impl PaintWindow {
         let workspace = GtkBox::new(Orientation::Horizontal, 0);
         workspace.set_hexpand(true);
         workspace.set_vexpand(true);
-        workspace.append(this.tool_rail.widget());
+        workspace.append(&left_panel);
         workspace.append(&canvas_area);
-        workspace.append(inspector.widget());
+        workspace.append(&right_panel);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.add_css_class("paint-root");
@@ -1783,7 +2164,6 @@ impl PaintWindow {
         this.window.content().set_spacing(0);
         this.window.content().append(&root);
 
-        let _ = theme;
         this
     }
 
@@ -1846,33 +2226,32 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            self.size_scale.connect_value_changed(move |scale| {
+            self.size_field.connect_changed(move |size| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let size = scale.value();
                 window.state.borrow_mut().set_radius((size * 0.5) as f32);
-                window.size_value.set_label(&format!("{size:.0} px"));
+                window.cursor_ring.queue_draw();
+                window.mark_preset_custom();
             });
         }
         {
             let weak = Rc::downgrade(self);
-            self.opacity_scale.connect_value_changed(move |scale| {
+            self.opacity_field.connect_changed(move |value| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let value = scale.value();
                 window
                     .state
                     .borrow_mut()
                     .set_opacity((value / 100.0) as f32);
-                window.opacity_value.set_label(&format!("{value:.0}%"));
+                window.mark_preset_custom();
             });
         }
         {
@@ -1888,6 +2267,8 @@ impl PaintWindow {
                     window.color_palette.set_color(color);
                     window.syncing_controls.set(false);
                 }
+                window.brush_preview_color.set(color);
+                window.queue_brush_previews();
             });
         }
         {
@@ -1903,6 +2284,8 @@ impl PaintWindow {
                     window.color_palette.set_color(color);
                     window.syncing_controls.set(false);
                 }
+                window.brush_preview_color.set(color);
+                window.queue_brush_previews();
             });
         }
     }
@@ -1910,16 +2293,37 @@ impl PaintWindow {
     fn wire_new_controls(self: &Rc<Self>) {
         {
             let weak = Rc::downgrade(self);
-            self.stabilizer_scale.connect_value_changed(move |scale| {
+            self.mode_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.toggle_brush_mode();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.pen_hold_check.connect_toggled(move |check| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let value = scale.value();
+                window
+                    .state
+                    .borrow_mut()
+                    .set_pen_button_hold(check.is_active());
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.stabilizer_field.connect_changed(move |value| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
                 window.state.borrow_mut().set_stabilizer(value as f32);
-                window.stabilizer_value.set_label(&format!("{value:.1}"));
             });
         }
         {
@@ -1941,48 +2345,45 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            self.hardness_scale.connect_value_changed(move |scale| {
+            self.hardness_field.connect_changed(move |value| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let value = scale.value();
                 window.state.borrow_mut().set_hardness(value as f32);
-                window.hardness_value.set_label(&format!("{value:.2}"));
+                window.queue_brush_previews();
+                window.mark_preset_custom();
             });
         }
         {
             let weak = Rc::downgrade(self);
-            self.flow_scale.connect_value_changed(move |scale| {
+            self.flow_field.connect_changed(move |value| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let value = scale.value();
                 window.state.borrow_mut().set_flow(value as f32);
-                window.flow_value.set_label(&format!("{value:.2}"));
+                window.queue_brush_previews();
+                window.mark_preset_custom();
             });
         }
         {
             let weak = Rc::downgrade(self);
-            self.pressure_curve_scale
-                .connect_value_changed(move |scale| {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    if window.syncing_controls.get() {
-                        return;
-                    }
-                    let value = scale.value();
-                    window.state.borrow_mut().set_pressure_curve(value as f32);
-                    window
-                        .pressure_curve_value
-                        .set_label(&format!("{value:.1}"));
-                });
+            self.pressure_curve_field.connect_changed(move |value| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                window.state.borrow_mut().set_pressure_curve(value as f32);
+                window.queue_brush_previews();
+                window.mark_preset_custom();
+            });
         }
         {
             let weak = Rc::downgrade(self);
@@ -1997,40 +2398,34 @@ impl PaintWindow {
                     .state
                     .borrow_mut()
                     .set_tilt_enabled(check.is_active());
+                window.mark_preset_custom();
             });
         }
         {
             let weak = Rc::downgrade(self);
-            self.tilt_strength_scale
-                .connect_value_changed(move |scale| {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    if window.syncing_controls.get() {
-                        return;
-                    }
-                    let value = scale.value();
-                    window.state.borrow_mut().set_tilt_strength(value as f32);
-                    window.tilt_strength_value.set_label(&format!("{value:.2}"));
-                });
+            self.tilt_strength_field.connect_changed(move |value| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                window.state.borrow_mut().set_tilt_strength(value as f32);
+                window.mark_preset_custom();
+            });
         }
         {
             let weak = Rc::downgrade(self);
-            self.fill_tolerance_scale
-                .connect_value_changed(move |scale| {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    if window.syncing_controls.get() {
-                        return;
-                    }
-                    let value = scale.value();
-                    let tolerance = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    window.state.borrow_mut().set_fill_tolerance(tolerance);
-                    window
-                        .fill_tolerance_value
-                        .set_label(&format!("{value:.0}%"));
-                });
+            self.fill_tolerance_field.connect_changed(move |value| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                let tolerance = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                window.state.borrow_mut().set_fill_tolerance(tolerance);
+            });
         }
         {
             let weak = Rc::downgrade(self);
@@ -2142,6 +2537,8 @@ impl PaintWindow {
                 let applied = window.state.borrow_mut().apply_brush_preset(index);
                 if applied {
                     window.sync_controls_from_state();
+                    window.select_preset_row(index);
+                    window.cursor_ring.queue_draw();
                     let name = BRUSH_PRESETS[index].name;
                     window.set_status(format!(
                         "Brush preset {name} — {:.0}px, {:.0}% opacity, {:.0}% flow, hardness {:.2}, {} {:.1}.",
@@ -2169,6 +2566,8 @@ impl PaintWindow {
                 window.color_picker.set_color(color);
                 window.color_button.set_color(color);
                 window.syncing_controls.set(false);
+                window.brush_preview_color.set(color);
+                window.queue_brush_previews();
                 window.set_status(format!("Color set to {}.", color.to_hex()));
             });
         }
@@ -2180,33 +2579,107 @@ impl PaintWindow {
                 }
             });
         }
+        for (button, action) in &self.layer_tool_buttons {
+            let weak = Rc::downgrade(self);
+            let action = *action;
+            button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.layer_tool_pressed(action);
+                }
+            });
+        }
+        for (button, id) in &self.dummy_effect_buttons {
+            let weak = Rc::downgrade(self);
+            let id = *id;
+            button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.set_status(format!(
+                        "{} is not available yet — placeholder effect.",
+                        dummy_effect_label(id)
+                    ));
+                }
+            });
+        }
         {
             let weak = Rc::downgrade(self);
-            self.layer_opacity_scale
-                .connect_value_changed(move |scale| {
-                    let Some(window) = weak.upgrade() else {
-                        return;
-                    };
-                    if window.syncing_controls.get() {
-                        return;
-                    }
-                    let value = scale.value();
-                    window
-                        .layer_opacity_value
-                        .set_label(&format!("{value:.0}%"));
-                    let opacity = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    let Some(layer) = window.state.borrow().active_layer() else {
-                        return;
-                    };
-                    let result = window.state.borrow_mut().set_layer_opacity(layer, opacity);
-                    if matches!(result, Ok(true)) {
-                        window.renderer.borrow_mut().invalidate_all();
-                        window.canvas.queue_draw();
-                        window.update_history_buttons();
-                        window.update_document_chrome();
-                        window.schedule_draft();
-                    }
-                });
+            self.alpha_lock_toggle.connect_toggled(move |toggle| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                let Some(layer) = window.state.borrow().active_layer() else {
+                    return;
+                };
+                let result = window
+                    .state
+                    .borrow_mut()
+                    .set_layer_alpha_lock(layer, toggle.is_active());
+                if matches!(result, Ok(true)) {
+                    window.update_history_buttons();
+                    window.update_document_chrome();
+                    window.schedule_draft();
+                    window.set_status(if toggle.is_active() {
+                        "Alpha lock enabled for active layer."
+                    } else {
+                        "Alpha lock disabled."
+                    });
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.clipping_toggle.connect_toggled(move |toggle| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                let Some(layer) = window.state.borrow().active_layer() else {
+                    return;
+                };
+                let result = window
+                    .state
+                    .borrow_mut()
+                    .set_layer_clipping(layer, toggle.is_active());
+                if matches!(result, Ok(true)) {
+                    window.renderer.borrow_mut().invalidate_all();
+                    window.request_render();
+                    window.update_history_buttons();
+                    window.update_document_chrome();
+                    window.schedule_draft();
+                    window.set_status(if toggle.is_active() {
+                        "Clipping mask enabled; layer shows over the layer below."
+                    } else {
+                        "Clipping mask disabled."
+                    });
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.layer_opacity_field.connect_changed(move |value| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.syncing_controls.get() {
+                    return;
+                }
+                let opacity = (value / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                let Some(layer) = window.state.borrow().active_layer() else {
+                    return;
+                };
+                let result = window.state.borrow_mut().set_layer_opacity(layer, opacity);
+                if matches!(result, Ok(true)) {
+                    window.renderer.borrow_mut().invalidate_all();
+                    window.request_render();
+                    window.update_history_buttons();
+                    window.update_document_chrome();
+                    window.schedule_draft();
+                }
+            });
         }
         {
             let weak = Rc::downgrade(self);
@@ -2228,7 +2701,7 @@ impl PaintWindow {
                     let result = window.state.borrow_mut().set_layer_blend_mode(layer, mode);
                     if matches!(result, Ok(true)) {
                         window.renderer.borrow_mut().invalidate_all();
-                        window.canvas.queue_draw();
+                        window.request_render();
                         window.update_history_buttons();
                         window.update_document_chrome();
                         window.schedule_draft();
@@ -2238,102 +2711,36 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            self.alpha_lock_check.connect_toggled(move |check| {
+            self.transform_scale.connect_changed(move |value| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let Some(layer) = window.state.borrow().active_layer() else {
-                    return;
-                };
-                let result = window
-                    .state
-                    .borrow_mut()
-                    .set_layer_alpha_lock(layer, check.is_active());
-                if matches!(result, Ok(true)) {
-                    window.update_history_buttons();
-                    window.update_document_chrome();
-                    window.schedule_draft();
-                    window.set_status(if check.is_active() {
-                        "Alpha lock enabled for active layer."
-                    } else {
-                        "Alpha lock disabled."
-                    });
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.clipping_check.connect_toggled(move |check| {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if window.syncing_controls.get() {
-                    return;
-                }
-                let Some(layer) = window.state.borrow().active_layer() else {
-                    return;
-                };
-                let result = window
-                    .state
-                    .borrow_mut()
-                    .set_layer_clipping(layer, check.is_active());
-                if matches!(result, Ok(true)) {
-                    window.renderer.borrow_mut().invalidate_all();
-                    window.canvas.queue_draw();
-                    window.update_history_buttons();
-                    window.update_document_chrome();
-                    window.schedule_draft();
-                    window.set_status(if check.is_active() {
-                        "Clipping mask enabled; layer shows over the layer below."
-                    } else {
-                        "Clipping mask disabled."
-                    });
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.transform_scale.connect_value_changed(move |scale| {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if window.syncing_controls.get() {
-                    return;
-                }
-                let value = scale.value();
-                window
-                    .transform_scale_value
-                    .set_label(&format!("{value:.0}%"));
                 if window.state.borrow().is_transforming() {
                     let _ = window
                         .state
                         .borrow_mut()
                         .set_transform_scale((value / 100.0) as f32);
                     window.renderer.borrow_mut().invalidate_all();
-                    window.canvas.queue_draw();
+                    window.request_render();
                 }
             });
         }
         {
             let weak = Rc::downgrade(self);
-            self.transform_angle.connect_value_changed(move |scale| {
+            self.transform_angle.connect_changed(move |value| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
                 if window.syncing_controls.get() {
                     return;
                 }
-                let value = scale.value();
-                window
-                    .transform_angle_value
-                    .set_label(&format!("{value:.0}°"));
                 if window.state.borrow().is_transforming() {
                     let _ = window.state.borrow_mut().set_transform_angle(value as f32);
                     window.renderer.borrow_mut().invalidate_all();
-                    window.canvas.queue_draw();
+                    window.request_render();
                 }
             });
         }
@@ -2353,7 +2760,7 @@ impl PaintWindow {
                 }
             });
         }
-        for scale in [
+        for field in [
             &self.effects_controls.brightness,
             &self.effects_controls.contrast,
             &self.effects_controls.saturation,
@@ -2361,7 +2768,7 @@ impl PaintWindow {
             &self.effects_controls.blur,
         ] {
             let weak = Rc::downgrade(self);
-            scale.connect_value_changed(move |_| {
+            field.connect_changed(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.effects_preview_changed();
                 }
@@ -2385,6 +2792,134 @@ impl PaintWindow {
         }
     }
 
+    fn queue_brush_previews(&self) {
+        for preview in &self.brush_previews {
+            preview.queue_draw();
+        }
+    }
+
+    fn mark_preset_custom(&self) {
+        let index = self.selected_preset.get();
+        if let Some(index) = index {
+            if let Some((_, button)) = self.preset_buttons.get(index) {
+                button.remove_css_class("paint-brush-row-selected");
+            }
+        }
+        self.selected_preset.set(None);
+    }
+
+    fn select_preset_row(&self, index: usize) {
+        for (i, (_, button)) in self.preset_buttons.iter().enumerate() {
+            if i == index {
+                button.add_css_class("paint-brush-row-selected");
+            } else {
+                button.remove_css_class("paint-brush-row-selected");
+            }
+        }
+        self.selected_preset.set(Some(index));
+    }
+
+    fn layer_tool_pressed(self: &Rc<Self>, action: &str) {
+        if self.state.borrow().is_stroking() {
+            return;
+        }
+        let active = self.state.borrow().active_layer();
+        match action {
+            "add" => self.add_layer_pressed(),
+            "delete" => {
+                let Some(id) = active else {
+                    return;
+                };
+                let name = self
+                    .state
+                    .borrow()
+                    .document()
+                    .layer(id)
+                    .map(|layer| layer.name().to_owned())
+                    .unwrap_or_default();
+                let result = { self.state.borrow_mut().remove_layer(id) };
+                match result {
+                    Ok(true) => {
+                        self.after_layer_tree_changed();
+                        self.set_status(format!("Deleted layer {name}."));
+                    }
+                    Ok(false) => self.set_status("Cannot delete the last layer."),
+                    Err(error) => self.set_status(format!("Delete failed: {error}")),
+                }
+            }
+            "duplicate" => {
+                let Some(id) = active else {
+                    return;
+                };
+                let result = { self.state.borrow_mut().duplicate_layer(id) };
+                match result {
+                    Ok(new_id) => {
+                        self.after_layer_tree_changed();
+                        let name = self
+                            .state
+                            .borrow()
+                            .document()
+                            .layer(new_id)
+                            .map(|layer| layer.name().to_owned())
+                            .unwrap_or_default();
+                        self.set_status(format!("Duplicated layer as {name}."));
+                    }
+                    Err(error) => self.set_status(format!("Duplicate failed: {error}")),
+                }
+            }
+            "merge-down" => {
+                let Some(id) = active else {
+                    return;
+                };
+                let result = { self.state.borrow_mut().merge_layer_down(id) };
+                match result {
+                    Ok(below) => {
+                        self.after_layer_tree_changed();
+                        let name = self
+                            .state
+                            .borrow()
+                            .document()
+                            .layer(below)
+                            .map(|layer| layer.name().to_owned())
+                            .unwrap_or_default();
+                        self.set_status(format!("Merged down into {name}."));
+                    }
+                    Err(error) => self.set_status(format!("Merge down failed: {error}")),
+                }
+            }
+            "group" => {
+                let Some(id) = active else {
+                    return;
+                };
+                let result = { self.state.borrow_mut().group_layer(id) };
+                match result {
+                    Ok(group) => {
+                        self.after_layer_tree_changed();
+                        let name = self
+                            .state
+                            .borrow()
+                            .document()
+                            .layer(group)
+                            .map(|layer| layer.name().to_owned())
+                            .unwrap_or_default();
+                        self.set_status(format!("Grouped layer in {name}."));
+                    }
+                    Err(error) => self.set_status(format!("Group failed: {error}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn after_layer_tree_changed(self: &Rc<Self>) {
+        self.renderer.borrow_mut().invalidate_all();
+        self.request_render();
+        self.rebuild_layer_list();
+        self.update_history_buttons();
+        self.update_document_chrome();
+        self.schedule_draft();
+    }
+
     fn effects_from_controls(&self) -> ImageEffects {
         ImageEffects {
             brightness: self.effects_controls.brightness.value().round() as i16,
@@ -2396,40 +2931,21 @@ impl PaintWindow {
         .clamped()
     }
 
-    fn update_effect_labels(&self) {
-        self.effects_controls
-            .brightness_value
-            .set_label(&format!("{:.0}", self.effects_controls.brightness.value()));
-        self.effects_controls
-            .contrast_value
-            .set_label(&format!("{:.0}", self.effects_controls.contrast.value()));
-        self.effects_controls
-            .saturation_value
-            .set_label(&format!("{:.0}", self.effects_controls.saturation.value()));
-        self.effects_controls
-            .hue_value
-            .set_label(&format!("{:.0}°", self.effects_controls.hue.value()));
-        self.effects_controls
-            .blur_value
-            .set_label(&format!("{:.0} px", self.effects_controls.blur.value()));
-    }
-
     fn effects_preview_changed(&self) {
         if self.syncing_controls.get() {
             return;
         }
         let effects = self.effects_from_controls();
-        self.update_effect_labels();
         *self.effects_preview.borrow_mut() = Some(effects);
         self.renderer.borrow_mut().invalidate_all();
-        self.canvas.queue_draw();
+        self.request_render();
         self.set_status("Effect preview — click Apply Effects to keep these parameters.");
     }
 
     fn cancel_effects_preview(self: &Rc<Self>) {
         if self.effects_preview.borrow_mut().take().is_some() {
             self.renderer.borrow_mut().invalidate_all();
-            self.canvas.queue_draw();
+            self.request_render();
             self.sync_controls_from_state();
             self.set_status("Effect preview cancelled.");
         }
@@ -2450,7 +2966,7 @@ impl PaintWindow {
             Ok(changed) => {
                 if changed {
                     self.renderer.borrow_mut().invalidate_all();
-                    self.canvas.queue_draw();
+                    self.request_render();
                     self.update_history_buttons();
                     self.update_document_chrome();
                     self.schedule_draft();
@@ -2476,7 +2992,8 @@ impl PaintWindow {
         let Some(effects) = self.effects_preview.borrow_mut().take() else {
             return Ok(false);
         };
-        match self.state.borrow_mut().set_image_effects(effects) {
+        let result = { self.state.borrow_mut().set_image_effects(effects) };
+        match result {
             Ok(changed) => {
                 if changed {
                     self.update_history_buttons();
@@ -2495,7 +3012,7 @@ impl PaintWindow {
     fn clear_selection_pressed(self: &Rc<Self>) {
         if self.state.borrow_mut().clear_selection() {
             self.update_selection_label();
-            self.canvas.queue_draw();
+            self.request_render();
             self.set_status("Selection cleared.");
         }
     }
@@ -2540,22 +3057,20 @@ impl PaintWindow {
         };
         let previous = self.syncing_controls.replace(true);
         let percent = f64::from(opacity) / 255.0 * 100.0;
-        self.layer_opacity_scale.set_value(percent);
-        self.layer_opacity_value
-            .set_label(&format!("{percent:.0}%"));
-        self.layer_opacity_scale.set_sensitive(paintable);
+        self.layer_opacity_field.set_value(percent);
+        self.layer_opacity_field.set_sensitive(paintable);
         self.blend_dropdown.set_selected(blend.to_u8() as u32);
         self.blend_dropdown.set_sensitive(paintable);
-        self.alpha_lock_check.set_active(alpha_lock);
-        self.alpha_lock_check.set_sensitive(paintable);
-        self.clipping_check.set_active(clipping);
-        self.clipping_check.set_sensitive(paintable);
+        self.alpha_lock_toggle.set_active(alpha_lock);
+        self.alpha_lock_toggle.set_sensitive(paintable);
+        self.clipping_toggle.set_active(clipping);
+        self.clipping_toggle.set_sensitive(paintable);
         self.syncing_controls.set(previous);
     }
 
     fn options_page_for(tool: Tool) -> &'static str {
         match tool {
-            Tool::Brush | Tool::Eraser => "ink",
+            Tool::Brush => "ink",
             Tool::Fill => "fill",
             Tool::Gradient => "gradient",
             Tool::SelectRect | Tool::SelectFreehand => "select",
@@ -2574,7 +3089,10 @@ impl PaintWindow {
         zoom_out_button: &Button,
         zoom_in_button: &Button,
         fit_button: &Button,
-        add_layer_button: &Button,
+        rotate_left_button: &Button,
+        rotate_right_button: &Button,
+        rotate_reset_button: &Button,
+        mirror_button: &Button,
     ) {
         {
             let weak = Rc::downgrade(self);
@@ -2602,9 +3120,33 @@ impl PaintWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            add_layer_button.connect_clicked(move |_| {
+            rotate_left_button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
-                    window.add_layer_pressed();
+                    window.rotate_by(-ROTATE_STEP);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            rotate_right_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.rotate_by(ROTATE_STEP);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            rotate_reset_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.set_rotation(0.0);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            mirror_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.toggle_mirror();
                 }
             });
         }
@@ -2613,9 +3155,48 @@ impl PaintWindow {
     fn wire_canvas(self: &Rc<Self>) {
         {
             let weak = Rc::downgrade(self);
-            self.canvas.set_draw_func(move |area, cr, width, height| {
+            self.canvas.connect_realize(move |area| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                window.init_gl(area);
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.canvas.connect_unrealize(move |area| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                window.shutdown_gl(area);
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.canvas.connect_render(move |area, _context| {
+                let Some(window) = weak.upgrade() else {
+                    return Propagation::Proceed;
+                };
+                if window.render_gl(area) {
+                    Propagation::Stop
+                } else {
+                    Propagation::Proceed
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.overlay.set_draw_func(move |area, cr, width, height| {
                 if let Some(window) = weak.upgrade() {
-                    window.draw_canvas(area, cr, width, height);
+                    window.draw_overlay(area, cr, width, height);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.cursor_ring.set_draw_func(move |area, cr, width, height| {
+                if let Some(window) = weak.upgrade() {
+                    window.draw_cursor_ring(area, cr, width, height);
                 }
             });
         }
@@ -2625,6 +3206,18 @@ impl PaintWindow {
             motion.connect_motion(move |_, x, y| {
                 if let Some(window) = weak.upgrade() {
                     window.last_pointer.set((x, y));
+                    window.pointer_inside.set(true);
+                    // Repaint only the cursor ring layer; the GL canvas does
+                    // not need a new frame for cursor motion.
+                    window.cursor_ring.queue_draw();
+                }
+            });
+            let weak = Rc::downgrade(self);
+            motion.connect_leave(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    if window.pointer_inside.replace(false) {
+                        window.cursor_ring.queue_draw();
+                    }
                 }
             });
             self.canvas.add_controller(motion);
@@ -2653,6 +3246,13 @@ impl PaintWindow {
                     return;
                 }
                 window.canvas.grab_focus();
+                if gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+                {
+                    window.begin_nav_gesture(x, y);
+                    return;
+                }
                 let tool = window.state.borrow().tool();
                 if tool == Tool::Pan {
                     if window.state.borrow().is_stroking() {
@@ -2675,11 +3275,15 @@ impl PaintWindow {
                 if is_stylus_event(gesture) {
                     return;
                 }
+                if window.nav_gesture.get().is_some() {
+                    window.update_nav_gesture(dx, dy);
+                    return;
+                }
                 if let Some(base) = window.pan_drag.get() {
                     let view = base.view.pan_by(dx, dy);
                     window.view.set(view);
                     window.fit_mode.set(false);
-                    window.canvas.queue_draw();
+                    window.request_render();
                     return;
                 }
                 let Some((sx, sy)) = gesture.start_point() else {
@@ -2693,6 +3297,9 @@ impl PaintWindow {
                     return;
                 };
                 if is_stylus_event(gesture) {
+                    return;
+                }
+                if window.nav_gesture.take().is_some() {
                     return;
                 }
                 if window.pan_drag.take().is_some() {
@@ -2711,10 +3318,14 @@ impl PaintWindow {
             let weak = Rc::downgrade(self);
             let drag = GestureDrag::new();
             drag.set_button(gdk::BUTTON_MIDDLE);
-            drag.connect_drag_begin(move |_, _x, _y| {
+            drag.connect_drag_begin(move |gesture, x, y| {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                if gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                    window.begin_nav_gesture(x, y);
+                    return;
+                }
                 let view = window.current_view();
                 window.pan_drag.set(Some(PanBase { view }));
                 window.fit_mode.set(false);
@@ -2726,11 +3337,15 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                if window.nav_gesture.get().is_some() {
+                    window.update_nav_gesture(dx, dy);
+                    return;
+                }
                 if let Some(base) = window.pan_drag.get() {
                     let view = base.view.pan_by(dx, dy);
                     window.view.set(view);
                     window.fit_mode.set(false);
-                    window.canvas.queue_draw();
+                    window.request_render();
                 }
             });
             let weak = Rc::downgrade(self);
@@ -2738,6 +3353,7 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                window.nav_gesture.set(None);
                 window.pan_drag.set(None);
                 let tool = window.state.borrow().tool();
                 window.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
@@ -2754,12 +3370,29 @@ impl PaintWindow {
                     return;
                 };
                 window.canvas.grab_focus();
+                window.last_pointer.set((x, y));
+                window.pointer_inside.set(true);
+                window.cursor_ring.queue_draw();
                 let tool = window.state.borrow().tool();
                 if tool == Tool::Pan {
                     return;
                 }
                 let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
-                if matches!(tool, Tool::Brush | Tool::Eraser) {
+                let eraser_tip = stylus_is_eraser(gesture);
+                if eraser_tip != window.eraser_tip_active.get() {
+                    window.eraser_tip_active.set(eraser_tip);
+                    window.sync_cursor_mode();
+                }
+                if gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK)
+                    && tool == Tool::Brush
+                {
+                    window.begin_nav_gesture(x, y);
+                    window.stylus_nav.set(true);
+                    return;
+                }
+                if tool == Tool::Brush {
+                    let override_mode = window.effective_stroke_mode(eraser_tip);
+                    window.stroke_mode_override.set(override_mode);
                     let started = window.begin_stroke_with_tilt(
                         x,
                         y,
@@ -2778,7 +3411,25 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                window.last_pointer.set((x, y));
+                window.cursor_ring.queue_draw();
+                if window.stylus_nav.get() {
+                    let (wx, wy) = window.window_pointer.get();
+                    let _ = (wx, wy);
+                    let (sx, sy) = window
+                        .nav_gesture
+                        .get()
+                        .map(|g| (g.start_x, g.start_y))
+                        .unwrap_or((x, y));
+                    window.update_nav_gesture(x - sx, y - sy);
+                    return;
+                }
                 let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
+                let eraser_tip = stylus_is_eraser(gesture);
+                if eraser_tip != window.eraser_tip_active.get() {
+                    window.eraser_tip_active.set(eraser_tip);
+                    window.sync_cursor_mode();
+                }
                 if window.stylus_stroke.get() {
                     window.continue_stroke_with_tilt(
                         x,
@@ -2797,11 +3448,19 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return;
                 };
+                if window.stylus_nav.replace(false) {
+                    window.nav_gesture.set(None);
+                    return;
+                }
                 let (pressure, tilt_x, tilt_y) = stylus_input(gesture);
                 if window.stylus_stroke.replace(false) {
+                    window.stroke_mode_override.set(None);
                     window.finish_stroke_with_tilt(x, y, pressure, tilt_x, tilt_y, Instant::now());
                 } else {
                     window.handle_touch_end(x, y, pressure, Instant::now());
+                }
+                if window.eraser_tip_active.replace(false) {
+                    window.sync_cursor_mode();
                 }
             });
             let weak = Rc::downgrade(self);
@@ -2810,11 +3469,129 @@ impl PaintWindow {
                     return;
                 };
                 let _ = gesture;
+                window.stylus_nav.set(false);
+                window.nav_gesture.set(None);
+                window.eraser_tip_active.set(false);
+                window.sync_cursor_mode();
                 if window.stylus_stroke.replace(false) {
+                    window.stroke_mode_override.set(None);
                     window.cancel_active_stroke();
                 }
             });
             self.canvas.add_controller(stylus);
+        }
+        // Pen barrel buttons and eraser-tip override via raw button events.
+        // Button 3 (barrel) pans, or rotates with Ctrl; button 2 (second barrel
+        // or eraser button) toggles/erases according to the pen-button setting.
+        {
+            let weak = Rc::downgrade(self);
+            let legacy = EventControllerLegacy::new();
+            legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+            legacy.connect_event(move |_, event| {
+                let Some(window) = weak.upgrade() else {
+                    return Propagation::Proceed;
+                };
+                let event_type = event.event_type();
+                let is_press = event_type == gdk::EventType::ButtonPress;
+                let is_release = event_type == gdk::EventType::ButtonRelease;
+                if event_type == gdk::EventType::MotionNotify && window.pan_button_active.get() {
+                    if let Some((wx, wy)) = event.position() {
+                        let bounds = window.canvas.compute_bounds(window.window.window());
+                        if let Some(bounds) = bounds {
+                            let cx = wx - f64::from(bounds.x());
+                            let cy = wy - f64::from(bounds.y());
+                            if let Some(base) = window.pan_drag.get() {
+                                let last = window.last_pointer.replace((cx, cy));
+                                let dx = cx - last.0;
+                                let dy = cy - last.1;
+                                let view = base.view.pan_by(dx, dy);
+                                window.view.set(view);
+                                window.fit_mode.set(false);
+                                window.request_render();
+                            }
+                        }
+                    }
+                    return Propagation::Stop;
+                }
+                if !is_press && !is_release {
+                    return Propagation::Proceed;
+                }
+                let Some(button_event) = event.downcast_ref::<gdk::ButtonEvent>() else {
+                    return Propagation::Proceed;
+                };
+                let button = button_event.button();
+                let is_pen = event
+                    .device()
+                    .is_some_and(|device| device.source() == gdk::InputSource::Pen);
+                if !is_pen {
+                    return Propagation::Proceed;
+                }
+                let (wx, wy) = event.position().unwrap_or((0.0, 0.0));
+                let canvas_bounds = window
+                    .canvas
+                    .compute_bounds(window.window.window())
+                    .map(|bounds| {
+                        let bx = f64::from(bounds.x());
+                        let by = f64::from(bounds.y());
+                        let bw = f64::from(bounds.width());
+                        let bh = f64::from(bounds.height());
+                        let cx = wx - bx;
+                        let cy = wy - by;
+                        (cx, cy, cx >= 0.0 && cy >= 0.0 && cx <= bw && cy <= bh)
+                    });
+                let Some((cx, cy, inside)) = canvas_bounds else {
+                    return Propagation::Proceed;
+                };
+                if !inside {
+                    return Propagation::Proceed;
+                }
+                let control = event
+                    .modifier_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK);
+                match button {
+                    2 => {
+                        // Second barrel / eraser button: hold-to-erase by
+                        // default, toggle per press when configured.
+                        if window.state.borrow().pen_button_hold() {
+                            if is_press && !window.pen_button_eraser.get() {
+                                window.pen_button_eraser.set(true);
+                                window.sync_cursor_mode();
+                            } else if is_release && window.pen_button_eraser.get() {
+                                window.pen_button_eraser.set(false);
+                                window.sync_cursor_mode();
+                            }
+                        } else if is_press {
+                            window.toggle_brush_mode();
+                        }
+                        Propagation::Stop
+                    }
+                    3 => {
+                        if is_press {
+                            if control {
+                                window.begin_nav_gesture(cx, cy);
+                            } else if !window.state.borrow().is_stroking() {
+                                let view = window.current_view();
+                                window.pan_drag.set(Some(PanBase { view }));
+                                window.fit_mode.set(false);
+                                window.view.set(view);
+                                window.last_pointer.set((cx, cy));
+                                window.canvas.set_cursor_from_name(Some("grabbing"));
+                                window.pan_button_active.set(true);
+                            }
+                        } else if is_release {
+                            window.nav_gesture.set(None);
+                            if window.pan_button_active.replace(false) {
+                                window.pan_drag.set(None);
+                                let tool = window.state.borrow().tool();
+                                window.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
+                            }
+                        }
+                        Propagation::Stop
+                    }
+                    _ => Propagation::Proceed,
+                }
+            });
+            self.canvas.add_controller(legacy);
         }
         // Wheel/touchpad zoom around the pointer.
         {
@@ -2864,7 +3641,7 @@ impl PaintWindow {
                 let zoomed = view.zoom_at(anchor_x, anchor_y, factor);
                 window.fit_mode.set(false);
                 window.view.set(zoomed);
-                window.canvas.queue_draw();
+                window.request_render();
                 Propagation::Stop
             });
             self.canvas.add_controller(scroll);
@@ -2878,6 +3655,33 @@ impl PaintWindow {
                 let Some(window) = weak.upgrade() else {
                     return Propagation::Proceed;
                 };
+                let focus_is_text = gtk::prelude::GtkWindowExt::focus(window.window.window())
+                    .is_some_and(|widget| widget.is::<Entry>() || widget.is::<gtk::Text>());
+                if !focus_is_text {
+                    match keyval {
+                        gdk::Key::_4 | gdk::Key::KP_4 => {
+                            window.rotate_by(-ROTATE_STEP);
+                            return Propagation::Stop;
+                        }
+                        gdk::Key::_6 | gdk::Key::KP_6 => {
+                            window.rotate_by(ROTATE_STEP);
+                            return Propagation::Stop;
+                        }
+                        gdk::Key::_5 | gdk::Key::KP_5 => {
+                            window.set_rotation(0.0);
+                            return Propagation::Stop;
+                        }
+                        gdk::Key::m | gdk::Key::M => {
+                            window.toggle_mirror();
+                            return Propagation::Stop;
+                        }
+                        gdk::Key::x | gdk::Key::X => {
+                            window.toggle_brush_mode();
+                            return Propagation::Stop;
+                        }
+                        _ => {}
+                    }
+                }
                 if keyval != gdk::Key::Escape {
                     return Propagation::Proceed;
                 }
@@ -2885,10 +3689,10 @@ impl PaintWindow {
                     window.cancel_active_stroke();
                     Propagation::Stop
                 } else if window.selection_drag.borrow_mut().take().is_some() {
-                    window.canvas.queue_draw();
+                    window.request_render();
                     Propagation::Stop
                 } else if window.gradient_drag.take().is_some() {
-                    window.canvas.queue_draw();
+                    window.request_render();
                     Propagation::Stop
                 } else if window.state.borrow().is_transforming() {
                     window.cancel_transform_pressed();
@@ -2939,7 +3743,7 @@ impl PaintWindow {
             ("undo", Box::new(|w| w.undo_pressed())),
             ("redo", Box::new(|w| w.redo_pressed())),
             ("tool-brush", Box::new(|w| w.set_tool(Tool::Brush))),
-            ("tool-eraser", Box::new(|w| w.set_tool(Tool::Eraser))),
+            ("brush-mode-toggle", Box::new(|w| w.toggle_brush_mode())),
             ("tool-fill", Box::new(|w| w.set_tool(Tool::Fill))),
             (
                 "tool-eyedropper",
@@ -2959,6 +3763,10 @@ impl PaintWindow {
             ("zoom-in", Box::new(|w| w.zoom_by(ZOOM_STEP))),
             ("zoom-out", Box::new(|w| w.zoom_by(1.0 / ZOOM_STEP))),
             ("fit", Box::new(|w| w.fit_view())),
+            ("rotate-left", Box::new(|w| w.rotate_by(-ROTATE_STEP))),
+            ("rotate-right", Box::new(|w| w.rotate_by(ROTATE_STEP))),
+            ("rotate-reset", Box::new(|w| w.set_rotation(0.0))),
+            ("mirror", Box::new(|w| w.toggle_mirror())),
             ("add-layer", Box::new(|w| w.add_layer_pressed())),
             ("effects-apply", Box::new(|w| w.apply_effects_pressed())),
             ("effects-cancel", Box::new(|w| w.cancel_effects_preview())),
@@ -2990,7 +3798,7 @@ impl PaintWindow {
             ("win.undo", vec!["<Control>z"]),
             ("win.redo", vec!["<Control><Shift>z", "<Control>y"]),
             ("win.tool-brush", vec!["b"]),
-            ("win.tool-eraser", vec!["e"]),
+            ("win.brush-mode-toggle", vec!["x"]),
             ("win.tool-fill", vec!["f"]),
             ("win.tool-eyedropper", vec!["i"]),
             ("win.tool-select-rect", vec!["m"]),
@@ -3001,6 +3809,10 @@ impl PaintWindow {
             ("win.zoom-in", vec!["plus", "equal"]),
             ("win.zoom-out", vec!["minus"]),
             ("win.fit", vec!["0"]),
+            ("win.rotate-left", vec!["4", "KP_4"]),
+            ("win.rotate-right", vec!["6", "KP_6"]),
+            ("win.rotate-reset", vec!["5", "KP_5"]),
+            ("win.mirror", vec!["m"]),
             ("win.add-layer", vec!["<Control><Shift>n"]),
         ] {
             application.set_accels_for_action(action, &accels);
@@ -3080,28 +3892,231 @@ impl PaintWindow {
     // ------------------------------------------------------------ state helpers
 
     fn current_view(&self) -> ViewTransform {
+        let state = self.state.borrow();
+        let doc_w = f64::from(state.document().width());
+        let doc_h = f64::from(state.document().height());
+        let rotation = self.rotation.get();
+        let mirror = self.mirror.get();
         if self.fit_mode.get() {
-            let state = self.state.borrow();
-            let doc_w = f64::from(state.document().width());
-            let doc_h = f64::from(state.document().height());
             let view = ViewTransform::fit(
                 f64::from(self.canvas.width().max(1)),
                 f64::from(self.canvas.height().max(1)),
                 doc_w,
                 doc_h,
-            );
+            )
+            .with_rotation(rotation)
+            .with_mirror(mirror);
             self.view.set(view);
             view
         } else {
-            self.view.get()
+            self.view
+                .get()
+                .with_doc_size(doc_w, doc_h)
+                .with_rotation(rotation)
+                .with_mirror(mirror)
         }
+    }
+
+    fn pointer_on_canvas(&self) -> Option<(f64, f64)> {
+        let (x, y) = self.last_pointer.get();
+        let width = f64::from(self.canvas.width().max(1));
+        let height = f64::from(self.canvas.height().max(1));
+        if x >= 0.0 && y >= 0.0 && x <= width && y <= height && (x > 0.0 || y > 0.0) {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+
+    /// Effective mode for a stroke: explicit override (pen eraser tip/button)
+    /// wins over the brush's current paint/erase mode.
+    fn effective_stroke_mode(&self, eraser_tip: bool) -> Option<BrushMode> {
+        if eraser_tip || self.pen_button_eraser.get() {
+            Some(BrushMode::Erase)
+        } else {
+            None
+        }
+    }
+
+    fn toggle_brush_mode(self: &Rc<Self>) {
+        if self.state.borrow().is_stroking() {
+            return;
+        }
+        let mode = self.state.borrow_mut().toggle_brush_mode();
+        self.sync_cursor_mode();
+        self.set_status(format!("Brush mode: {}.", mode.label()));
+    }
+
+    /// Reflects the effective mode (paint/erase incl. pen override) in the
+    /// mode button, tool label and cursor ring.
+    fn sync_cursor_mode(&self) {
+        let erasing = self.eraser_tip_active.get()
+            || self.pen_button_eraser.get()
+            || self.state.borrow().brush_mode() == BrushMode::Erase;
+        let label = if erasing { "Erase" } else { "Paint" };
+        if self.mode_button.label().as_deref() != Some(label) {
+            self.mode_button.set_label(label);
+        }
+        self.mode_button
+            .set_tooltip_text(Some(if erasing {
+                "Brush mode: erase (X or pen button to switch)"
+            } else {
+                "Brush mode: paint (X or pen button to switch)"
+            }));
+        self.cursor_ring.queue_draw();
+    }
+
+    fn begin_nav_gesture(self: &Rc<Self>, x: f64, y: f64) {
+        if self.state.borrow().is_stroking() {
+            return;
+        }
+        let view = self.current_view();
+        let width = f64::from(self.canvas.width().max(1));
+        let height = f64::from(self.canvas.height().max(1));
+        let anchor_x = if x > 0.0 && x < width { x } else { width / 2.0 };
+        let anchor_y = if y > 0.0 && y < height { y } else { height / 2.0 };
+        self.nav_gesture.set(Some(NavGesture {
+            start_x: x,
+            start_y: y,
+            anchor_x,
+            anchor_y,
+            base_view: view,
+        }));
+        self.fit_mode.set(false);
+        self.canvas.set_cursor_from_name(Some("move"));
+    }
+
+    /// Applies the nav gesture for a total drag offset from its start. A
+    /// dominant vertical drag zooms around the anchor; a dominant horizontal
+    /// drag rotates the view around its center.
+    fn update_nav_gesture(self: &Rc<Self>, dx: f64, dy: f64) {
+        let Some(gesture) = self.nav_gesture.get() else {
+            return;
+        };
+        if dx.abs() >= dy.abs() {
+            let rotation = gesture.base_view.rotation + dx * NAV_ROTATE_PER_PX;
+            self.rotation.set(delima_paint::view::wrap_angle(rotation));
+            self.update_rotation_label();
+            self.view.set(
+                gesture
+                    .base_view
+                    .with_rotation(self.rotation.get())
+                    .with_mirror(self.mirror.get()),
+            );
+        } else {
+            let factor = (-dy / NAV_ZOOM_SCALE).exp();
+            let zoomed = gesture
+                .base_view
+                .zoom_at(gesture.anchor_x, gesture.anchor_y, factor);
+            self.view.set(zoomed);
+        }
+        self.resample_held_stroke();
+        self.request_render();
+    }
+
+    /// Draws the brush/eraser size ring on its own layer so it follows the
+    /// pointer at input rate without waiting for a canvas frame.
+    fn draw_cursor_ring(
+        &self,
+        _area: &DrawingArea,
+        cr: &cairo::Context,
+        width: i32,
+        height: i32,
+    ) {
+        if !self.pointer_inside.get() {
+            return;
+        }
+        let tool = self.state.borrow().tool();
+        if tool != Tool::Brush || self.pan_drag.get().is_some() {
+            return;
+        }
+        let (x, y) = self.last_pointer.get();
+        if x < 0.0 || y < 0.0 || x > f64::from(width) || y > f64::from(height) {
+            return;
+        }
+        let view = self.current_view();
+        let radius = f64::from(self.state.borrow().brush_size()) * 0.5 * view.scale;
+        let radius = radius.max(1.0);
+        let erasing = self.eraser_tip_active.get()
+            || self.pen_button_eraser.get()
+            || self.state.borrow().brush_mode() == BrushMode::Erase;
+        cr.save().ok();
+        cr.set_line_width(1.5);
+        if erasing {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.75);
+        }
+        cr.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        cr.set_line_width(1.0);
+        if erasing {
+            cr.set_source_rgba(0.85, 0.25, 0.35, 0.85);
+        } else {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.65);
+        }
+        cr.arc(x, y, (radius - 1.5).max(0.5), 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        cr.restore().ok();
+    }
+
+    /// Sets the view rotation (radians). While a stroke is active the held
+    /// pointer is re-sampled at its new document position, so turning the view
+    /// with a stationary stylus traces a circle.
+    fn set_rotation(self: &Rc<Self>, radians: f64) {
+        let rotation = delima_paint::view::wrap_angle(radians);
+        if (self.rotation.get() - rotation).abs() < 1.0e-9 {
+            return;
+        }
+        self.rotation.set(rotation);
+        self.update_rotation_label();
+        self.resample_held_stroke();
+        self.request_render();
+    }
+
+    fn rotate_by(self: &Rc<Self>, delta: f64) {
+        self.set_rotation(self.rotation.get() + delta);
+    }
+
+    fn toggle_mirror(self: &Rc<Self>) {
+        self.mirror.set(!self.mirror.get());
+        self.resample_held_stroke();
+        self.request_render();
+        self.set_status(if self.mirror.get() {
+            "View mirrored horizontally."
+        } else {
+            "View mirror off."
+        });
+    }
+
+    fn update_rotation_label(&self) {
+        let degrees = self.rotation.get().to_degrees().round() as i32;
+        let text = if degrees == 0 {
+            "0°".to_string()
+        } else {
+            format!("{degrees}°")
+        };
+        if self.rotation_label.text() != text {
+            self.rotation_label.set_label(&text);
+        }
+    }
+
+    fn resample_held_stroke(self: &Rc<Self>) {
+        if !self.state.borrow().is_stroking() {
+            return;
+        }
+        let Some((x, y)) = self.pointer_on_canvas() else {
+            return;
+        };
+        let (pressure, tilt_x, tilt_y) = self.last_pressure.get();
+        self.continue_stroke_with_tilt(x, y, pressure, tilt_x, tilt_y, Instant::now());
     }
 
     fn fit_view(self: &Rc<Self>) {
         self.fit_mode.set(true);
         let view = self.current_view();
         self.view.set(view);
-        self.canvas.queue_draw();
+        self.request_render();
         self.set_status("Canvas fitted to window.");
     }
 
@@ -3112,7 +4127,7 @@ impl PaintWindow {
         let zoomed = view.zoom_at(width / 2.0, height / 2.0, factor);
         self.fit_mode.set(false);
         self.view.set(zoomed);
-        self.canvas.queue_draw();
+        self.request_render();
     }
 
     fn set_tool(self: &Rc<Self>, tool: Tool) {
@@ -3123,21 +4138,25 @@ impl PaintWindow {
         self.state.borrow_mut().set_tool(tool);
         if was_transforming && tool != Tool::Transform {
             self.renderer.borrow_mut().invalidate_all();
-            self.canvas.queue_draw();
+            self.request_render();
             self.transform_apply_button.set_sensitive(false);
             self.transform_cancel_button.set_sensitive(false);
         }
         if self.tool_rail.selected().as_deref() != Some(tool.id()) {
             self.tool_rail.select(tool.id());
         }
-        self.tool_label.set_label(tool.label());
         self.sync_tool_options(tool);
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
+        self.sync_cursor_mode();
+        self.sync_cursor_mode();
         let hint = match tool {
             Tool::Brush => {
-                "Brush — drag to paint; pressure shapes size and flow, tilt orients the dab, Smooth stabilizes."
+                if self.state.borrow().brush_mode() == BrushMode::Erase {
+                    "Brush (erase) — drag to erase; X or the pen button switches paint/erase."
+                } else {
+                    "Brush — drag to paint; X or the pen button switches paint/erase."
+                }
             }
-            Tool::Eraser => "Eraser — drag on the canvas to erase.",
             Tool::Fill => {
                 "Fill — click a region; set tolerance and Active/All visible layers above."
             }
@@ -3220,32 +4239,21 @@ impl PaintWindow {
         self.color_picker.set_color(color);
         self.color_button.set_color(color);
         self.color_palette.set_color(color);
-        self.size_scale.set_value(size);
-        self.size_value.set_label(&format!("{size:.0} px"));
-        self.opacity_scale.set_value(opacity);
-        self.opacity_value.set_label(&format!("{opacity:.0}%"));
-        self.stabilizer_scale.set_value(stabilizer);
-        self.stabilizer_value.set_label(&format!("{stabilizer:.1}"));
+        self.size_field.set_value(size);
+        self.opacity_field.set_value(opacity);
+        self.stabilizer_field.set_value(stabilizer);
         self.stabilization_dropdown.set_selected(
             StabilizationMode::ALL
                 .iter()
                 .position(|mode| *mode == stabilization)
                 .unwrap_or(0) as u32,
         );
-        self.hardness_scale.set_value(hardness);
-        self.hardness_value.set_label(&format!("{hardness:.2}"));
-        self.flow_scale.set_value(flow);
-        self.flow_value.set_label(&format!("{flow:.2}"));
-        self.pressure_curve_scale.set_value(pressure_curve);
-        self.pressure_curve_value
-            .set_label(&format!("{pressure_curve:.1}"));
+        self.hardness_field.set_value(hardness);
+        self.flow_field.set_value(flow);
+        self.pressure_curve_field.set_value(pressure_curve);
         self.tilt_check.set_active(tilt_enabled);
-        self.tilt_strength_scale.set_value(tilt_strength);
-        self.tilt_strength_value
-            .set_label(&format!("{tilt_strength:.2}"));
-        self.fill_tolerance_scale.set_value(tolerance);
-        self.fill_tolerance_value
-            .set_label(&format!("{tolerance:.0}%"));
+        self.tilt_strength_field.set_value(tilt_strength);
+        self.fill_tolerance_field.set_value(tolerance);
         self.fill_ref_active
             .set_active(matches!(reference, FillReference::ActiveLayer));
         self.fill_ref_visible
@@ -3254,9 +4262,9 @@ impl PaintWindow {
             .set_active(matches!(gradient_mode, GradientMode::Linear));
         self.gradient_radial
             .set_active(matches!(gradient_mode, GradientMode::Radial));
-        self.tool_label.set_label(tool.label());
         self.sync_tool_options(tool);
         self.canvas.set_cursor_from_name(Some(tool_cursor(tool)));
+        self.sync_cursor_mode();
         self.effects_controls
             .brightness
             .set_value(f64::from(effects.brightness));
@@ -3270,45 +4278,72 @@ impl PaintWindow {
         self.effects_controls
             .blur
             .set_value(f64::from(effects.blur));
-        self.update_effect_labels();
+        self.pen_hold_check
+            .set_active(self.state.borrow().pen_button_hold());
         self.syncing_controls.set(previous);
         if self.tool_rail.selected().as_deref() != Some(tool.id()) {
             self.tool_rail.select(tool.id());
         }
         self.sync_layer_controls();
         self.update_selection_label();
+        self.brush_preview_color.set(color);
+        self.queue_brush_previews();
     }
 
     fn rebuild_layer_list(self: &Rc<Self>) {
         self.sync_layer_controls();
-        let rows: Vec<(LayerId, String, bool, bool, bool)> = {
+        self.layer_rows.borrow_mut().clear();
+        // Flattened top-down view: (id, name, visible, is_paint, active, depth).
+        let rows: Vec<(LayerId, String, bool, bool, bool, usize)> = {
             let state = self.state.borrow();
             let document = state.document();
             let active = state.active_layer();
-            document
-                .layers_top_down()
-                .into_iter()
-                .filter_map(|id| {
-                    let layer = document.layer(id)?;
-                    Some((
-                        id,
-                        layer.name().to_owned(),
-                        layer.visible(),
-                        layer.is_paint(),
-                        active == Some(id),
-                    ))
-                })
-                .collect()
+            let mut out = Vec::new();
+            fn walk(
+                document: &Document,
+                id: LayerId,
+                depth: usize,
+                active: Option<LayerId>,
+                out: &mut Vec<(LayerId, String, bool, bool, bool, usize)>,
+            ) {
+                let Some(layer) = document.layer(id) else {
+                    return;
+                };
+                out.push((
+                    id,
+                    layer.name().to_owned(),
+                    layer.visible(),
+                    layer.is_paint(),
+                    active == Some(id),
+                    depth,
+                ));
+                if let Some(children) = layer.children() {
+                    for &child in children {
+                        walk(document, child, depth + 1, active, out);
+                    }
+                }
+            }
+            for root in document.root_layers() {
+                walk(document, *root, 0, active, &mut out);
+            }
+            out
         };
         while let Some(child) = self.layer_list.first_child() {
             self.layer_list.remove(&child);
         }
-        for (id, name, visible, is_paint, active) in rows {
+        for (id, name, visible, is_paint, active, depth) in rows {
             let row = GtkBox::new(Orientation::Horizontal, 2);
             row.add_css_class("paint-layer-row");
+            row.set_margin_start((depth * 12) as i32);
             if active {
                 row.add_css_class("tupai-selected");
             }
+            let handle = Image::from_icon_name("list-drag-handle-symbolic");
+            handle.add_css_class("paint-layer-handle");
+            handle.set_can_target(true);
+            handle.set_cursor_from_name(Some("grab"));
+            handle.set_tooltip_text(Some("Drag to reorder; drop on a group to move inside it"));
+            row.append(&handle);
             let visibility_icon = Image::from_icon_name(if visible {
                 "view-reveal-symbolic"
             } else {
@@ -3327,16 +4362,22 @@ impl PaintWindow {
                 "{} layer {name}",
                 if visible { "Hide" } else { "Show" }
             ))]);
+            let type_icon = Image::from_icon_name(if is_paint {
+                "document-edit-symbolic"
+            } else {
+                "folder-symbolic"
+            });
+            type_icon.add_css_class("paint-layer-type-icon");
             let select_button = Button::with_label(&name);
             select_button.add_css_class("paint-layer-select");
             select_button.add_css_class(style::FLAT);
             select_button.set_hexpand(true);
             select_button.set_halign(Align::Fill);
-            select_button.set_sensitive(is_paint);
             if !is_paint {
                 select_button.set_tooltip_text(Some("Group layer"));
             }
             row.append(&visibility_button);
+            row.append(&type_icon);
             row.append(&select_button);
             self.layer_list.append(&row);
 
@@ -3356,6 +4397,161 @@ impl PaintWindow {
                     }
                 });
             }
+            // Dragging the handle starts a pointer-driven reorder. Motion and
+            // release are tracked by a window-level controller (see
+            // `wire_layer_drag`) because the pointer leaves the small handle
+            // as soon as the drag starts.
+            {
+                let weak = Rc::downgrade(self);
+                let drag_row = row.clone();
+                let legacy = EventControllerLegacy::new();
+                legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+                legacy.connect_event(move |_, event| {
+                    if event.event_type() != gdk::EventType::ButtonPress {
+                        return Propagation::Proceed;
+                    }
+                    if !event
+                        .downcast_ref::<gdk::ButtonEvent>()
+                        .is_some_and(|button| button.button() == gdk::BUTTON_PRIMARY)
+                    {
+                        return Propagation::Proceed;
+                    }
+                    let Some(window) = weak.upgrade() else {
+                        return Propagation::Proceed;
+                    };
+                    let Some(list_bounds) = window
+                        .layer_list
+                        .compute_bounds(window.window.window())
+                    else {
+                        return Propagation::Proceed;
+                    };
+                    let Some((_wx, wy)) = event.position() else {
+                        return Propagation::Proceed;
+                    };
+                    let list_y = wy - f64::from(list_bounds.y());
+                    window.layer_drag.set(Some(LayerDrag {
+                        source: id,
+                        start_list_y: list_y,
+                    }));
+                    drag_row.add_css_class("paint-layer-dragging");
+                    Propagation::Stop
+                });
+                handle.add_controller(legacy);
+            }
+            self.layer_rows
+                .borrow_mut()
+                .push((id, row.clone(), handle.clone(), !is_paint));
+        }
+    }
+
+    /// Window-level capture controller for an active layer reorder: tracks
+    /// the pointer until release and applies the drop.
+    fn wire_layer_drag(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let legacy = EventControllerLegacy::new();
+        legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        legacy.connect_event(move |_, event| {
+            let Some(window) = weak.upgrade() else {
+                return Propagation::Proceed;
+            };
+            let Some(drag) = window.layer_drag.get() else {
+                return Propagation::Proceed;
+            };
+            match event.event_type() {
+                gdk::EventType::MotionNotify => {
+                    let Some(list_y) = layer_drag_list_y(&window, event) else {
+                        return Propagation::Stop;
+                    };
+                    window.update_layer_drag_target(drag.source, list_y);
+                    Propagation::Stop
+                }
+                gdk::EventType::ButtonRelease => {
+                    let list_y = layer_drag_list_y(&window, event).unwrap_or(drag.start_list_y);
+                    window.layer_drag.set(None);
+                    for (_, row, _, _) in window.layer_rows.borrow().iter() {
+                        row.remove_css_class("paint-layer-dragging");
+                        row.remove_css_class("paint-layer-drop-target");
+                    }
+                    window.finish_layer_drag(drag.source, list_y);
+                    Propagation::Stop
+                }
+                _ => Propagation::Proceed,
+            }
+        });
+        self.window.window().add_controller(legacy);
+    }
+
+    /// Finds the row under `pointer_y` (list coordinates) and marks it as the
+    /// drop target.
+    fn update_layer_drag_target(self: &Rc<Self>, source: LayerId, pointer_y: f64) {
+        let target = self.layer_row_at(source, pointer_y).map(|(id, _)| id);
+        for (id, row, _, _) in self.layer_rows.borrow().iter() {
+            if Some(*id) == target {
+                row.add_css_class("paint-layer-drop-target");
+            } else {
+                row.remove_css_class("paint-layer-drop-target");
+            }
+        }
+    }
+
+    /// The row under `pointer_y` (list coordinates), excluding `source`,
+    /// plus whether the pointer is in its lower half. Pointer positions above
+    /// the first row or below the last clamp to the ends of the list so a
+    /// drop just outside the rows still reorders.
+    fn layer_row_at(&self, source: LayerId, pointer_y: f64) -> Option<(LayerId, bool)> {
+        let mut candidates: Vec<(LayerId, f64, f64)> = Vec::new();
+        for (id, row, _, _) in self.layer_rows.borrow().iter() {
+            if *id == source {
+                continue;
+            }
+            let Some(bounds) = row.compute_bounds(&self.layer_list) else {
+                continue;
+            };
+            let top = f64::from(bounds.y());
+            let bottom = top + f64::from(bounds.height());
+            if pointer_y >= top && pointer_y <= bottom {
+                return Some((*id, pointer_y > top + (bottom - top) / 2.0));
+            }
+            candidates.push((*id, top, bottom));
+        }
+        let first = candidates.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let last = candidates.iter().max_by(|a, b| a.2.total_cmp(&b.2))?;
+        if pointer_y < first.1 {
+            Some((first.0, false))
+        } else if pointer_y > last.2 {
+            Some((last.0, true))
+        } else {
+            None
+        }
+    }
+
+    /// Applies the drop for `source` at `pointer_y` (list coordinates).
+    fn finish_layer_drag(self: &Rc<Self>, source: LayerId, pointer_y: f64) {
+        let Some((target_id, after)) = self.layer_row_at(source, pointer_y) else {
+            return;
+        };
+        let is_group = self
+            .state
+            .borrow()
+            .document()
+            .layer(target_id)
+            .is_some_and(|layer| layer.is_group());
+        let result = if is_group {
+            self.state
+                .borrow_mut()
+                .move_layer_into_group(source, target_id)
+        } else {
+            self.state
+                .borrow_mut()
+                .move_layer_relative(source, target_id, after)
+        };
+        match result {
+            Ok(true) => {
+                self.after_layer_tree_changed();
+                self.set_status("Layer order updated.");
+            }
+            Ok(false) => {}
+            Err(error) => self.set_status(format!("Layer move failed: {error}")),
         }
     }
 
@@ -3391,7 +4587,7 @@ impl PaintWindow {
         match result {
             Ok(true) => {
                 self.renderer.borrow_mut().invalidate_all();
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.update_history_buttons();
                 self.update_document_chrome();
@@ -3421,7 +4617,7 @@ impl PaintWindow {
         match result {
             Ok(id) => {
                 self.renderer.borrow_mut().invalidate_all();
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.update_history_buttons();
                 self.update_document_chrome();
@@ -3450,13 +4646,13 @@ impl PaintWindow {
         }
         if self.effects_preview.borrow_mut().take().is_some() {
             self.renderer.borrow_mut().invalidate_all();
-            self.canvas.queue_draw();
+            self.request_render();
         }
         let result = self.state.borrow_mut().undo();
         match result {
             Ok(()) => {
                 self.renderer.borrow_mut().invalidate_all();
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
                 self.update_history_buttons();
@@ -3475,13 +4671,13 @@ impl PaintWindow {
         }
         if self.effects_preview.borrow_mut().take().is_some() {
             self.renderer.borrow_mut().invalidate_all();
-            self.canvas.queue_draw();
+            self.request_render();
         }
         let result = self.state.borrow_mut().redo();
         match result {
             Ok(()) => {
                 self.renderer.borrow_mut().invalidate_all();
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
                 self.update_history_buttons();
@@ -3515,6 +4711,7 @@ impl PaintWindow {
         tilt_y: f32,
         input_at: Instant,
     ) -> bool {
+        self.last_pressure.set((pressure, tilt_x, tilt_y));
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
         {
@@ -3529,12 +4726,23 @@ impl PaintWindow {
             }
         }
         let step_start = Instant::now();
-        let result = self.state.borrow_mut().pointer_down_with_tilt(
+        let override_mode = self
+            .stroke_mode_override
+            .get()
+            .or_else(|| {
+                if self.eraser_tip_active.get() || self.pen_button_eraser.get() {
+                    Some(BrushMode::Erase)
+                } else {
+                    None
+                }
+            });
+        let result = self.state.borrow_mut().pointer_down_with_tilt_mode(
             doc_x as f32,
             doc_y as f32,
             pressure,
             tilt_x,
             tilt_y,
+            override_mode,
         );
         match result {
             Ok(update) => {
@@ -3579,6 +4787,7 @@ impl PaintWindow {
         if !self.state.borrow().is_stroking() {
             return;
         }
+        self.last_pressure.set((pressure, tilt_x, tilt_y));
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
         let step_start = Instant::now();
@@ -3630,6 +4839,7 @@ impl PaintWindow {
         if !self.state.borrow().is_stroking() {
             return;
         }
+        self.last_pressure.set((pressure, tilt_x, tilt_y));
         let view = self.current_view();
         let (doc_x, doc_y) = view.screen_to_doc(widget_x, widget_y);
         let step_start = Instant::now();
@@ -3665,9 +4875,13 @@ impl PaintWindow {
                 let dabs = update.dabs;
                 drop(state);
                 if dabs > 0 {
+                    let mode = if self.state.borrow().brush_mode() == BrushMode::Erase {
+                        "Erase"
+                    } else {
+                        "Paint"
+                    };
                     self.set_status(format!(
-                        "{} stroke on {layer_name} · {dabs} dabs · {} dirty tiles.",
-                        self.state.borrow().tool().label(),
+                        "{mode} stroke on {layer_name} · {dabs} dabs · {} dirty tiles.",
                         update.dirty_tiles.len()
                     ));
                 }
@@ -3699,7 +4913,7 @@ impl PaintWindow {
     fn handle_touch_begin(self: &Rc<Self>, x: f64, y: f64, pressure: f32, input_at: Instant) {
         let tool = self.state.borrow().tool();
         match tool {
-            Tool::Brush | Tool::Eraser => {
+            Tool::Brush => {
                 let started = self.begin_stroke(x, y, pressure, input_at);
                 self.mouse_stroke.set(started);
             }
@@ -3717,7 +4931,7 @@ impl PaintWindow {
                     current: (f64::from(dx), f64::from(dy)),
                     points: vec![(dx, dy)],
                 });
-                self.canvas.queue_draw();
+                self.request_render();
             }
             Tool::Gradient => {
                 let (dx, dy) = self.widget_to_doc(x, y);
@@ -3725,7 +4939,7 @@ impl PaintWindow {
                     start: (dx, dy),
                     end: (dx, dy),
                 }));
-                self.canvas.queue_draw();
+                self.request_render();
             }
             Tool::Transform => {
                 if !self.state.borrow().is_transforming() {
@@ -3778,12 +4992,12 @@ impl PaintWindow {
             selection_changed = true;
         }
         if selection_changed {
-            self.canvas.queue_draw();
+            self.request_render();
         }
         if let Some(mut drag) = self.gradient_drag.get() {
             drag.end = (doc_x, doc_y);
             self.gradient_drag.set(Some(drag));
-            self.canvas.queue_draw();
+            self.request_render();
         }
         if let Some(drag) = self.transform_drag.get() {
             let ndx = drag.start_dx + (doc_x - drag.start_doc.0);
@@ -3815,7 +5029,7 @@ impl PaintWindow {
                     doc_y,
                 )
             };
-            self.canvas.queue_draw();
+            self.request_render();
             self.update_selection_label();
             self.set_status(if applied {
                 "Selection set — painting and fills stay inside it."
@@ -3827,12 +5041,12 @@ impl PaintWindow {
         if let Some(mut drag) = self.gradient_drag.take() {
             let (doc_x, doc_y) = self.widget_to_doc(x, y);
             drag.end = (doc_x, doc_y);
-            self.canvas.queue_draw();
+            self.request_render();
             self.gradient_at_widget(drag.start, drag.end, input_at);
             return;
         }
         if self.transform_drag.take().is_some() {
-            self.canvas.queue_draw();
+            self.request_render();
             self.set_status("Transform preview — adjust or click Apply/Cancel.");
         }
     }
@@ -3927,15 +5141,13 @@ impl PaintWindow {
             return;
         }
         self.renderer.borrow_mut().invalidate_all();
-        self.canvas.queue_draw();
+        self.request_render();
     }
 
     fn reset_transform_controls(&self) {
         let previous = self.syncing_controls.replace(true);
         self.transform_scale.set_value(100.0);
-        self.transform_scale_value.set_label("100%");
         self.transform_angle.set_value(0.0);
-        self.transform_angle_value.set_label("0°");
         self.syncing_controls.set(previous);
     }
 
@@ -3948,7 +5160,7 @@ impl PaintWindow {
                 self.transform_apply_button.set_sensitive(false);
                 self.transform_cancel_button.set_sensitive(false);
                 self.renderer.borrow_mut().invalidate_all();
-                self.canvas.queue_draw();
+                self.request_render();
                 self.update_history_buttons();
                 self.update_document_chrome();
                 if changed {
@@ -3969,7 +5181,7 @@ impl PaintWindow {
         self.transform_apply_button.set_sensitive(false);
         self.transform_cancel_button.set_sensitive(false);
         self.renderer.borrow_mut().invalidate_all();
-        self.canvas.queue_draw();
+        self.request_render();
         match result {
             Ok(true) => self.set_status("Transform cancelled."),
             Ok(false) => {}
@@ -3995,7 +5207,7 @@ impl PaintWindow {
         // GTK4 rebuilds the widget's render node per frame; the draw function
         // reuses every cached tile surface and only recomposites the tiles
         // marked dirty here.
-        self.canvas.queue_draw();
+        self.request_render();
     }
 
     // ------------------------------------------------------------ drawing
@@ -4040,19 +5252,228 @@ impl PaintWindow {
         }
     }
 
-    fn draw_canvas(
+    /// Requests a redraw of both the GL canvas and the Cairo overlay.
+    fn request_render(&self) {
+        self.canvas.queue_render();
+        self.overlay.queue_draw();
+        self.cursor_ring.queue_draw();
+    }
+
+    fn init_gl(self: &Rc<Self>, area: &GLArea) {
+        if self.gl_ready.get() {
+            return;
+        }
+        area.make_current();
+        if let Some(error) = area.error() {
+            trace_line(&format!("gl_init_error={error}"));
+            return;
+        }
+        let result = self.gpu.borrow_mut().init();
+        match result {
+            Ok(()) => {
+                self.gl_ready.set(true);
+                let version = delima_paint_gl::version_string().unwrap_or_default();
+                trace_line(&format!(
+                    "gl_canvas_init version={version} max_texture={}",
+                    self.gpu.borrow().max_texture_size()
+                ));
+                self.renderer.borrow_mut().mark_full_upload();
+                self.request_render();
+            }
+            Err(error) => {
+                trace_line(&format!("gl_shader_error={error}"));
+            }
+        }
+    }
+
+    fn shutdown_gl(self: &Rc<Self>, area: &GLArea) {
+        if !self.gl_ready.replace(false) {
+            return;
+        }
+        area.make_current();
+        self.gpu.borrow_mut().shutdown();
+    }
+
+    fn canvas_palette(&self) -> CanvasPalette {
+        if self.theme.is_dark() {
+            CanvasPalette::dark()
+        } else {
+            CanvasPalette::light()
+        }
+    }
+
+    /// Uploads dirty tiles and draws the document on the GPU. Returns false
+    /// when GL is unavailable so GTK can fall back.
+    fn render_gl(self: &Rc<Self>, area: &GLArea) -> bool {
+        if !self.gl_ready.get() {
+            return false;
+        }
+        let width = area.width();
+        let height = area.height();
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let state = self.state.borrow();
+        let document = state.document();
+        let effects = self
+            .effects_preview
+            .borrow()
+            .unwrap_or_else(|| state.image_effects());
+        let view = self.current_view();
+        let mut gpu = self.gpu.borrow_mut();
+        let resized = gpu.ensure_texture(document.width() as i32, document.height() as i32);
+        if resized || self.renderer.borrow_mut().take_full_upload() {
+            gpu.mark_full_upload();
+        }
+        let full = gpu.take_full_upload();
+        let mut renderer = self.renderer.borrow_mut();
+        if full {
+            renderer.upload_all_tiles(&mut gpu, document, effects);
+        } else {
+            renderer.upload_dirty_tiles(&mut gpu, document, effects);
+        }
+        drop(renderer);
+        let pixelated = view.scale >= 2.0;
+        gpu.render(width, height, &view, self.canvas_palette(), pixelated);
+        if !self.first_draw_logged.replace(true) {
+            trace_line(&format!(
+                "first_draw_ms={:.2}",
+                self.app_start.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        true
+    }
+
+    /// CPU fallback when GL is unavailable: checkerboard plus cached tiles,
+    /// drawn under the full view transform so rotation and mirroring match GL.
+    fn draw_cpu_fallback(
+        &self,
+        cr: &cairo::Context,
+        _state: &PaintState,
+        view: &ViewTransform,
+        effects: &ImageEffects,
+        document: &Document,
+    ) {
+        let doc_w = f64::from(document.width());
+        let doc_h = f64::from(document.height());
+        let widget_w = f64::from(self.canvas.width().max(1));
+        let widget_h = f64::from(self.canvas.height().max(1));
+        let clip = cr.clip_extents().unwrap_or((0.0, 0.0, widget_w, widget_h));
+        let (canvas_x, canvas_y, canvas_w, canvas_h) = view.doc_rect_to_screen(0.0, 0.0, doc_w, doc_h);
+        let ix0 = clip.0.max(canvas_x);
+        let iy0 = clip.1.max(canvas_y);
+        let ix1 = (clip.0 + clip.2).min(canvas_x + canvas_w);
+        let iy1 = (clip.1 + clip.3).min(canvas_y + canvas_h);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        let corners = [
+            view.screen_to_doc(ix0, iy0),
+            view.screen_to_doc(ix1, iy0),
+            view.screen_to_doc(ix1, iy1),
+            view.screen_to_doc(ix0, iy1),
+        ];
+        let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).max(0.0);
+        let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0);
+        let max_x = corners
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .min(doc_w);
+        let max_y = corners
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .min(doc_h);
+        if max_x <= min_x || max_y <= min_y {
+            return;
+        }
+
+        // Document -> screen matrix (matches ViewTransform::doc_to_screen).
+        let (cx, cy) = view.center_on_screen();
+        let mirror = if view.mirror { -1.0 } else { 1.0 };
+        let (sin_r, cos_r) = view.rotation.sin_cos();
+        let a = view.scale * mirror * cos_r;
+        let b = view.scale * mirror * sin_r;
+        let c = -view.scale * sin_r;
+        let d = view.scale * cos_r;
+        let e = cx - (a * doc_w * 0.5 + c * doc_h * 0.5);
+        let f = cy - (b * doc_w * 0.5 + d * doc_h * 0.5);
+        let doc_matrix = cairo::Matrix::new(a, b, c, d, e, f);
+
+        cr.save().ok();
+        let _ = cr.set_matrix(doc_matrix);
+        cr.rectangle(0.0, 0.0, doc_w, doc_h);
+        cr.clip();
+
+        // Checkerboard in document space (12 doc px cells, matching GL shader).
+        let cell = 12.0_f64;
+        let start_col = (min_x / cell).floor() as i64;
+        let end_col = (max_x / cell).ceil() as i64;
+        let start_row = (min_y / cell).floor() as i64;
+        let end_row = (max_y / cell).ceil() as i64;
+        cr.set_source_rgb(0.93, 0.94, 0.96);
+        cr.rectangle(min_x, min_y, max_x - min_x, max_y - min_y);
+        let _ = cr.fill();
+        cr.set_source_rgb(0.84, 0.86, 0.90);
+        for row in start_row..end_row {
+            for col in start_col..end_col {
+                if (row + col).rem_euclid(2) == 0 {
+                    continue;
+                }
+                cr.rectangle(col as f64 * cell, row as f64 * cell, cell, cell);
+            }
+        }
+        let _ = cr.fill();
+
+        let tx0 = (min_x.floor() as u32) / TILE_SIZE;
+        let tx1 = ((max_x.ceil() as u32).saturating_sub(1)) / TILE_SIZE;
+        let ty0 = (min_y.floor() as u32) / TILE_SIZE;
+        let ty1 = ((max_y.ceil() as u32).saturating_sub(1)) / TILE_SIZE;
+        let mut renderer = self.renderer.borrow_mut();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let coord = TileCoord::new(tx as u16, ty as u16);
+                renderer.prepare_tile(document, coord, *effects, true);
+                let Some(surface) = renderer.surface(&coord) else {
+                    continue;
+                };
+                let pattern = cairo::SurfacePattern::create(surface);
+                pattern.set_extend(cairo::Extend::None);
+                pattern.set_filter(cairo::Filter::Nearest);
+                pattern.set_matrix(cairo::Matrix::new(
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    -f64::from(tx * TILE_SIZE),
+                    -f64::from(ty * TILE_SIZE),
+                ));
+                let _ = cr.set_source(&pattern);
+                cr.rectangle(
+                    f64::from(tx * TILE_SIZE),
+                    f64::from(ty * TILE_SIZE),
+                    f64::from(TILE_SIZE),
+                    f64::from(TILE_SIZE),
+                );
+                let _ = cr.fill();
+            }
+        }
+        cr.restore().ok();
+    }
+
+    /// Cairo overlay: selection, gradient guide, transform outline and border.
+    fn draw_overlay(
         self: &Rc<Self>,
         area: &DrawingArea,
         cr: &cairo::Context,
         width: i32,
         height: i32,
     ) {
+        let _ = (width, height);
         if !self.frame_clock_hooked.get() {
             self.hook_frame_clock(area);
         }
-        let widget_w = f64::from(width.max(1));
-        let widget_h = f64::from(height.max(1));
-        let clip = cr.clip_extents().unwrap_or((0.0, 0.0, widget_w, widget_h));
         let state = self.state.borrow();
         let document = state.document();
         let effects = self
@@ -4066,82 +5487,37 @@ impl PaintWindow {
             f64::from(document.width()),
             f64::from(document.height()),
         );
+        let to_screen = |x: f64, y: f64| view.doc_to_screen(x, y);
 
-        // Soft drop shadow behind the canvas.
-        cr.save().ok();
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
-        cr.rectangle(canvas_x + 3.0, canvas_y + 5.0, canvas_w, canvas_h);
-        let _ = cr.fill();
-        cr.restore().ok();
-
-        paint_checkerboard(cr, clip, (canvas_x, canvas_y, canvas_w, canvas_h));
-
-        // Only tiles intersecting the current damage clip are prepared/drawn.
-        let ix0 = clip.0.max(canvas_x);
-        let iy0 = clip.1.max(canvas_y);
-        let ix1 = (clip.0 + clip.2).min(canvas_x + canvas_w);
-        let iy1 = (clip.1 + clip.3).min(canvas_y + canvas_h);
-        if ix1 > ix0 && iy1 > iy0 {
-            let doc_left = (((ix0 - canvas_x) / view.scale).floor() as i64).max(0) as u32;
-            let doc_top = (((iy0 - canvas_y) / view.scale).floor() as i64).max(0) as u32;
-            let doc_right = ((((ix1 - canvas_x) / view.scale).ceil() as i64).max(0) as u32)
-                .min(document.width());
-            let doc_bottom = ((((iy1 - canvas_y) / view.scale).ceil() as i64).max(0) as u32)
-                .min(document.height());
-            if doc_right > doc_left && doc_bottom > doc_top {
-                let tx0 = doc_left / TILE_SIZE;
-                let tx1 = (doc_right - 1) / TILE_SIZE;
-                let ty0 = doc_top / TILE_SIZE;
-                let ty1 = (doc_bottom - 1) / TILE_SIZE;
-                cr.save().ok();
-                cr.rectangle(ix0, iy0, ix1 - ix0, iy1 - iy0);
-                cr.clip();
-                cr.translate(canvas_x, canvas_y);
-                cr.scale(view.scale, view.scale);
-                let mut renderer = self.renderer.borrow_mut();
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        let coord = TileCoord::new(tx as u16, ty as u16);
-                        renderer.prepare_tile(document, coord, effects);
-                        if let Some(surface) = renderer.surface(&coord) {
-                            let pattern = cairo::SurfacePattern::create(surface);
-                            pattern.set_extend(cairo::Extend::Pad);
-                            pattern.set_filter(cairo::Filter::Bilinear);
-                            cr.save().ok();
-                            cr.translate(f64::from(tx * TILE_SIZE), f64::from(ty * TILE_SIZE));
-                            let _ = cr.set_source(&pattern);
-                            // Overlap the pattern quad slightly so fractional
-                            // scaling never exposes a transparent tile seam.
-                            cr.rectangle(
-                                0.0,
-                                0.0,
-                                f64::from(TILE_SIZE) + 4.0,
-                                f64::from(TILE_SIZE) + 4.0,
-                            );
-                            let _ = cr.fill();
-                            cr.restore().ok();
-                        }
-                    }
-                }
-                cr.restore().ok();
-            }
+        if !self.gl_ready.get() {
+            self.draw_cpu_fallback(cr, &state, &view, &effects, document);
         }
 
-        // Canvas hairline border.
-        cr.save().ok();
-        cr.set_line_width(1.0);
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-        cr.rectangle(
-            canvas_x + 0.5,
-            canvas_y + 0.5,
-            (canvas_w - 1.0).max(0.0),
-            (canvas_h - 1.0).max(0.0),
-        );
-        let _ = cr.stroke();
-        cr.restore().ok();
+        // Canvas border: the rotated document outline when rotation/mirror is on.
+        if view.rotation != 0.0 || view.mirror {
+            let corners = [
+                view.doc_to_screen(0.0, 0.0),
+                view.doc_to_screen(f64::from(document.width()), 0.0),
+                view.doc_to_screen(f64::from(document.width()), f64::from(document.height())),
+                view.doc_to_screen(0.0, f64::from(document.height())),
+            ];
+            let points = [corners[0], corners[1], corners[2], corners[3]];
+            paint_dashed_path(cr, &points, true);
+        } else {
+            cr.save().ok();
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            cr.rectangle(
+                canvas_x + 0.5,
+                canvas_y + 0.5,
+                (canvas_w - 1.0).max(0.0),
+                (canvas_h - 1.0).max(0.0),
+            );
+            let _ = cr.stroke();
+            cr.restore().ok();
+        }
 
         // Selection outline (committed or provisional).
-        let to_screen = |x: f64, y: f64| doc_to_widget(canvas_x, canvas_y, view.scale, (x, y));
         if let Some(shape) = state.selection_shape() {
             let points: Vec<(f64, f64)> = match shape {
                 SelectionShape::Rect { x0, y0, x1, y1 } => vec![
@@ -4215,13 +5591,6 @@ impl PaintWindow {
                 })
                 .collect();
             paint_dashed_path(cr, &points, true);
-        }
-
-        if !self.first_draw_logged.replace(true) {
-            trace_line(&format!(
-                "first_draw_ms={:.2}",
-                self.app_start.elapsed().as_secs_f64() * 1000.0
-            ));
         }
     }
 
@@ -4358,6 +5727,7 @@ impl PaintWindow {
         self.mouse_stroke.set(false);
         self.stylus_stroke.set(false);
         self.pan_drag.set(None);
+        self.layer_drag.set(None);
         *self.selection_drag.borrow_mut() = None;
         self.gradient_drag.set(None);
         self.transform_drag.set(None);
@@ -4387,7 +5757,7 @@ impl PaintWindow {
         // Recompute the fitted view for the new document on the next frame.
         let view = self.current_view();
         self.view.set(view);
-        self.canvas.queue_draw();
+        self.request_render();
     }
 
     fn open_path_now(self: &Rc<Self>, path: &Path) {
@@ -4854,7 +6224,7 @@ impl PaintWindow {
                 self.renderer.borrow_mut().invalidate_all();
                 let view = self.current_view();
                 self.view.set(view);
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
                 self.update_history_buttons();
@@ -4905,7 +6275,7 @@ impl PaintWindow {
                 self.renderer.borrow_mut().invalidate_all();
                 let view = self.current_view();
                 self.view.set(view);
-                self.canvas.queue_draw();
+                self.request_render();
                 self.rebuild_layer_list();
                 self.sync_controls_from_state();
                 self.update_history_buttons();
@@ -5041,6 +6411,16 @@ fn compact_button(button: Button, tooltip: &str) -> Button {
     button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
     button.set_valign(Align::Center);
     button
+}
+
+fn dummy_effect_label(id: &str) -> &'static str {
+    match id {
+        "sharpen" => "Sharpen",
+        "gaussian-blur" => "Gaussian Blur",
+        "noise" => "Noise",
+        "vignette" => "Vignette",
+        _ => "Effect",
+    }
 }
 
 fn icon_button(icon_name: &str, tooltip: &str) -> Button {

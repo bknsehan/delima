@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use delima_paint::draft::DraftStore;
 use delima_paint::model::{
-    DEFAULT_COLOR, MOUSE_PRESSURE, PaintState, Tool, UNTITLED_DRAFT_KEY,
+    BrushMode, DEFAULT_COLOR, MOUSE_PRESSURE, PaintState, Tool, UNTITLED_DRAFT_KEY,
 };
 use delima_paint::png::{decode_png, encode_rgba_png, ExportOptions};
 use delima_paint::render::composite_region;
@@ -116,7 +116,8 @@ fn pressure_scaling_eraser_and_undo_redo_cover_one_gesture() {
     stroke_line(&mut state, (30.5, 30.5), (45.5, 30.5), 1.0);
     assert_eq!(state.document().pixel(layer, 35, 30), Some(Rgba8::new(255, 0, 0, 255)));
     let depth_before_erase = state.document().undo_depth();
-    state.set_tool(Tool::Eraser);
+    state.set_tool(Tool::Brush);
+    state.set_brush_mode(BrushMode::Erase);
     state.pointer_down(35.5, 30.5, 1.0).unwrap();
     state.pointer_up(35.5, 30.5, 1.0).unwrap();
     assert_eq!(state.document().pixel(layer, 35, 30), Some(Rgba8::TRANSPARENT));

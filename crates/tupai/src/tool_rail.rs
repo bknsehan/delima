@@ -17,6 +17,7 @@ struct ToolEntry {
 
 struct Inner {
     root: GtkBox,
+    horizontal: bool,
     entries: RefCell<Vec<ToolEntry>>,
     selected: RefCell<Option<String>>,
     watchers: RefCell<Vec<Rc<dyn Fn(&str)>>>,
@@ -41,18 +42,37 @@ pub struct TupaiToolItem {
 }
 
 impl TupaiToolRail {
-    /// Builds an empty tool rail.
+    /// Builds an empty vertical tool rail.
     pub fn new() -> Self {
-        let root = GtkBox::new(Orientation::Vertical, 4);
+        Self::with_orientation(Orientation::Vertical)
+    }
+
+    /// Builds an empty horizontal tool rail, for placement in a top bar.
+    pub fn new_horizontal() -> Self {
+        Self::with_orientation(Orientation::Horizontal)
+    }
+
+    fn with_orientation(orientation: Orientation) -> Self {
+        let horizontal = orientation == Orientation::Horizontal;
+        let root = GtkBox::new(orientation, 4);
         root.add_css_class("tupai-tool-rail");
-        root.set_halign(Align::Start);
-        root.set_valign(Align::Fill);
-        root.set_hexpand(false);
-        root.set_vexpand(true);
+        if horizontal {
+            root.add_css_class("tupai-tool-rail-horizontal");
+            root.set_halign(Align::Start);
+            root.set_valign(Align::Center);
+            root.set_hexpand(false);
+            root.set_vexpand(false);
+        } else {
+            root.set_halign(Align::Start);
+            root.set_valign(Align::Fill);
+            root.set_hexpand(false);
+            root.set_vexpand(true);
+        }
         root.update_property(&[gtk::accessible::Property::Label("Tools")]);
 
         let inner = Rc::new(Inner {
             root,
+            horizontal,
             entries: RefCell::new(Vec::new()),
             selected: RefCell::new(None),
             watchers: RefCell::new(Vec::new()),
@@ -195,18 +215,32 @@ impl Inner {
                     .as_deref()
                     .and_then(|id| entries.iter().position(|entry| entry.id == id))
             });
-        let target = match keyval {
-            Key::Up | Key::KP_Up => match current {
+        let previous = if self.horizontal {
+            matches!(keyval, Key::Left | Key::KP_Left)
+        } else {
+            matches!(keyval, Key::Up | Key::KP_Up)
+        };
+        let next = if self.horizontal {
+            matches!(keyval, Key::Right | Key::KP_Right)
+        } else {
+            matches!(keyval, Key::Down | Key::KP_Down)
+        };
+        let target = if previous {
+            match current {
                 Some(index) => Some((index + count - 1) % count),
                 None => Some(count - 1),
-            },
-            Key::Down | Key::KP_Down => match current {
+            }
+        } else if next {
+            match current {
                 Some(index) => Some((index + 1) % count),
                 None => Some(0),
-            },
-            Key::Home | Key::KP_Home => Some(0),
-            Key::End | Key::KP_End => Some(count - 1),
-            _ => None,
+            }
+        } else {
+            match keyval {
+                Key::Home | Key::KP_Home => Some(0),
+                Key::End | Key::KP_End => Some(count - 1),
+                _ => None,
+            }
         };
         let Some(target) = target else {
             return Propagation::Proceed;
