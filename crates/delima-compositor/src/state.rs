@@ -301,8 +301,7 @@ struct LaunchWindowFade {
 
 impl LaunchWindowFade {
     fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started)
-            >= crate::animate::LAUNCH_MORPH_DURATION
+        now.saturating_duration_since(self.started) >= crate::animate::LAUNCH_MORPH_DURATION
     }
 }
 
@@ -513,7 +512,9 @@ fn mapped_window_is_waydroid(entry: &MappedWindow) -> bool {
 /// Whether one metadata string identifies a Waydroid app identity.
 fn identity_is_waydroid(value: &str) -> bool {
     let value = value.trim();
-    value.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("waydroid"))
+    value
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("waydroid"))
         && matches!(value.as_bytes().get(8), None | Some(b'.' | b'-'))
 }
 
@@ -980,6 +981,42 @@ struct LayerWorkAreaInputs {
     exclusive: Vec<(ObjectId, LayerAnchor, [i32; 4], i32)>,
 }
 
+/// Time control mode waits without a gamepad event before warning the user.
+const GAMEPAD_STARVATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Loads `gamepad.conf`, falling back to defaults when the file is missing or
+/// cannot be read or parsed. A bad file never fails startup.
+pub(crate) fn load_gamepad_config(path: &Path) -> crate::gamepad::GamepadConfig {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            info!(path = %path.display(), "gamepad configuration not found; using defaults");
+            return crate::gamepad::GamepadConfig::default();
+        }
+        Err(error) => {
+            warn!(%error, path = %path.display(), "failed to read gamepad configuration; using defaults");
+            return crate::gamepad::GamepadConfig::default();
+        }
+    };
+    match crate::gamepad::GamepadConfig::parse(&text) {
+        Ok(config) => config,
+        Err(error) => {
+            warn!(%error, path = %path.display(), "invalid gamepad configuration; using defaults");
+            crate::gamepad::GamepadConfig::default()
+        }
+    }
+}
+
+/// Maps the core control mode to its IPC wire form.
+fn control_mode_wire(mode: crate::gamepad::ControlMode) -> crate::ipc::ControlModeWire {
+    use crate::gamepad::ControlMode;
+    match mode {
+        ControlMode::Normal => crate::ipc::ControlModeWire::Normal,
+        ControlMode::Armed => crate::ipc::ControlModeWire::Armed,
+        ControlMode::Control => crate::ipc::ControlModeWire::Control,
+    }
+}
+
 /// The compositor state.
 pub struct State {
     pub(crate) seat: Seat<State>,
@@ -1132,6 +1169,24 @@ pub struct State {
     /// Pointer position in global logical coordinates, as the DRM backend
     /// tracks it. The nested backend reads its position from winit instead.
     pointer_location: Point<f64, Logical>,
+    /// Direct evdev gamepad devices feeding control-mode injection.
+    gamepads: crate::gamepad_device::GamepadDevices,
+    /// Gamepad configuration loaded once at startup.
+    gamepad_config: crate::gamepad::GamepadConfig,
+    /// Calloop registration token for every open gamepad fd.
+    gamepad_fds: HashMap<std::os::fd::RawFd, smithay::reexports::calloop::RegistrationToken>,
+    /// Last control mode broadcast to the shell, so only changes are sent.
+    gamepad_mode: crate::gamepad::ControlMode,
+    /// Sub-pixel pointer motion not yet applied as whole pixels.
+    gamepad_pointer_remainder: (f64, f64),
+    /// Origin for gamepad monotonic timestamps.
+    gamepad_epoch: Instant,
+    /// Monotonic time of the most recent gamepad event.
+    gamepad_last_event: Option<Duration>,
+    /// Whether the starvation prompt was sent since the last event.
+    gamepad_starvation_hint: bool,
+    /// Calloop timer waiting for the starvation deadline.
+    gamepad_starvation_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Event-loop handle, so a selection capture can register its pipe.
     ///
     /// `SelectionHandler::new_selection` runs inside client dispatch, where no
@@ -1523,6 +1578,7 @@ impl State {
         // rate and compose key are live from the first key press.
         let input_watcher = InputConfigWatcher::at(path);
         let input_config = input_watcher.current().clone();
+        let gamepad_config = load_gamepad_config(&crate::gamepad::default_config_path());
         let waydroid_config = crate::keymapper::WaydroidConfigWatcher::new();
         let keymapper_config = crate::keymapper::KeymapperConfigWatcher::new();
         let mut seat_state = SeatState::new();
@@ -1624,6 +1680,15 @@ impl State {
             mru: Vec::new(),
             alt_tab: None,
             pointer_location: (0.0, 0.0).into(),
+            gamepads: crate::gamepad_device::GamepadDevices::new(),
+            gamepad_config,
+            gamepad_fds: HashMap::new(),
+            gamepad_mode: crate::gamepad::ControlMode::Normal,
+            gamepad_pointer_remainder: (0.0, 0.0),
+            gamepad_epoch: Instant::now(),
+            gamepad_last_event: None,
+            gamepad_starvation_hint: false,
+            gamepad_starvation_timer: None,
             loop_handle: None,
             ipc_wakeups: HashMap::new(),
             clipboard_capture: crate::clipboard::ClipboardCapture::default(),
@@ -1850,11 +1915,12 @@ impl State {
             {
                 return Some(*id);
             }
-            let parent = smithay::wayland::compositor::get_parent(&current).or_else(|| {
-                match self.popups.find_popup(&current) {
-                    Some(PopupKind::Xdg(popup)) => popup.get_parent_surface(),
-                    _ => None,
-                }
+            let parent = smithay::wayland::compositor::get_parent(&current).or_else(|| match self
+                .popups
+                .find_popup(&current)
+            {
+                Some(PopupKind::Xdg(popup)) => popup.get_parent_surface(),
+                _ => None,
             });
             let Some(parent) = parent else {
                 break;
@@ -2371,8 +2437,7 @@ impl State {
                 );
                 let x = self.work_area.x + (self.work_area.width - outer.width) / 2;
                 let y = self.work_area.y + (self.work_area.height - outer.height) / 2;
-                let centered = Rect::new(x, y, outer.width, outer.height)
-                    .clamp_to(self.work_area);
+                let centered = Rect::new(x, y, outer.width, outer.height).clamp_to(self.work_area);
                 let content_rect = ssd_content_rect(server_decorated, centered);
                 let workspace = self
                     .workspaces
@@ -2467,7 +2532,10 @@ impl State {
             .windows
             .get(&id)
             .is_some_and(|entry| entry.server_decorated);
-        let min_size = self.windows.get(&id).and_then(|entry| entry.managed.min_size());
+        let min_size = self
+            .windows
+            .get(&id)
+            .and_then(|entry| entry.managed.min_size());
         let max_target = self.maximized_content_target(server_decorated);
         let previous_state = self
             .windows
@@ -3074,6 +3142,8 @@ impl State {
         ));
         let mut state = Self::with_input_file(dh, output, path.clone());
         let _ = std::fs::remove_file(&path);
+        // Never let the developer's real gamepad.conf shape a test.
+        state.gamepad_config = crate::gamepad::GamepadConfig::default();
         // Isolate the overlay from the developer's real overlay.conf.
         let overlay_path = std::env::temp_dir().join(format!(
             "delima-overlay-test-{}-{:?}.conf",
@@ -3089,14 +3159,18 @@ impl State {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        state.waydroid_config.retarget(std::env::temp_dir().join(format!(
-            "delima-waydroid-test-{}-{nonce}.conf",
-            std::process::id()
-        )));
-        state.keymapper_config.retarget(std::env::temp_dir().join(format!(
-            "delima-keymapper-test-{}-{nonce}.conf",
-            std::process::id()
-        )));
+        state
+            .waydroid_config
+            .retarget(std::env::temp_dir().join(format!(
+                "delima-waydroid-test-{}-{nonce}.conf",
+                std::process::id()
+            )));
+        state
+            .keymapper_config
+            .retarget(std::env::temp_dir().join(format!(
+                "delima-keymapper-test-{}-{nonce}.conf",
+                std::process::id()
+            )));
         state.keymapper_runtime = crate::keymapper::Keymapper::new();
         state.keymapper_bound = None;
         state.keymapper_editing = false;
@@ -3263,12 +3337,7 @@ impl State {
     /// reduced rectangle is installed directly instead of setting the full
     /// output first and reconfiguring snapped windows twice.
     pub fn reconcile_output_work_area(&mut self, width: i32, height: i32) {
-        self.arrange_layers_inner(Some(Rect::new(
-            0,
-            0,
-            width.max(1),
-            height.max(1),
-        )));
+        self.arrange_layers_inner(Some(Rect::new(0, 0, width.max(1), height.max(1))));
     }
 
     fn arrange_layers_inner(&mut self, full_output: Option<Rect>) {
@@ -3662,66 +3731,63 @@ impl State {
     /// Let fullscreen rendering stop at the first eligible window without
     /// constructing geometry and cloning handles for every window behind it.
     pub(crate) fn visible_windows(&self) -> impl Iterator<Item = VisibleWindow> + '_ {
-        self.space
-            .elements()
-            .rev()
-            .filter_map(move |window| {
-                let location = self.space.element_location(window)?;
-                let surface = window.wl_surface()?;
-                let id = self.surface_to_window.get(surface.as_ref()).copied();
-                let geometry = window.geometry();
-                let buffer_origin = location - geometry.loc;
-                let bbox = window.bbox();
-                let clip = Rect::new(
-                    buffer_origin.x + bbox.loc.x,
-                    buffer_origin.y + bbox.loc.y,
-                    bbox.size.w,
-                    bbox.size.h,
-                );
-                let entry = id.and_then(|id| self.windows.get(&id));
-                // Unknown ids are override-redirect X11 windows: square, no
-                // SSD chrome and no taskbar entry.
-                let snapped = entry.is_some_and(|entry| entry.snap.state().is_snapped());
-                let fullscreen = entry.is_some_and(|entry| entry.fullscreen);
-                let radius = entry.map_or(0, |_| {
-                    if snapped || fullscreen {
-                        0
-                    } else {
-                        WINDOW_RADIUS
-                    }
-                });
-                let server_decorated =
-                    entry.is_some_and(|entry| entry.server_decorated && !entry.fullscreen);
-                let outline = clip_snapped_outline(
-                    crate::window_shape::visual_frame_rect(
-                        server_decorated,
-                        location,
-                        geometry.size,
-                        SSD_TITLEBAR_HEIGHT,
-                    ),
-                    self.work_area,
-                    snapped,
-                    fullscreen,
-                );
-                let override_redirect = id.is_none();
-                let raises_above_top = override_redirect
-                    && self
-                        .override_redirect_entry(window)
-                        .is_some_and(OverrideRedirectWindow::raises_above_shell_top);
-                Some(VisibleWindow {
-                    window: window.clone(),
-                    id,
+        self.space.elements().rev().filter_map(move |window| {
+            let location = self.space.element_location(window)?;
+            let surface = window.wl_surface()?;
+            let id = self.surface_to_window.get(surface.as_ref()).copied();
+            let geometry = window.geometry();
+            let buffer_origin = location - geometry.loc;
+            let bbox = window.bbox();
+            let clip = Rect::new(
+                buffer_origin.x + bbox.loc.x,
+                buffer_origin.y + bbox.loc.y,
+                bbox.size.w,
+                bbox.size.h,
+            );
+            let entry = id.and_then(|id| self.windows.get(&id));
+            // Unknown ids are override-redirect X11 windows: square, no
+            // SSD chrome and no taskbar entry.
+            let snapped = entry.is_some_and(|entry| entry.snap.state().is_snapped());
+            let fullscreen = entry.is_some_and(|entry| entry.fullscreen);
+            let radius = entry.map_or(0, |_| {
+                if snapped || fullscreen {
+                    0
+                } else {
+                    WINDOW_RADIUS
+                }
+            });
+            let server_decorated =
+                entry.is_some_and(|entry| entry.server_decorated && !entry.fullscreen);
+            let outline = clip_snapped_outline(
+                crate::window_shape::visual_frame_rect(
                     server_decorated,
                     location,
-                    clip,
-                    outline,
-                    radius,
-                    fullscreen,
-                    snapped,
-                    override_redirect,
-                    raises_above_top,
-                })
+                    geometry.size,
+                    SSD_TITLEBAR_HEIGHT,
+                ),
+                self.work_area,
+                snapped,
+                fullscreen,
+            );
+            let override_redirect = id.is_none();
+            let raises_above_top = override_redirect
+                && self
+                    .override_redirect_entry(window)
+                    .is_some_and(OverrideRedirectWindow::raises_above_shell_top);
+            Some(VisibleWindow {
+                window: window.clone(),
+                id,
+                server_decorated,
+                location,
+                clip,
+                outline,
+                radius,
+                fullscreen,
+                snapped,
+                override_redirect,
+                raises_above_top,
             })
+        })
     }
 
     /// Every non-minimized mapped window with valid geometry, across every
@@ -4042,9 +4108,7 @@ impl State {
     fn refresh_effective_cursor(&mut self) -> bool {
         let effective = if self.session_lock.active {
             match &self.client_cursor_status {
-                CursorImageStatus::Hidden => {
-                    CursorImageStatus::Named(CursorIcon::Default)
-                }
+                CursorImageStatus::Hidden => CursorImageStatus::Named(CursorIcon::Default),
                 other => other.clone(),
             }
         } else {
@@ -4613,8 +4677,7 @@ impl State {
         let work = self.work_area;
         let width = crate::animate::LAUNCH_CARD_WIDTH.min(work.width.max(1));
         let height = crate::animate::LAUNCH_CARD_HEIGHT.min(work.height.max(1));
-        let local_x = f64::from(work.x)
-            + (f64::from(work.width) - f64::from(width)) / 2.0;
+        let local_x = f64::from(work.x) + (f64::from(work.width) - f64::from(width)) / 2.0;
         let y = work.y + (work.height - height) / 2;
         let count = self.workspaces.count();
         let ws = workspace.clamp(1, count);
@@ -4628,12 +4691,7 @@ impl State {
             strip_w,
             out_w,
         )?;
-        Some(Rect::new(
-            screen_x.round() as i32,
-            y,
-            width,
-            height,
-        ))
+        Some(Rect::new(screen_x.round() as i32, y, width, height))
     }
 
     /// Launch placeholder cards to draw at `now`, in creation order.
@@ -4801,7 +4859,10 @@ impl State {
         self.prune_ipc_wakeups();
         for command in incoming {
             if self.session_lock.active && !ipc_command_allowed_while_locked(&command) {
-                debug!(?command, "shell command blocked while the session is locked");
+                debug!(
+                    ?command,
+                    "shell command blocked while the session is locked"
+                );
                 continue;
             }
             match command {
@@ -5126,7 +5187,10 @@ impl State {
             0.0
         };
 
-        let min_size = self.windows.get(&id).and_then(|entry| entry.managed.min_size());
+        let min_size = self
+            .windows
+            .get(&id)
+            .and_then(|entry| entry.managed.min_size());
         let max_target = self.maximized_content_target(server_decorated);
         self.clear_resize_pending(id);
         let target = {
@@ -5222,11 +5286,7 @@ impl State {
     }
 
     /// Updates the last known position of an SSD-owned touch slot.
-    pub(crate) fn update_touch_ssd_location(
-        &mut self,
-        slot: i32,
-        location: Point<f64, Logical>,
-    ) {
+    pub(crate) fn update_touch_ssd_location(&mut self, slot: i32, location: Point<f64, Logical>) {
         if let Some(TouchSlotBinding::Ssd {
             location: stored, ..
         }) = self.touch_slots.get_mut(&slot)
@@ -5255,9 +5315,9 @@ impl State {
             return;
         }
         self.touch_slots.retain(|_, binding| match binding {
-            TouchSlotBinding::Client { focus: Some((surface, _)) } => {
-                !surfaces.iter().any(|gone| gone == surface)
-            }
+            TouchSlotBinding::Client {
+                focus: Some((surface, _)),
+            } => !surfaces.iter().any(|gone| gone == surface),
             _ => true,
         });
     }
@@ -7060,9 +7120,7 @@ impl State {
         let ids: Vec<usize> = self
             .windows
             .iter()
-            .filter(|(_, entry)| {
-                !entry.waydroid_promoted && mapped_window_is_waydroid(entry)
-            })
+            .filter(|(_, entry)| !entry.waydroid_promoted && mapped_window_is_waydroid(entry))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -7344,13 +7402,10 @@ impl State {
         // also yields the render location), so subtract the CSD/geometry offset
         // here instead of feeding the touch coordinates a shifted origin.
         let geometry = entry.window.geometry();
-        let window_loc = self
-            .space
-            .element_location(&entry.window)
-            .map_or_else(
-                || Point::from((0.0, f64::from(entry.world_y))),
-                |loc| loc.to_f64(),
-            );
+        let window_loc = self.space.element_location(&entry.window).map_or_else(
+            || Point::from((0.0, f64::from(entry.world_y))),
+            |loc| loc.to_f64(),
+        );
         let origin = if entry.fullscreen {
             window_loc
         } else {
@@ -7445,7 +7500,9 @@ impl State {
         }
         // A shell overlay mapped mid-drag still owns its pixels; fall back to
         // the full walk rather than stealing its hover/click.
-        if self.layer_target_under(location, WlrLayer::Overlay).is_some()
+        if self
+            .layer_target_under(location, WlrLayer::Overlay)
+            .is_some()
             || self.layer_target_under(location, WlrLayer::Top).is_some()
         {
             return None;
@@ -7563,12 +7620,7 @@ impl State {
     ///
     /// Returns true when the motion was captured and must not reach a pointer
     /// client.
-    pub(crate) fn keymapper_handle_relative_motion(
-        &mut self,
-        dx: f64,
-        dy: f64,
-        time: u32,
-    ) -> bool {
+    pub(crate) fn keymapper_handle_relative_motion(&mut self, dx: f64, dy: f64, time: u32) -> bool {
         if self.session_lock.active || !self.keymapper_runtime.look_active() {
             return false;
         }
@@ -7590,9 +7642,9 @@ impl State {
             self.release_keymapper_all();
             return false;
         };
-        let (width, height) = self.keymapper_touch_target().map_or((0.0, 0.0), |target| {
-            (target.width, target.height)
-        });
+        let (width, height) = self
+            .keymapper_touch_target()
+            .map_or((0.0, 0.0), |target| (target.width, target.height));
         let mut runtime = std::mem::take(&mut self.keymapper_runtime);
         let action = runtime.relative_motion(&profile, dx, dy, width, height);
         self.keymapper_runtime = runtime;
@@ -7689,7 +7741,8 @@ impl State {
     }
 
     pub(crate) fn keymapper_refresh_touch_reticle(&mut self, location: Point<f64, Logical>) {
-        let active = self.keymapper_stealth_mouse_at(location) || self.keymapper_stealth_pen_at(location);
+        let active =
+            self.keymapper_stealth_mouse_at(location) || self.keymapper_stealth_pen_at(location);
         self.update_touch_reticle(active);
     }
 
@@ -7697,11 +7750,7 @@ impl State {
         self.update_touch_reticle(false);
     }
 
-    fn keymapper_clear_pointer_focus_at(
-        &mut self,
-        location: Point<f64, Logical>,
-        time: u32,
-    ) {
+    fn keymapper_clear_pointer_focus_at(&mut self, location: Point<f64, Logical>, time: u32) {
         let had_state_focus = self.pointer_focus.is_some();
         // Smithay's own `wl_pointer` focus can be ahead of `pointer_focus`
         // after a grab or a shell-layer transition. Clear it even when the
@@ -7797,7 +7846,8 @@ impl State {
         let outcome = runtime.handle_binding(profile, binding, code, pressed);
         let active = runtime.has_active_state();
         self.keymapper_runtime = runtime;
-        if outcome.consumed && pressed
+        if outcome.consumed
+            && pressed
             && let Some((id, profile)) = context
         {
             self.keymapper_bound = Some((id, profile.name));
@@ -8073,11 +8123,7 @@ impl State {
     }
 
     /// Pen axis conversion (hover or active drag). Returns true when consumed.
-    pub(crate) fn keymapper_pen_axis(
-        &mut self,
-        location: Point<f64, Logical>,
-        time: u32,
-    ) -> bool {
+    pub(crate) fn keymapper_pen_axis(&mut self, location: Point<f64, Logical>, time: u32) -> bool {
         let drag_target = self.keymapper_cached_drag_target(location, false);
         if drag_target.is_some() || self.keymapper_stealth_pen_at(location) {
             self.record_captured_motion(location, time);
@@ -8226,15 +8272,16 @@ impl State {
         }
         let due = self.keymapper_runtime.auto_click_rules_due(profile, now);
         for (id, point) in due {
-            self.keymapper_auto_sample_requests
-                .push((id, point.0.clamp(0.0, 1.0), point.1.clamp(0.0, 1.0)));
+            self.keymapper_auto_sample_requests.push((
+                id,
+                point.0.clamp(0.0, 1.0),
+                point.1.clamp(0.0, 1.0),
+            ));
         }
     }
 
     /// Takes pending AutoClickIf sample requests for the render tick.
-    pub(crate) fn take_keymapper_auto_sample_requests(
-        &mut self,
-    ) -> Vec<(String, f64, f64)> {
+    pub(crate) fn take_keymapper_auto_sample_requests(&mut self) -> Vec<(String, f64, f64)> {
         std::mem::take(&mut self.keymapper_auto_sample_requests)
     }
 
@@ -8243,7 +8290,8 @@ impl State {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        self.keymapper_pixel_requests.push(((x.clamp(0.0, 1.0)), y.clamp(0.0, 1.0), request_id));
+        self.keymapper_pixel_requests
+            .push(((x.clamp(0.0, 1.0)), y.clamp(0.0, 1.0), request_id));
     }
 
     /// Takes pending pixel sample requests for the render tick to service.
@@ -8253,8 +8301,7 @@ impl State {
 
     /// Whether any pixel color sample awaits the render tick.
     pub(crate) fn keymapper_pixel_sampling_pending(&self) -> bool {
-        !self.keymapper_pixel_requests.is_empty()
-            || !self.keymapper_auto_sample_requests.is_empty()
+        !self.keymapper_pixel_requests.is_empty() || !self.keymapper_auto_sample_requests.is_empty()
     }
 
     /// Emits a pixel-sample reply (used by the render tick and tests).
@@ -8572,6 +8619,11 @@ impl State {
     /// instead of the top-left corner. Once the user moved the pointer, the
     /// last real position is authoritative and is never overwritten.
     pub fn recenter_initial_pointer(&mut self) {
+        if !cfg!(test) && self.loop_handle.is_some() {
+            // The DRM backend's udev monitor drives connector rescans; pick up
+            // any gamepads that appeared alongside an output change too.
+            self.rescan_gamepads();
+        }
         if self.pointer_moved_by_user {
             return;
         }
@@ -8684,11 +8736,7 @@ impl State {
     /// Used as the source when a command interrupts an animation so the new
     /// transition continues from the currently visible geometry instead of
     /// snapping back to a logical endpoint.
-    fn current_window_visual(
-        &self,
-        id: usize,
-        now: std::time::Instant,
-    ) -> Option<(Rect, f32)> {
+    fn current_window_visual(&self, id: usize, now: std::time::Instant) -> Option<(Rect, f32)> {
         if let Some(transition) = self.transitions.get(&id) {
             let frame = transition.frame(now);
             return Some((frame.rect, frame.alpha));
@@ -8808,15 +8856,14 @@ impl State {
             self.minimized_animations.clear();
         }
         self.opening.retain(|_, animation| !animation.finished(now));
-        self.transitions.retain(|_, transition| !transition.finished(now));
+        self.transitions
+            .retain(|_, transition| !transition.finished(now));
         self.launch_fades.retain(|_, fade| !fade.finished(now));
         let mut cancelled_launches = Vec::new();
         let mut launch_changed = false;
         self.launches.retain_mut(|entry| match entry.phase {
             LaunchPhase::Waiting => {
-                if now.saturating_duration_since(entry.started)
-                    >= crate::animate::LAUNCH_TIMEOUT
-                {
+                if now.saturating_duration_since(entry.started) >= crate::animate::LAUNCH_TIMEOUT {
                     cancelled_launches.push(entry.token);
                     launch_changed = true;
                     false
@@ -8842,9 +8889,7 @@ impl State {
         let active_minimize: Vec<usize> = self
             .transitions
             .iter()
-            .filter(|(_, transition)| {
-                transition.kind() == crate::animate::TransitionKind::Minimize
-            })
+            .filter(|(_, transition)| transition.kind() == crate::animate::TransitionKind::Minimize)
             .map(|(id, _)| *id)
             .collect();
         self.minimized_animations
@@ -10360,11 +10405,7 @@ impl State {
                         Some((frame.rect, frame.alpha))
                     }
                     None => Some((
-                        crate::animate::minimize_target_rect(
-                            target_outer,
-                            work_area,
-                            output_size,
-                        ),
+                        crate::animate::minimize_target_rect(target_outer, work_area, output_size),
                         0.0,
                     )),
                 };
@@ -11304,10 +11345,12 @@ impl State {
         self.routed_games.remove(&id);
         self.launch_matched_windows.remove(&id);
         self.launch_fades.remove(&id);
-        self.launches.retain(|entry| !matches!(
-            entry.phase,
-            LaunchPhase::Morphing { window_id, .. } if window_id == id
-        ));
+        self.launches.retain(|entry| {
+            !matches!(
+                entry.phase,
+                LaunchPhase::Morphing { window_id, .. } if window_id == id
+            )
+        });
         self.ssd_dirty = true;
         self.mark_ipc_dirty();
         self.update_fullscreen_broadcast();
@@ -11393,11 +11436,7 @@ impl State {
     /// pointer: it appears only while the pointer is in the work area's top
     /// band and disappears again as soon as the drag moves away, so releasing
     /// after a cancel never maximizes.
-    pub(crate) fn update_drag_maximize_preview(
-        &mut self,
-        id: usize,
-        pointer: Point<f64, Logical>,
-    ) {
+    pub(crate) fn update_drag_maximize_preview(&mut self, id: usize, pointer: Point<f64, Logical>) {
         let eligible = self
             .windows
             .get(&id)
@@ -12051,9 +12090,7 @@ impl State {
         pointer: &PointerHandle<State>,
         requested: Point<f64, Logical>,
     ) -> bool {
-        if self.waydroid_stealth_ignores_constraint()
-            && self.surface_belongs_to_waydroid(surface)
-        {
+        if self.waydroid_stealth_ignores_constraint() && self.surface_belongs_to_waydroid(surface) {
             return false;
         }
         let Some((kind, active, region, _)) = Self::pointer_constraint_info(surface, pointer)
@@ -12418,8 +12455,8 @@ impl CompositorHandler for State {
             // already-arranged overlay/panel (toast fade frames, clock text)
             // just damage the surface and redraw.
             let key = surface.id();
-            let changed = self.layer_layout_states.get(&key)
-                != Some(&self.layer_layout_snapshot(&layer));
+            let changed =
+                self.layer_layout_states.get(&key) != Some(&self.layer_layout_snapshot(&layer));
             if changed {
                 // The client commits its anchors/size before the first buffer.
                 // `arrange` then computes the concrete size; sending a
@@ -12465,11 +12502,11 @@ impl CompositorHandler for State {
         // client can actually receive it. A standalone modal dialog additionally
         // claims focus and the top of the z-stack on that first map even if a
         // background application raced it while the dialog was being configured.
-        let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
-            surface,
-            |state| state.buffer().is_some(),
-        )
-        .unwrap_or(false);
+        let has_buffer =
+            smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+                state.buffer().is_some()
+            })
+            .unwrap_or(false);
         if has_buffer {
             let first_map = self
                 .windows
@@ -12539,7 +12576,10 @@ impl CompositorHandler for State {
             let Some(entry) = self.windows.get(&id) else {
                 return;
             };
-            if entry.fullscreen || entry.snap.state() != SnapState::Floating || self.window_in_move_grab(id) {
+            if entry.fullscreen
+                || entry.snap.state() != SnapState::Floating
+                || self.window_in_move_grab(id)
+            {
                 false
             } else {
                 let server_decorated = entry.server_decorated && !entry.fullscreen;
@@ -13717,7 +13757,11 @@ impl State {
         surface: &WlSurface,
         serial: u32,
     ) {
-        let current_lock = self.session_lock.locker.as_ref().map(|locker| locker.lock.id());
+        let current_lock = self
+            .session_lock
+            .locker
+            .as_ref()
+            .map(|locker| locker.lock.id());
         match crate::session_lock::ack_lock_surface(
             surface,
             resource,
@@ -14099,7 +14143,268 @@ impl State {
         &mut self,
         handle: smithay::reexports::calloop::LoopHandle<'static, State>,
     ) {
-        self.loop_handle = Some(handle);
+        self.loop_handle = Some(handle.clone());
+        self.install_gamepad_loop(handle);
+    }
+
+    /// Installs the gamepad reader's event-loop sources.
+    ///
+    /// Every open evdev fd is watched with a calloop `Generic` source, and an
+    /// inotify watch on `/dev/input` re-runs `rescan()` on hotplug. This is not
+    /// a second udev monitor: the DRM backend's udev monitor only matches the
+    /// `drm` subsystem, so it never reports input-device changes.
+    fn install_gamepad_loop(
+        &mut self,
+        handle: smithay::reexports::calloop::LoopHandle<'static, State>,
+    ) {
+        if cfg!(test) {
+            // Unit tests must not open the host's real input devices.
+            return;
+        }
+        self.rescan_gamepads();
+        self.install_gamepad_input_watch(handle);
+    }
+
+    /// Watches `/dev/input` so gamepad hotplug re-runs the rescan without
+    /// polling or a second udev monitor.
+    fn install_gamepad_input_watch(
+        &mut self,
+        handle: smithay::reexports::calloop::LoopHandle<'static, State>,
+    ) {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "failed to create gamepad input watch"
+            );
+            return;
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                owned.as_raw_fd(),
+                b"/dev/input\0".as_ptr().cast::<libc::c_char>(),
+                libc::IN_CREATE
+                    | libc::IN_DELETE
+                    | libc::IN_MOVED_TO
+                    | libc::IN_MOVED_FROM
+                    | libc::IN_ATTRIB,
+            )
+        };
+        if watch < 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "failed to watch /dev/input for gamepad hotplug"
+            );
+            return;
+        }
+        let raw = owned.as_raw_fd();
+        let source = smithay::reexports::calloop::generic::Generic::new(
+            owned,
+            smithay::reexports::calloop::Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        if let Err(error) = handle.insert_source(source, move |_, _, state: &mut State| {
+            state.drain_gamepad_input_watch(raw);
+            state.rescan_gamepads();
+            Ok(smithay::reexports::calloop::PostAction::Continue)
+        }) {
+            warn!(%error, "failed to register gamepad input watch");
+        }
+    }
+
+    /// Drains pending inotify records from the `/dev/input` watch fd.
+    fn drain_gamepad_input_watch(&mut self, fd: std::os::fd::RawFd) {
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read =
+                unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len()) };
+            if read <= 0 {
+                break;
+            }
+        }
+    }
+
+    /// Re-reads `/dev/input`, opens new gamepads and reconciles calloop
+    /// registrations. Safe to call at any time.
+    pub(crate) fn rescan_gamepads(&mut self) {
+        let opened = self.gamepads.rescan();
+        if opened > 0 {
+            info!(
+                opened,
+                count = self.gamepads.device_count(),
+                "gamepad devices updated"
+            );
+        }
+        self.sync_gamepad_registrations(None);
+    }
+
+    /// Registers one calloop source for every gamepad fd not yet watched and
+    /// drops registrations for devices that vanished.
+    fn sync_gamepad_registrations(&mut self, skip: Option<std::os::fd::RawFd>) {
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        let live = self.gamepads.fds();
+        let stale: Vec<std::os::fd::RawFd> = self
+            .gamepad_fds
+            .keys()
+            .copied()
+            .filter(|fd| Some(*fd) != skip && !live.contains(fd))
+            .collect();
+        for fd in stale {
+            if let Some(token) = self.gamepad_fds.remove(&fd) {
+                handle.remove(token);
+            }
+        }
+        for fd in live {
+            if self.gamepad_fds.contains_key(&fd) {
+                continue;
+            }
+            let owned =
+                match unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() {
+                    Ok(owned) => owned,
+                    Err(error) => {
+                        warn!(%error, fd, "failed to duplicate gamepad fd");
+                        continue;
+                    }
+                };
+            let source = smithay::reexports::calloop::generic::Generic::new(
+                owned,
+                smithay::reexports::calloop::Interest::READ,
+                smithay::reexports::calloop::Mode::Level,
+            );
+            let inserted = handle.insert_source(source, move |_, _, state: &mut State| {
+                Ok(state.service_gamepad(fd))
+            });
+            match inserted {
+                Ok(token) => {
+                    self.gamepad_fds.insert(fd, token);
+                }
+                Err(error) => warn!(%error, fd, "failed to register gamepad fd"),
+            }
+        }
+    }
+
+    /// Drains one readable gamepad, applies its output and returns whether its
+    /// source should stay registered.
+    fn service_gamepad(
+        &mut self,
+        fd: std::os::fd::RawFd,
+    ) -> smithay::reexports::calloop::PostAction {
+        let now = self.gamepad_now();
+        self.gamepad_last_event = Some(now);
+        self.gamepad_starvation_hint = false;
+        let suspend = self.fullscreen_active();
+        let outputs = self.gamepads.poll(now, suspend, &self.gamepad_config);
+        for output in outputs {
+            self.apply_gamepad_output(output);
+        }
+        self.sync_gamepad_registrations(Some(fd));
+        self.schedule_gamepad_starvation_timer();
+        if self.gamepads.fds().contains(&fd) {
+            smithay::reexports::calloop::PostAction::Continue
+        } else {
+            self.gamepad_fds.remove(&fd);
+            smithay::reexports::calloop::PostAction::Remove
+        }
+    }
+
+    /// Applies one gamepad decision step to the compositor.
+    ///
+    /// Fractional motion accumulates in `gamepad_pointer_remainder`, so two
+    /// half-pixel steps become one whole-pixel move instead of being truncated
+    /// to zero. An empty output injects and broadcasts nothing.
+    pub(crate) fn apply_gamepad_output(&mut self, output: crate::gamepad::PadOutput) {
+        use crate::gamepad::{PadOutput, Prompt};
+        let PadOutput {
+            pointer_delta,
+            wheel_notches,
+            button_events,
+            key_events,
+            mode,
+            prompt,
+        } = output;
+        let (dx, dy) = pointer_delta;
+        if dx != 0.0 || dy != 0.0 {
+            let total_x = self.gamepad_pointer_remainder.0 + dx;
+            let total_y = self.gamepad_pointer_remainder.1 + dy;
+            let whole_x = total_x.trunc();
+            let whole_y = total_y.trunc();
+            if whole_x.is_finite() && whole_y.is_finite() {
+                self.gamepad_pointer_remainder = (total_x - whole_x, total_y - whole_y);
+                if whole_x != 0.0 || whole_y != 0.0 {
+                    let location = self.pointer_location() + Point::from((whole_x, whole_y));
+                    crate::input::pointer_motion_with_relative(self, location, None);
+                }
+            }
+        }
+        if wheel_notches != 0 {
+            crate::input::pointer_wheel(self, wheel_notches);
+        }
+        for (code, pressed) in button_events {
+            crate::input::pointer_button(self, code, pressed);
+        }
+        for (code, pressed) in key_events {
+            crate::input::key_press(self, code, pressed);
+        }
+        if prompt == Some(Prompt::PressStartToActivate) {
+            self.broadcast(&crate::ipc::Command::GamepadPrompt);
+        }
+        if mode != self.gamepad_mode {
+            self.gamepad_mode = mode;
+            self.broadcast(&crate::ipc::Command::GamepadMode(control_mode_wire(mode)));
+            self.schedule_gamepad_starvation_timer();
+        }
+    }
+
+    /// Monotonic time since gamepad tracking began.
+    fn gamepad_now(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.gamepad_epoch)
+    }
+
+    /// Arms or resets the starvation-deadline timer for control mode.
+    fn schedule_gamepad_starvation_timer(&mut self) {
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        if let Some(token) = self.gamepad_starvation_timer.take() {
+            handle.remove(token);
+        }
+        if self.gamepad_mode != crate::gamepad::ControlMode::Control {
+            return;
+        }
+        let inserted = handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(GAMEPAD_STARVATION_TIMEOUT),
+            |_, _, state: &mut State| {
+                state.gamepad_starvation_timer = None;
+                let now = state.gamepad_now();
+                state.maybe_emit_gamepad_starvation(now);
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if let Ok(token) = inserted {
+            self.gamepad_starvation_timer = Some(token);
+        }
+    }
+
+    /// Broadcasts the starvation prompt once when control mode is active and no
+    /// gamepad event has arrived for [`GAMEPAD_STARVATION_TIMEOUT`]. It stays
+    /// silent until the next event clears the hint.
+    pub(crate) fn maybe_emit_gamepad_starvation(&mut self, now: Duration) -> bool {
+        if self.gamepad_mode != crate::gamepad::ControlMode::Control || self.gamepad_starvation_hint
+        {
+            return false;
+        }
+        let last = self.gamepad_last_event.unwrap_or(Duration::ZERO);
+        if now.saturating_sub(last) < GAMEPAD_STARVATION_TIMEOUT {
+            return false;
+        }
+        self.gamepad_starvation_hint = true;
+        self.broadcast(&crate::ipc::Command::GamepadPrompt);
+        true
     }
 
     /// Text captured from the current client selection.
@@ -14723,7 +15028,10 @@ mod tests {
         };
 
         let capture = entry("delima-capture", "Capture");
-        assert!(launch_entry_matches_app(&capture, "io.delima.DelimaCapture"));
+        assert!(launch_entry_matches_app(
+            &capture,
+            "io.delima.DelimaCapture"
+        ));
 
         let terminal = entry("delima-terminal", "Terminal");
         assert!(launch_entry_matches_app(&terminal, "dev.delima.Terminal"));
@@ -15077,8 +15385,7 @@ mod tests {
             /// Asks for an interactive move of window `index`, exactly as a
             /// CSD client does from `xdg_toplevel.move` after a header press.
             fn request_move(&mut self, index: usize) {
-                let (Some(seat), Some(window)) =
-                    (self.seat.clone(), self.windows.get(index))
+                let (Some(seat), Some(window)) = (self.seat.clone(), self.windows.get(index))
                 else {
                     return;
                 };
@@ -15379,8 +15686,7 @@ mod tests {
                     {
                         state.wl_keyboard = Some(seat.get_keyboard(qh, ()));
                     }
-                    if capabilities.contains(wl_seat::Capability::Touch)
-                        && state.wl_touch.is_none()
+                    if capabilities.contains(wl_seat::Capability::Touch) && state.wl_touch.is_none()
                     {
                         state.wl_touch = Some(seat.get_touch(qh, ()));
                     }
@@ -17002,8 +17308,7 @@ mod tests {
         let (_display, _event_loop, mut state) = clipboard_test_state();
         let primary = SelectionTarget::Primary;
         state.x11_new_selection(primary, vec!["text/plain".into()]);
-        let Some(SelectionData::X11(owner, stale_generation)) =
-            state.selection_userdata(primary)
+        let Some(SelectionData::X11(owner, stale_generation)) = state.selection_userdata(primary)
         else {
             panic!("X11 primary offer must carry a generation");
         };
@@ -17013,8 +17318,7 @@ mod tests {
         // A newer X11 primary owner supersedes the old offer.
         state.x11_new_selection(primary, vec!["text/plain".into()]);
         assert!(!state.x11_offer_is_current(primary, stale_generation));
-        let Some(SelectionData::X11(_, current_generation)) =
-            state.selection_userdata(primary)
+        let Some(SelectionData::X11(_, current_generation)) = state.selection_userdata(primary)
         else {
             panic!("new X11 primary offer must carry a generation");
         };
@@ -17032,9 +17336,15 @@ mod tests {
         let (_display, _event_loop, mut state) = clipboard_test_state();
         let clip = SelectionTarget::Clipboard;
         state.clipboard_captured = Some("wayland copy".into());
-        assert_eq!(x11_serve_text(&mut state, clip, "text/plain"), "wayland copy");
+        assert_eq!(
+            x11_serve_text(&mut state, clip, "text/plain"),
+            "wayland copy"
+        );
         assert_eq!(x11_serve_text(&mut state, clip, "image/png"), "");
-        assert_eq!(x11_serve_text(&mut state, SelectionTarget::Primary, "text/plain"), "");
+        assert_eq!(
+            x11_serve_text(&mut state, SelectionTarget::Primary, "text/plain"),
+            ""
+        );
 
         state.x11_new_selection(clip, vec!["text/plain".into()]);
         assert_eq!(state.clipboard_captured(), None);
@@ -17044,7 +17354,11 @@ mod tests {
             use std::io::Read;
             let (mut reader, fd) = crate::clipboard::clipboard_pipe().unwrap();
             SelectionHandler::send_selection(
-                state, clip, "text/plain".into(), fd, state.seat.clone(),
+                state,
+                clip,
+                "text/plain".into(),
+                fd,
+                state.seat.clone(),
                 &offer,
             );
             let mut text = String::new();
@@ -17784,8 +18098,7 @@ mod tests {
             /// Collapses the bottom panel to the shell's Hidden/Island shape:
             /// a 1x1 `Top | Left` layer with `exclusive_zone = -1`.
             fn collapse_panel(&self) {
-                let (Some(layer), Some(surface)) =
-                    (self.panel_layer.as_ref(), self.panel.as_ref())
+                let (Some(layer), Some(surface)) = (self.panel_layer.as_ref(), self.panel.as_ref())
                 else {
                     return;
                 };
@@ -17800,8 +18113,7 @@ mod tests {
             /// Restores the bottom panel to `BarMode::Panel`: a full-width
             /// `Bottom | Left | Right` layer reserving `PANEL_H` pixels.
             fn expand_panel(&self) {
-                let (Some(layer), Some(surface)) =
-                    (self.panel_layer.as_ref(), self.panel.as_ref())
+                let (Some(layer), Some(surface)) = (self.panel_layer.as_ref(), self.panel.as_ref())
                 else {
                     return;
                 };
@@ -17818,8 +18130,7 @@ mod tests {
             /// Commits a new damage rectangle for the panel without changing
             /// any layer-shell layout property (clock/recording pill redraw).
             fn redraw_panel_buffer_only(&self) {
-                let (Some(surface), Some(buffer)) =
-                    (self.panel.as_ref(), self.buffers.last())
+                let (Some(surface), Some(buffer)) = (self.panel.as_ref(), self.buffers.last())
                 else {
                     return;
                 };
@@ -18001,7 +18312,9 @@ mod tests {
                 entry.app_id = "firefox".into();
                 entry.title = "Firefox".into();
             }
-            session.state.set_keymapper_config(super::keymapper_test_config());
+            session
+                .state
+                .set_keymapper_config(super::keymapper_test_config());
             session.state.focus_window(waydroid);
             let waydroid_surface = session
                 .state
@@ -18140,8 +18453,7 @@ mod tests {
                 &mut session.state,
                 "keymapper layer becomes non-interactive",
                 |state| {
-                    keymapper_layer(state)
-                        .is_some_and(|layer| state.is_layer_input_blocked(&layer))
+                    keymapper_layer(state).is_some_and(|layer| state.is_layer_input_blocked(&layer))
                 },
             );
 
@@ -18191,8 +18503,7 @@ mod tests {
                 &mut session.state,
                 "keymapper layer returns to passthrough after ToggleKeymapperEdit",
                 |state| {
-                    keymapper_layer(state)
-                        .is_some_and(|layer| state.is_layer_input_blocked(&layer))
+                    keymapper_layer(state).is_some_and(|layer| state.is_layer_input_blocked(&layer))
                 },
             );
 
@@ -18245,8 +18556,7 @@ mod tests {
                 &mut session.state,
                 "keymapper layer returns to passthrough after window switch",
                 |state| {
-                    keymapper_layer(state)
-                        .is_some_and(|layer| state.is_layer_input_blocked(&layer))
+                    keymapper_layer(state).is_some_and(|layer| state.is_layer_input_blocked(&layer))
                 },
             );
 
@@ -18794,11 +19104,8 @@ mod tests {
 
             // Untyped override-redirect windows are what Smithay reports for
             // `_NET_WM_WINDOW_TYPE_DOCK` (Dock is not a WmWindowType variant).
-            let popup = super::test_x11_surface(
-                0x7201,
-                super::geometry_at(880, 1010, 200, 70),
-                true,
-            );
+            let popup =
+                super::test_x11_surface(0x7201, super::geometry_at(880, 1010, 200, 70), true);
             state.register_override_redirect_window(popup);
             assert_eq!(
                 hit_layer(&state, panel_point).as_deref(),
@@ -18876,9 +19183,9 @@ mod tests {
                     state
                         .focus_target_under(Point::from((960.0, 1060.0)))
                         .is_some_and(|(surface, _)| {
-                            state.layer_surface_for(&surface).is_some_and(|layer| {
-                                layer.namespace() == "delima-overlay"
-                            })
+                            state
+                                .layer_surface_for(&surface)
+                                .is_some_and(|layer| layer.namespace() == "delima-overlay")
                         })
                 },
             );
@@ -18910,12 +19217,10 @@ mod tests {
                     .expect("gles");
             let mut scene = crate::scene::Scene::new_for_tests();
             let size = Size::<i32, smithay::utils::Physical>::from((OUT_W, OUT_H));
-            let elements =
-                scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
+            let elements = scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
             let scale = smithay::utils::Scale::<f64>::from(1.0);
             let location = |element: &crate::scene::UiElement| {
-                let point =
-                    smithay::backend::renderer::element::Element::location(element, scale);
+                let point = smithay::backend::renderer::element::Element::location(element, scale);
                 (point.x, point.y)
             };
             let positions: Vec<(i32, i32)> = elements.iter().map(location).collect();
@@ -19117,7 +19422,10 @@ mod tests {
                 let entry = session.state.windows.get(&id).expect("window");
                 (entry.world_x, entry.world_y)
             };
-            assert_eq!(after_world, baseline_world, "window world position persists");
+            assert_eq!(
+                after_world, baseline_world,
+                "window world position persists"
+            );
         }
 
         /// A backend output/monitor/udev rescan resets the work area to the
@@ -19168,9 +19476,7 @@ mod tests {
 
             // Exact backend sequence that lost the panel zone: reset to the
             // full output, then re-arrange the still-mounted layers.
-            session
-                .state
-                .set_work_area(Rect::new(0, 0, OUT_W, OUT_H));
+            session.state.set_work_area(Rect::new(0, 0, OUT_W, OUT_H));
             session.state.arrange_layers();
             assert_eq!(
                 session.state.work_area(),
@@ -19526,9 +19832,7 @@ mod tests {
             wl_data_source, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
         };
         use wayland_client::{Connection, Dispatch, QueueHandle};
-        use wayland_protocols::xdg::shell::client::{
-            xdg_surface, xdg_toplevel, xdg_wm_base,
-        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
         const W: i32 = 320;
         const H: i32 = 240;
@@ -19649,15 +19953,8 @@ mod tests {
                     let _ = std::fs::remove_file(&path);
                     file.set_len(bytes as u64).expect("shm size");
                     let pool = shm.create_pool(file.as_fd(), bytes as i32, qh, ());
-                    let buffer = pool.create_buffer(
-                        0,
-                        W,
-                        H,
-                        W * 4,
-                        wl_shm::Format::Argb8888,
-                        qh,
-                        (),
-                    );
+                    let buffer =
+                        pool.create_buffer(0, W, H, W * 4, wl_shm::Format::Argb8888, qh, ());
                     let surface = compositor.create_surface(qh, ());
                     let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
                     let toplevel = xdg_surface.get_toplevel(qh, ());
@@ -20572,18 +20869,17 @@ mod tests {
         let wait_for_size = |session: &mut harness::Session, expected: (i32, i32)| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let size = session
-                    .state
-                    .windows
-                    .get(&id)
-                    .map(|entry| {
-                        let size = entry.window.geometry().size;
-                        (size.w, size.h)
-                    });
+                let size = session.state.windows.get(&id).map(|entry| {
+                    let size = entry.window.geometry().size;
+                    (size.w, size.h)
+                });
                 if size == Some(expected) {
                     break;
                 }
-                assert!(Instant::now() < deadline, "client never committed {expected:?}: {size:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "client never committed {expected:?}: {size:?}"
+                );
                 session.pump(10);
             }
         };
@@ -20606,11 +20902,19 @@ mod tests {
         session.state.snap_window(id, SnapState::Floating);
         session.pump(40);
         assert_eq!(
-            session.state.windows.get(&id).map(|entry| entry.snap.state()),
+            session
+                .state
+                .windows
+                .get(&id)
+                .map(|entry| entry.snap.state()),
             Some(SnapState::Floating)
         );
         assert_eq!(
-            session.state.windows.get(&id).and_then(|entry| entry.pending_restore_size),
+            session
+                .state
+                .windows
+                .get(&id)
+                .and_then(|entry| entry.pending_restore_size),
             Some((500, 400)),
             "unmaximize target stays pending until the client commits"
         );
@@ -20637,7 +20941,11 @@ mod tests {
         session.resize_client(500, 400);
         wait_for_size(&mut session, (500, 400));
         assert_eq!(
-            session.state.windows.get(&id).and_then(|entry| entry.pending_restore_size),
+            session
+                .state
+                .windows
+                .get(&id)
+                .and_then(|entry| entry.pending_restore_size),
             None
         );
         assert!(
@@ -21241,7 +21549,10 @@ mod tests {
         );
         assert!(state.handle_ssd_release(close_edge, 0x110));
         session.pump(200);
-        assert!(session.saw_close(), "close edge click must reach the client");
+        assert!(
+            session.saw_close(),
+            "close edge click must reach the client"
+        );
     }
 
     /// Dragging a DELIMA-decorated (SSD) titlebar to the top edge previews the
@@ -21333,10 +21644,7 @@ mod tests {
         crate::input::pointer_motion(state, bar);
         crate::input::pointer_button(state, crate::input::BTN_LEFT, true);
         crate::input::pointer_motion(state, Point::from((bar.x + 40.0, 2.0)));
-        assert_eq!(
-            state.drag_maximize_preview_rect(),
-            Some(state.work_area())
-        );
+        assert_eq!(state.drag_maximize_preview_rect(), Some(state.work_area()));
         crate::input::pointer_button(state, crate::input::BTN_LEFT, false);
         assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
 
@@ -21496,8 +21804,7 @@ mod tests {
                     .expect("gles");
             let mut scene = crate::scene::Scene::new_for_tests();
             let size = Size::<i32, smithay::utils::Physical>::from((2880, 1620));
-            let elements =
-                scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
+            let elements = scene.scene_elements_at(state, &mut renderer, (0, 0).into(), size);
             let index = elements
                 .iter()
                 .position(|element| match element {
@@ -21506,8 +21813,12 @@ mod tests {
                             solid,
                             smithay::utils::Scale::from(1.0),
                         );
-                        (geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h)
-                            == (0, 0, 2880, 1620)
+                        (
+                            geometry.loc.x,
+                            geometry.loc.y,
+                            geometry.size.w,
+                            geometry.size.h,
+                        ) == (0, 0, 2880, 1620)
                     }
                     _ => false,
                 })
@@ -21517,7 +21828,9 @@ mod tests {
             // that is positioned right but painted transparent.
             use smithay::backend::allocator::Fourcc;
             use smithay::backend::renderer::utils::draw_render_elements;
-            use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, Offscreen, Renderer};
+            use smithay::backend::renderer::{
+                Bind, Color32F, ExportMem, Frame, Offscreen, Renderer,
+            };
             let full = Rectangle::<i32, smithay::utils::Physical>::from_size(size);
             let mut target: smithay::backend::renderer::gles::GlesTexture = renderer
                 .create_buffer(
@@ -21542,9 +21855,8 @@ mod tests {
                         .expect("draw preview");
                     let _ = frame.finish();
                 }
-                let region = Rectangle::<i32, smithay::utils::Buffer>::from_size(
-                    Size::from((2880, 1620)),
-                );
+                let region =
+                    Rectangle::<i32, smithay::utils::Buffer>::from_size(Size::from((2880, 1620)));
                 let mapping = renderer
                     .copy_framebuffer(&framebuffer, region, Fourcc::Abgr8888)
                     .expect("copy target");
@@ -21678,10 +21990,7 @@ mod tests {
         crate::input::touch_down(state, slot, Point::from((8.0, 8.0)), 5);
         assert!(!state.shell_layer_gate.overlay, "drawer dismissed");
         assert!(!state.shell_layer_gate.tray, "tray/quick popover dismissed");
-        assert!(
-            !state.shell_layer_gate.sidepanel,
-            "side panel dismissed"
-        );
+        assert!(!state.shell_layer_gate.sidepanel, "side panel dismissed");
         crate::input::touch_up(state, slot, 6);
     }
 
@@ -21851,22 +22160,8 @@ mod tests {
 
         // A duplicate Down report must not emit a second tool transition, and
         // Up clears the tip while keeping the tool in proximity.
-        crate::kms_input::handle_tablet_tip_core(
-            state,
-            &tool_descriptor,
-            point,
-            true,
-            110,
-            None,
-        );
-        crate::kms_input::handle_tablet_tip_core(
-            state,
-            &tool_descriptor,
-            point,
-            false,
-            120,
-            None,
-        );
+        crate::kms_input::handle_tablet_tip_core(state, &tool_descriptor, point, true, 110, None);
+        crate::kms_input::handle_tablet_tip_core(state, &tool_descriptor, point, false, 120, None);
         let (in_proximity, tip_down, ssd) = crate::kms_input::tablet_tip_state_for_test();
         assert!(in_proximity, "tool stays in proximity after tip-up");
         assert!(!tip_down, "tip-up clears the tool tip state");
@@ -22006,7 +22301,10 @@ mod tests {
         // replay the open animation. Minimize/restore own their own transition,
         // which settles before the open-animation check.
         state.set_minimized(id, true);
-        assert!(state.is_window_animating(), "minimize runs its own transition");
+        assert!(
+            state.is_window_animating(),
+            "minimize runs its own transition"
+        );
         state.set_minimized(id, false);
         state.tick_window_animations(std::time::Instant::now() + Duration::from_secs(1));
         assert!(!state.is_window_animating());
@@ -22181,7 +22479,10 @@ mod tests {
         // starts from its visible interpolated geometry, not the work area.
         state.set_minimized(id, true);
         assert_eq!(
-            state.transitions.get(&id).map(|transition| transition.kind()),
+            state
+                .transitions
+                .get(&id)
+                .map(|transition| transition.kind()),
             Some(TransitionKind::Minimize)
         );
         state.tick_window_animations(far_future);
@@ -22192,10 +22493,7 @@ mod tests {
             "a minimized maximized window still restores to the work area"
         );
         state.set_minimized(id, false);
-        let restore = *state
-            .transitions
-            .get(&id)
-            .expect("restore transition");
+        let restore = *state.transitions.get(&id).expect("restore transition");
         assert_eq!(restore.kind(), TransitionKind::Restore);
         assert_eq!(restore.frame(far_future).rect, work_area);
     }
@@ -22243,10 +22541,7 @@ mod tests {
         assert!(hidden.is_none(), "minimized window left the space");
         state.set_minimized(id, false);
         assert!(!state.windows[&id].minimized);
-        let restore = *state
-            .transitions
-            .get(&id)
-            .expect("restore transition");
+        let restore = *state.transitions.get(&id).expect("restore transition");
         assert_eq!(restore.kind(), TransitionKind::Restore);
         let continue_at = restore.frame(now);
         assert_eq!(
@@ -22283,7 +22578,10 @@ mod tests {
                 ..crate::appearance::Appearance::default()
             });
             state.snap_window(id, SnapState::Maximized);
-            assert!(state.transitions.is_empty(), "{style:?}/{reduced}: no timer");
+            assert!(
+                state.transitions.is_empty(),
+                "{style:?}/{reduced}: no timer"
+            );
             assert!(!state.is_window_animating());
             state.snap_window(id, SnapState::Floating);
             assert!(state.transitions.is_empty());
@@ -23244,16 +23542,15 @@ mod tests {
             false,
             false,
         ));
-        let element = crate::scene::UiElement::Framed(Box::new(
-            crate::scene::FramedWindowElement::new(
+        let element =
+            crate::scene::UiElement::Framed(Box::new(crate::scene::FramedWindowElement::new(
                 base,
                 program,
                 full,
                 params,
                 [255, 0, 0, 255],
                 Vec::new(),
-            ),
-        ));
+            )));
 
         let mut target: smithay::backend::renderer::gles::GlesTexture = renderer
             .create_buffer(Fourcc::Argb8888, buffer_size)
@@ -24180,10 +24477,7 @@ mod tests {
         assert_eq!(state.windows[&id].snap.state(), SnapState::Maximized);
 
         // A smaller ConfigureRequest self-restores to floating.
-        let small = (
-            (work.width / 2).max(1),
-            (work.height / 2).max(1),
-        );
+        let small = ((work.width / 2).max(1), (work.height / 2).max(1));
         state.handle_x11_configure_request(
             0x2101,
             &x11,
@@ -24718,7 +25012,9 @@ mod tests {
         session.pump(30);
         let touch = session.touch_snapshot();
         assert!(
-            touch.events.contains(&harness::ClientTouchEvent::Up { id: dpad_id }),
+            touch
+                .events
+                .contains(&harness::ClientTouchEvent::Up { id: dpad_id }),
             "releasing all D-Pad keys lifts the reserved slot: {touch:?}"
         );
     }
@@ -24732,7 +25028,12 @@ mod tests {
         session.state.finish_camera_animation();
         session.state.set_keymapper_config(keymapper_test_config());
         let waydroid = ids[1];
-        session.state.windows.get_mut(&waydroid).expect("window").app_id = "Waydroid".into();
+        session
+            .state
+            .windows
+            .get_mut(&waydroid)
+            .expect("window")
+            .app_id = "Waydroid".into();
         session.state.focus_window(waydroid);
         session.clear_touch_log();
         {
@@ -24803,7 +25104,10 @@ mod tests {
         session.pump(30);
         let keyboard = session.keyboard_snapshot();
         assert!(
-            keyboard.keys.iter().any(|event| event.key == 18 && event.pressed),
+            keyboard
+                .keys
+                .iter()
+                .any(|event| event.key == 18 && event.pressed),
             "normal windows must still receive their keys: {keyboard:?}"
         );
         assert!(
@@ -24813,8 +25117,15 @@ mod tests {
 
         // Now make the focused window Waydroid but disable the keymapper by
         // installing an empty profile set.
-        session.state.set_keymapper_config(crate::keymapper::KeymapperConfig::default());
-        session.state.windows.get_mut(&ids[1]).expect("window").app_id = "Waydroid".into();
+        session
+            .state
+            .set_keymapper_config(crate::keymapper::KeymapperConfig::default());
+        session
+            .state
+            .windows
+            .get_mut(&ids[1])
+            .expect("window")
+            .app_id = "Waydroid".into();
         session.state.focus_window(ids[1]);
         session.clear_keyboard_log();
         session.clear_touch_log();
@@ -24825,7 +25136,10 @@ mod tests {
         session.pump(30);
         let keyboard = session.keyboard_snapshot();
         assert!(
-            keyboard.keys.iter().any(|event| event.key == 18 && event.pressed),
+            keyboard
+                .keys
+                .iter()
+                .any(|event| event.key == 18 && event.pressed),
             "with no enabled profile Waydroid receives raw keys: {keyboard:?}"
         );
         assert!(session.touch_snapshot().events.is_empty());
@@ -24833,18 +25147,34 @@ mod tests {
 
     fn keymapper_controls_config() -> crate::keymapper::KeymapperConfig {
         let mut profile = crate::keymapper::KeymapProfile::named("default");
-        profile.controls.push(crate::keymapper::KeymapControl::joystick(
-            "move",
-            (0.2, 0.8),
-            0.1,
-            "WASD",
-        ));
-        profile.controls.push(crate::keymapper::KeymapControl::tap_hold(
-            "e", "E", (0.8, 0.2), true, None, "E",
-        ));
-        profile.controls.push(crate::keymapper::KeymapControl::tap_hold(
-            "q", "Q", (0.9, 0.2), true, None, "Q",
-        ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::joystick(
+                "move",
+                (0.2, 0.8),
+                0.1,
+                "WASD",
+            ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::tap_hold(
+                "e",
+                "E",
+                (0.8, 0.2),
+                true,
+                None,
+                "E",
+            ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::tap_hold(
+                "q",
+                "Q",
+                (0.9, 0.2),
+                true,
+                None,
+                "Q",
+            ));
         let mut config = crate::keymapper::KeymapperConfig::default();
         config.active_profile = Some("default".to_string());
         config.insert(profile);
@@ -24874,27 +25204,38 @@ mod tests {
         config.pen_to_touch = true;
         config.insert({
             let mut profile = crate::keymapper::KeymapProfile::named("default");
-            profile.controls.push(crate::keymapper::KeymapControl::joystick(
-                "move",
-                (0.2, 0.8),
-                0.1,
-                "WASD",
-            ));
-            profile.controls.push(crate::keymapper::KeymapControl::tap_hold(
-                "e", "E", (0.8, 0.2), true, None, "E",
-            ));
-            profile.controls.push(crate::keymapper::KeymapControl::auto_click_if(
-                "auto",
-                (0.5, 0.5),
-                (0.1, 0.1, 0.01, 0.01),
-                [255, 0, 0],
-                5,
-                1,
-                1000,
-                0,
-                true,
-                "auto",
-            ));
+            profile
+                .controls
+                .push(crate::keymapper::KeymapControl::joystick(
+                    "move",
+                    (0.2, 0.8),
+                    0.1,
+                    "WASD",
+                ));
+            profile
+                .controls
+                .push(crate::keymapper::KeymapControl::tap_hold(
+                    "e",
+                    "E",
+                    (0.8, 0.2),
+                    true,
+                    None,
+                    "E",
+                ));
+            profile
+                .controls
+                .push(crate::keymapper::KeymapControl::auto_click_if(
+                    "auto",
+                    (0.5, 0.5),
+                    (0.1, 0.1, 0.01, 0.01),
+                    [255, 0, 0],
+                    5,
+                    1,
+                    1000,
+                    0,
+                    true,
+                    "auto",
+                ));
             profile
         });
         session.state.set_keymapper_config(config);
@@ -24916,7 +25257,10 @@ mod tests {
         let keyboard = session.keyboard_snapshot();
         for key in [59, 60, 18] {
             assert!(
-                keyboard.keys.iter().any(|event| event.key == key && event.pressed),
+                keyboard
+                    .keys
+                    .iter()
+                    .any(|event| event.key == key && event.pressed),
                 "non-Waydroid must receive key {key}: {keyboard:?}"
             );
         }
@@ -24957,7 +25301,12 @@ mod tests {
         config.mouse_to_touch = true;
         config.pen_to_touch = true;
         session.state.set_keymapper_config(config);
-        session.state.windows.get_mut(&waydroid).expect("window").app_id = "waydroid".into();
+        session
+            .state
+            .windows
+            .get_mut(&waydroid)
+            .expect("window")
+            .app_id = "waydroid".into();
         session.state.set_window_fullscreen(waydroid, true);
         session.state.focus_window(waydroid);
         {
@@ -25039,7 +25388,11 @@ mod tests {
             })
             .collect();
         let unique: std::collections::BTreeSet<i32> = downs.iter().copied().collect();
-        assert_eq!(downs.len(), 5, "WASD + E + Q + mouse + pen downs: {touch:?}");
+        assert_eq!(
+            downs.len(),
+            5,
+            "WASD + E + Q + mouse + pen downs: {touch:?}"
+        );
         assert_eq!(unique.len(), 5, "every active control owns a distinct slot");
         assert!(unique.contains(&(crate::keymapper::MOUSE_TOUCH_SLOT as i32)));
         assert!(unique.contains(&(crate::keymapper::PEN_TOUCH_SLOT as i32)));
@@ -25070,9 +25423,10 @@ mod tests {
             crate::keymapper::PEN_TOUCH_SLOT as i32,
         ] {
             assert!(
-                touch.events.iter().any(
-                    |event| *event == harness::ClientTouchEvent::Up { id: slot }
-                ),
+                touch
+                    .events
+                    .iter()
+                    .any(|event| *event == harness::ClientTouchEvent::Up { id: slot }),
                 "slot {slot} must lift: {touch:?}"
             );
         }
@@ -25222,36 +25576,45 @@ mod tests {
         let ids = session.ids.clone();
         session.state.finish_camera_animation();
         let mut profile = crate::keymapper::KeymapProfile::named("default");
-        profile.controls.push(crate::keymapper::KeymapControl::auto_click_if(
-            "low",
-            (0.2, 0.2),
-            (0.1, 0.1, 0.01, 0.01),
-            [255, 0, 0],
-            5,
-            1,
-            1000,
-            0,
-            true,
-            "low",
-        ));
-        profile.controls.push(crate::keymapper::KeymapControl::auto_click_if(
-            "high",
-            (0.8, 0.8),
-            (0.5, 0.5, 0.01, 0.01),
-            [255, 0, 0],
-            5,
-            10,
-            1000,
-            0,
-            true,
-            "high",
-        ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::auto_click_if(
+                "low",
+                (0.2, 0.2),
+                (0.1, 0.1, 0.01, 0.01),
+                [255, 0, 0],
+                5,
+                1,
+                1000,
+                0,
+                true,
+                "low",
+            ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::auto_click_if(
+                "high",
+                (0.8, 0.8),
+                (0.5, 0.5, 0.01, 0.01),
+                [255, 0, 0],
+                5,
+                10,
+                1000,
+                0,
+                true,
+                "high",
+            ));
         let mut config = crate::keymapper::KeymapperConfig::default();
         config.active_profile = Some("default".to_string());
         config.insert(profile);
         session.state.set_keymapper_config(config);
         let waydroid = ids[1];
-        session.state.windows.get_mut(&waydroid).expect("window").app_id = "waydroid".into();
+        session
+            .state
+            .windows
+            .get_mut(&waydroid)
+            .expect("window")
+            .app_id = "waydroid".into();
         session.state.focus_window(waydroid);
         session.clear_touch_log();
         let now = Instant::now();
@@ -25267,27 +25630,37 @@ mod tests {
             x: 0.8 * 320.0,
             y: 0.8 * 240.0,
         }));
-        assert!(touch.events.contains(&harness::ClientTouchEvent::Up {
-            id: high_slot
-        }));
+        assert!(
+            touch
+                .events
+                .contains(&harness::ClientTouchEvent::Up { id: high_slot })
+        );
         // Cooldown blocks both rules on the next tick.
         session.clear_touch_log();
-        session.state.tick_keymapper_auto_clicks_with(
-            &samples,
-            now + Duration::from_millis(100),
-        );
+        session
+            .state
+            .tick_keymapper_auto_clicks_with(&samples, now + Duration::from_millis(100));
         session.pump(30);
         assert!(session.touch_snapshot().events.is_empty());
 
         // No firing when a non-Waydroid window is focused.
-        session.state.windows.get_mut(&ids[0]).expect("window").app_id = "firefox".into();
-        session.state.windows.get_mut(&ids[0]).expect("window").title = "Waydroid Guide".into();
+        session
+            .state
+            .windows
+            .get_mut(&ids[0])
+            .expect("window")
+            .app_id = "firefox".into();
+        session
+            .state
+            .windows
+            .get_mut(&ids[0])
+            .expect("window")
+            .title = "Waydroid Guide".into();
         session.state.focus_window(ids[0]);
         session.clear_touch_log();
-        session.state.tick_keymapper_auto_clicks_with(
-            &samples,
-            now + Duration::from_millis(2000),
-        );
+        session
+            .state
+            .tick_keymapper_auto_clicks_with(&samples, now + Duration::from_millis(2000));
         session.pump(30);
         assert!(session.touch_snapshot().events.is_empty());
     }
@@ -25313,11 +25686,10 @@ mod tests {
         }
         session.pump(30);
         let touch = session.touch_snapshot();
-        assert!(touch.events.iter().any(
-            |event| *event == harness::ClientTouchEvent::Up {
+        assert!(touch.events.iter().any(|event| *event
+            == harness::ClientTouchEvent::Up {
                 id: crate::keymapper::tap_touch_slot(0) as i32
-            }
-        ));
+            }));
         assert!(!session.state.keymapper_config.current().enabled);
         assert!(drain_commands(&mut shell).iter().any(|command| matches!(
             command,
@@ -25334,7 +25706,11 @@ mod tests {
         let commands = drain_commands(&mut shell);
         assert!(commands.iter().any(|command| matches!(
             command,
-            crate::ipc::Command::WaydroidKeymapperState { active: true, editing: true, .. }
+            crate::ipc::Command::WaydroidKeymapperState {
+                active: true,
+                editing: true,
+                ..
+            }
         )));
         // Shell IPC can exit edit mode smoothly.
         shell.send(&crate::ipc::Command::ToggleKeymapperEdit);
@@ -25374,7 +25750,10 @@ mod tests {
         session.state.set_window_fullscreen(waydroid, true);
         session.state.focus_window(waydroid);
         session.state.finish_camera_animation();
-        let target = session.state.keymapper_touch_target().expect("touch target");
+        let target = session
+            .state
+            .keymapper_touch_target()
+            .expect("touch target");
         let point = target.global_point((0.1, 0.1));
         crate::input::pointer_motion(&mut session.state, point);
         session.state.set_keymapper_config(config);
@@ -25498,22 +25877,26 @@ mod tests {
         session.state.finish_camera_animation();
 
         let mut profile = crate::keymapper::KeymapProfile::named("default");
-        profile.controls.push(crate::keymapper::KeymapControl::tap_hold(
-            "rmb",
-            "MouseRight",
-            (0.25, 0.75),
-            true,
-            None,
-            "RMB",
-        ));
-        profile.controls.push(crate::keymapper::KeymapControl::tap_hold(
-            "pen1",
-            "PenBtn1",
-            (0.75, 0.25),
-            true,
-            None,
-            "Pen1",
-        ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::tap_hold(
+                "rmb",
+                "MouseRight",
+                (0.25, 0.75),
+                true,
+                None,
+                "RMB",
+            ));
+        profile
+            .controls
+            .push(crate::keymapper::KeymapControl::tap_hold(
+                "pen1",
+                "PenBtn1",
+                (0.75, 0.25),
+                true,
+                None,
+                "Pen1",
+            ));
         let mut config = crate::keymapper::KeymapperConfig::default();
         config.active_profile = Some("default".to_string());
         config.insert(profile);
@@ -25537,7 +25920,10 @@ mod tests {
         session.state.set_window_fullscreen(waydroid, true);
         session.state.focus_window(waydroid);
         session.state.finish_camera_animation();
-        let target = session.state.keymapper_touch_target().expect("touch target");
+        let target = session
+            .state
+            .keymapper_touch_target()
+            .expect("touch target");
         let point = target.global_point((0.1, 0.1));
         crate::input::pointer_motion(&mut session.state, point);
         assert!(
@@ -25603,13 +25989,11 @@ mod tests {
             assert!(!state.keymapper_touch_reticle().expect("reticle").pressed);
         }
         session.pump(30);
-        assert!(session.touch_snapshot().events.iter().any(
-            |event| matches!(
-                event,
-                harness::ClientTouchEvent::Up { id }
-                    if *id == crate::keymapper::MOUSE_TOUCH_SLOT as i32
-            )
-        ));
+        assert!(session.touch_snapshot().events.iter().any(|event| matches!(
+            event,
+            harness::ClientTouchEvent::Up { id }
+                if *id == crate::keymapper::MOUSE_TOUCH_SLOT as i32
+        )));
 
         // Bound right button fires its TapHold control, not wl_pointer.
         session.clear_touch_log();
@@ -25653,12 +26037,7 @@ mod tests {
             assert!(state.keymapper_pen_axis(point, 16));
             assert_eq!(state.pointer_focus(), None);
             assert!(state.keymapper_touch_reticle().is_some());
-            assert!(state.keymapper_pen_button(
-                crate::input::BTN_STYLUS,
-                true,
-                point,
-                16
-            ));
+            assert!(state.keymapper_pen_button(crate::input::BTN_STYLUS, true, point, 16));
         }
         session.pump(30);
         assert!(session.touch_snapshot().events.iter().any(|event| matches!(
@@ -25668,12 +26047,7 @@ mod tests {
         )));
         {
             let state = &mut session.state;
-            assert!(state.keymapper_pen_button(
-                crate::input::BTN_STYLUS,
-                false,
-                point,
-                16
-            ));
+            assert!(state.keymapper_pen_button(crate::input::BTN_STYLUS, false, point, 16));
         }
         session.pump(30);
         assert!(session.touch_snapshot().events.iter().any(|event| matches!(
@@ -25766,7 +26140,9 @@ mod tests {
         session.state.keymapper_note_stealth_pointer(point, 0);
         assert!(session.state.keymapper_touch_reticle().is_some());
         assert!(session.state.pointer_focus().is_none());
-        session.state.update_cursor_image_status(CursorImageStatus::Hidden);
+        session
+            .state
+            .update_cursor_image_status(CursorImageStatus::Hidden);
         assert_eq!(
             session.state.client_cursor_status,
             CursorImageStatus::Hidden
@@ -25785,7 +26161,9 @@ mod tests {
         );
 
         // Clearing pointer focus while Hidden restores the default cursor too.
-        session.state.update_cursor_image_status(CursorImageStatus::Hidden);
+        session
+            .state
+            .update_cursor_image_status(CursorImageStatus::Hidden);
         let waydroid_surface = session
             .state
             .windows
@@ -25800,9 +26178,7 @@ mod tests {
             CursorImageStatus::Hidden,
             "a focused Waydroid surface may keep its hidden client cursor"
         );
-        session
-            .state
-            .keymapper_clear_pointer_focus_at(point, 0);
+        session.state.keymapper_clear_pointer_focus_at(point, 0);
         assert!(session.state.pointer_focus().is_none());
         assert_eq!(
             session.state.client_cursor_status,
@@ -25903,30 +26279,37 @@ mod tests {
         assert!(session.state.fullscreen_edge_locked);
         let commands = drain_commands(&mut shell);
         assert!(commands.contains(&crate::ipc::Command::IslandEdgeHover(false)));
-        assert!(commands.contains(&crate::ipc::Command::FullscreenEdgeLockChanged {
-            locked: true
-        }));
+        assert!(
+            commands.contains(&crate::ipc::Command::FullscreenEdgeLockChanged { locked: true })
+        );
 
         // Locked: the bottom 2px must never arm IslandEdgeHover(true).
-        session.state.set_pointer_location(Point::from((12.0, f64::from(height - 1))));
+        session
+            .state
+            .set_pointer_location(Point::from((12.0, f64::from(height - 1))));
         assert!(!session.state.island_edge_hovered);
-        assert!(!drain_commands(&mut shell)
-            .iter()
-            .any(|command| matches!(command, crate::ipc::Command::IslandEdgeHover(true))));
+        assert!(
+            !drain_commands(&mut shell)
+                .iter()
+                .any(|command| matches!(command, crate::ipc::Command::IslandEdgeHover(true)))
+        );
 
         // Waydroid-only F3 toggles the lock; the client never sees F3.
         session.clear_keyboard_log();
         tap_raw_key(&mut session.state, 61);
         session.pump(30);
         assert!(!session.state.fullscreen_edge_locked);
-        assert!(drain_commands(&mut shell).contains(
-            &crate::ipc::Command::FullscreenEdgeLockChanged { locked: false }
-        ));
-        assert!(!session
-            .keyboard_snapshot()
-            .keys
-            .iter()
-            .any(|event| event.key == 61));
+        assert!(
+            drain_commands(&mut shell)
+                .contains(&crate::ipc::Command::FullscreenEdgeLockChanged { locked: false })
+        );
+        assert!(
+            !session
+                .keyboard_snapshot()
+                .keys
+                .iter()
+                .any(|event| event.key == 61)
+        );
 
         // Shell IPC toggle and RequestState rebroadcast.
         shell.send(&crate::ipc::Command::ToggleFullscreenEdgeLock);
@@ -25954,9 +26337,10 @@ mod tests {
         // Exiting fullscreen resets the lock and broadcasts false.
         session.state.set_window_fullscreen(id, false);
         assert!(!session.state.fullscreen_edge_locked);
-        assert!(drain_commands(&mut shell).contains(
-            &crate::ipc::Command::FullscreenEdgeLockChanged { locked: false }
-        ));
+        assert!(
+            drain_commands(&mut shell)
+                .contains(&crate::ipc::Command::FullscreenEdgeLockChanged { locked: false })
+        );
 
         // Non-Waydroid F3 passes straight through to Firefox.
         {
@@ -25970,7 +26354,10 @@ mod tests {
         session.pump(30);
         let keyboard = session.keyboard_snapshot();
         assert!(
-            keyboard.keys.iter().any(|event| event.key == 61 && event.pressed),
+            keyboard
+                .keys
+                .iter()
+                .any(|event| event.key == 61 && event.pressed),
             "F3 must reach non-Waydroid apps: {keyboard:?}"
         );
         assert!(!session.state.fullscreen_edge_locked);
@@ -26855,6 +27242,286 @@ mod tests {
             state.fullscreen_direct_scanout_ready(),
             "off restores the untouched direct scanout fast path"
         );
+    }
+
+    #[test]
+    fn gamepad_pointer_delta_moves_pointer_exactly() {
+        let (_display, mut state) = test_state();
+        let before = state.pointer_location();
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            pointer_delta: (12.0, -5.0),
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(state.pointer_location(), before + Point::from((12.0, -5.0)));
+    }
+
+    #[test]
+    fn gamepad_half_pixel_deltas_accumulate() {
+        let (_display, mut state) = test_state();
+        let before = state.pointer_location();
+        let half = crate::gamepad::PadOutput {
+            pointer_delta: (0.5, 0.5),
+            ..crate::gamepad::PadOutput::default()
+        };
+        state.apply_gamepad_output(half.clone());
+        assert_eq!(state.pointer_location(), before, "no whole pixel yet");
+        state.apply_gamepad_output(half);
+        assert_eq!(
+            state.pointer_location(),
+            before + Point::from((1.0, 1.0)),
+            "two half-pixel steps must add up to one whole pixel"
+        );
+    }
+
+    #[test]
+    fn gamepad_wheel_notches_reach_pointer_wheel() {
+        let (_display, mut state) = test_state();
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            wheel_notches: 2,
+            ..crate::gamepad::PadOutput::default()
+        });
+        state.finish_camera_animation();
+        let plus = state.camera_x();
+        assert!(
+            (plus - 240.0).abs() < 1e-6,
+            "positive notches must pan forward: {plus}"
+        );
+
+        state.set_camera_permille(0);
+        state.finish_camera_animation();
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            wheel_notches: -1,
+            ..crate::gamepad::PadOutput::default()
+        });
+        state.finish_camera_animation();
+        let strip = state.strip_width();
+        let expected = crate::workspaces::normalize_x(strip - 120.0, strip);
+        let minus = state.camera_x();
+        assert!(
+            (minus - expected).abs() < 1e-6,
+            "negative notches must pan backward: {minus} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn gamepad_pointer_button_press_and_release_apply() {
+        let (_display, mut state) = test_state();
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            button_events: vec![(crate::gamepad::POINTER_BTN_LEFT, true)],
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(
+            state.pressed_button(),
+            Some(crate::gamepad::POINTER_BTN_LEFT)
+        );
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            button_events: vec![(crate::gamepad::POINTER_BTN_LEFT, false)],
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(state.pressed_button(), None);
+    }
+
+    #[test]
+    fn gamepad_key_press_is_not_followed_by_automatic_release() {
+        let (_display, mut state) = test_state();
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            key_events: vec![(crate::gamepad::KEY_UP, true)],
+            ..crate::gamepad::PadOutput::default()
+        });
+        let keyboard = state.seat().get_keyboard().expect("keyboard");
+        assert!(
+            keyboard
+                .pressed_keys()
+                .iter()
+                .any(|key| key.raw() == crate::gamepad::KEY_UP),
+            "an injected press must remain held"
+        );
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            key_events: vec![(crate::gamepad::KEY_UP, false)],
+            ..crate::gamepad::PadOutput::default()
+        });
+        let keyboard = state.seat().get_keyboard().expect("keyboard");
+        assert!(
+            keyboard
+                .pressed_keys()
+                .iter()
+                .all(|key| key.raw() != crate::gamepad::KEY_UP),
+            "the explicit release must release the key"
+        );
+    }
+
+    #[test]
+    fn empty_gamepad_output_injects_and_broadcasts_nothing() {
+        let (_display, mut state) = test_state();
+        let (_server, mut shell) = connect_test_shell(&mut state);
+        let _ = drain_commands(&mut shell);
+        let before = state.pointer_location();
+        let camera_before = state.camera_x();
+        state.apply_gamepad_output(crate::gamepad::PadOutput::default());
+        assert_eq!(state.pointer_location(), before);
+        assert_eq!(state.camera_x(), camera_before);
+        assert_eq!(state.pressed_button(), None);
+        assert!(
+            state
+                .seat()
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().is_empty())
+        );
+        assert!(drain_commands(&mut shell).is_empty());
+    }
+
+    #[test]
+    fn gamepad_mode_broadcasts_only_on_change() {
+        let (_display, mut state) = test_state();
+        let (_server, mut shell) = connect_test_shell(&mut state);
+        let _ = drain_commands(&mut shell);
+        use crate::gamepad::ControlMode;
+        use crate::ipc::{Command, ControlModeWire};
+
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            mode: ControlMode::Armed,
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(
+            drain_commands(&mut shell),
+            vec![Command::GamepadMode(ControlModeWire::Armed)]
+        );
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            mode: ControlMode::Armed,
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert!(
+            drain_commands(&mut shell).is_empty(),
+            "an identical mode must not be broadcast again"
+        );
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            mode: ControlMode::Control,
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(
+            drain_commands(&mut shell),
+            vec![Command::GamepadMode(ControlModeWire::Control)]
+        );
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            mode: ControlMode::Normal,
+            ..crate::gamepad::PadOutput::default()
+        });
+        assert_eq!(
+            drain_commands(&mut shell),
+            vec![Command::GamepadMode(ControlModeWire::Normal)]
+        );
+    }
+
+    #[test]
+    fn fullscreen_suspends_gamepad_control_mode() {
+        let mut session = harness::Session::spawn(1);
+        let id = session.ids[0];
+        let state = &mut session.state;
+        state.set_window_fullscreen(id, true);
+        assert!(state.fullscreen_active());
+
+        let config = crate::gamepad::GamepadConfig::default();
+        let mut pad = crate::gamepad::GamepadState::new();
+        let chord = crate::gamepad::PadSample {
+            buttons: crate::gamepad::PadButton::CHORD_MASK,
+            ..crate::gamepad::PadSample::default()
+        };
+        let _ = crate::gamepad::step(&mut pad, chord, Duration::ZERO, false, &config);
+        let _ = crate::gamepad::step(&mut pad, chord, crate::gamepad::CHORD_HOLD, false, &config);
+        let start = crate::gamepad::PadSample {
+            buttons: crate::gamepad::PadButton::Start.bit(),
+            ..crate::gamepad::PadSample::default()
+        };
+        let entered = crate::gamepad::step(
+            &mut pad,
+            start,
+            crate::gamepad::CHORD_HOLD + Duration::from_millis(1),
+            false,
+            &config,
+        );
+        assert_eq!(entered.mode, crate::gamepad::ControlMode::Control);
+
+        let stick = crate::gamepad::PadSample {
+            buttons: 0,
+            left: (0.0, 0.0),
+            right: (1.0, 0.0),
+        };
+        let suspended = crate::gamepad::step(
+            &mut pad,
+            stick,
+            crate::gamepad::CHORD_HOLD + Duration::from_secs(2),
+            state.fullscreen_active(),
+            &config,
+        );
+        assert_eq!(
+            suspended.pointer_delta,
+            (0.0, 0.0),
+            "fullscreen must suspend control-mode pointer output"
+        );
+
+        state.set_window_fullscreen(id, false);
+        assert!(!state.fullscreen_active());
+        let moved = crate::gamepad::step(
+            &mut pad,
+            stick,
+            crate::gamepad::CHORD_HOLD + Duration::from_secs(3),
+            state.fullscreen_active(),
+            &config,
+        );
+        assert!(
+            moved.pointer_delta.0 > 0.0,
+            "control mode resumes without fullscreen: {moved:?}"
+        );
+    }
+
+    #[test]
+    fn missing_gamepad_config_falls_back_to_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "delima-gamepad-missing-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            load_gamepad_config(&path),
+            crate::gamepad::GamepadConfig::default()
+        );
+    }
+
+    #[test]
+    fn gamepad_starvation_prompt_fires_once_per_event() {
+        let (_display, mut state) = test_state();
+        let (_server, mut shell) = connect_test_shell(&mut state);
+        let _ = drain_commands(&mut shell);
+        state.apply_gamepad_output(crate::gamepad::PadOutput {
+            mode: crate::gamepad::ControlMode::Control,
+            ..crate::gamepad::PadOutput::default()
+        });
+        let _ = drain_commands(&mut shell);
+
+        state.gamepad_last_event = Some(Duration::from_secs(10));
+        state.gamepad_starvation_hint = false;
+        assert!(!state.maybe_emit_gamepad_starvation(Duration::from_secs(14)));
+        assert!(drain_commands(&mut shell).is_empty());
+
+        assert!(state.maybe_emit_gamepad_starvation(Duration::from_secs(15)));
+        assert_eq!(
+            drain_commands(&mut shell),
+            vec![crate::ipc::Command::GamepadPrompt]
+        );
+        assert!(
+            !state.maybe_emit_gamepad_starvation(Duration::from_secs(20)),
+            "the prompt must not repeat until the next event"
+        );
+        assert!(drain_commands(&mut shell).is_empty());
+
+        state.gamepad_last_event = Some(Duration::from_secs(20));
+        state.gamepad_starvation_hint = false;
+        assert!(!state.maybe_emit_gamepad_starvation(Duration::from_secs(24)));
+        assert!(state.maybe_emit_gamepad_starvation(Duration::from_secs(25)));
     }
 }
 
