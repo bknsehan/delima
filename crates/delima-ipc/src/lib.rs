@@ -234,6 +234,40 @@ pub struct HardwareCapsRecord {
     pub modifiers: u32,
 }
 
+/// The compositor's gamepad control mode, as it crosses the IPC wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlModeWire {
+    /// No gamepad output; the activation chord is watched.
+    Normal,
+    /// The activation chord fired and Start is awaited.
+    Armed,
+    /// The gamepad drives the pointer, wheel, buttons and navigation keys.
+    Control,
+}
+
+impl ControlModeWire {
+    /// The wire token encoding this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Armed => "armed",
+            Self::Control => "control",
+        }
+    }
+
+    /// Parses a wire token; unknown tokens are rejected.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "normal" => Some(Self::Normal),
+            "armed" => Some(Self::Armed),
+            "control" => Some(Self::Control),
+            _ => None,
+        }
+    }
+}
+
 /// A command travelling either direction.
 ///
 /// `PartialEq` only: [`InputConfigRecord`] carries acceleration speeds as
@@ -584,6 +618,20 @@ pub enum Command {
         /// Blue channel.
         b: u8,
     },
+    /// Compositor -> shell: ask the user to press Start to activate gamepad
+    /// control mode.
+    GamepadPrompt,
+    /// Compositor -> shell: the gamepad control mode changed.
+    ///
+    /// Emitted only on change, so an idle desktop sends nothing.
+    GamepadMode(ControlModeWire),
+    /// Shell -> compositor: inject one key press or release.
+    InjectKey {
+        /// Raw evdev key code.
+        keycode: u32,
+        /// Whether the key is pressed (`true`) or released (`false`).
+        pressed: bool,
+    },
 }
 
 impl Command {
@@ -662,13 +710,9 @@ impl Command {
                 encode_field(name),
                 encode_field(icon)
             ),
-            Self::LaunchMapped {
-                token,
-                x,
-                y,
-                w,
-                h,
-            } => format!("launch-mapped {token} {x} {y} {w} {h}"),
+            Self::LaunchMapped { token, x, y, w, h } => {
+                format!("launch-mapped {token} {x} {y} {w} {h}")
+            }
             Self::LaunchCancelled { token } => format!("launch-cancelled {token}"),
             Self::AddWorkspace => "add-workspace".into(),
             Self::RemoveWorkspace(workspace) => format!("remove-workspace {workspace}"),
@@ -802,10 +846,7 @@ impl Command {
                 focused,
                 width,
                 height,
-            } => format!(
-                "waydroid-focus {} {width} {height}",
-                u8::from(*focused)
-            ),
+            } => format!("waydroid-focus {} {width} {height}", u8::from(*focused)),
             Self::WaydroidKeymapperState {
                 active,
                 editing,
@@ -824,17 +865,20 @@ impl Command {
             ),
             Self::ToggleKeymapperActive => "toggle-keymapper-active".into(),
             Self::ToggleKeymapperEdit => "toggle-keymapper-edit".into(),
-            Self::SampleWaydroidPixel {
-                x,
-                y,
-                request_id,
-            } => format!("sample-waydroid-pixel {x} {y} {request_id}"),
+            Self::SampleWaydroidPixel { x, y, request_id } => {
+                format!("sample-waydroid-pixel {x} {y} {request_id}")
+            }
             Self::WaydroidPixelSampled {
                 request_id,
                 r,
                 g,
                 b,
             } => format!("waydroid-pixel-sampled {request_id} {r} {g} {b}"),
+            Self::GamepadPrompt => "gamepad-prompt".into(),
+            Self::GamepadMode(mode) => format!("gamepad-mode {}", mode.as_str()),
+            Self::InjectKey { keycode, pressed } => {
+                format!("inject-key {keycode} {}", u8::from(*pressed))
+            }
         }
     }
 
@@ -1192,6 +1236,13 @@ impl Command {
                     g,
                     b,
                 })
+            }
+            "gamepad-prompt" => Some(Self::GamepadPrompt),
+            "gamepad-mode" => Some(Self::GamepadMode(ControlModeWire::parse(parts.next()?)?)),
+            "inject-key" => {
+                let keycode = parts.next()?.parse().ok()?;
+                let pressed = matches!(parts.next()?, "1" | "true" | "on");
+                Some(Self::InjectKey { keycode, pressed })
             }
             // The payload is one encoded token, and it may be *empty*: an
             // empty clipboard is legal, so the split must not reject it.
@@ -2119,10 +2170,58 @@ mod tests {
                 g: 20,
                 b: 30,
             },
+            Command::GamepadPrompt,
+            Command::GamepadMode(ControlModeWire::Normal),
+            Command::GamepadMode(ControlModeWire::Armed),
+            Command::GamepadMode(ControlModeWire::Control),
+            Command::InjectKey {
+                keycode: 30,
+                pressed: true,
+            },
+            Command::InjectKey {
+                keycode: 30,
+                pressed: false,
+            },
         ];
         for command in cases {
             assert_eq!(Command::parse(&command.encode()), Some(command));
         }
+    }
+
+    #[test]
+    fn gamepad_commands_use_expected_wire_names() {
+        assert_eq!(Command::GamepadPrompt.encode(), "gamepad-prompt");
+        assert_eq!(
+            Command::GamepadMode(ControlModeWire::Normal).encode(),
+            "gamepad-mode normal"
+        );
+        assert_eq!(
+            Command::GamepadMode(ControlModeWire::Armed).encode(),
+            "gamepad-mode armed"
+        );
+        assert_eq!(
+            Command::GamepadMode(ControlModeWire::Control).encode(),
+            "gamepad-mode control"
+        );
+        assert_eq!(
+            Command::InjectKey {
+                keycode: 30,
+                pressed: true,
+            }
+            .encode(),
+            "inject-key 30 1"
+        );
+        assert_eq!(
+            Command::InjectKey {
+                keycode: 30,
+                pressed: false,
+            }
+            .encode(),
+            "inject-key 30 0"
+        );
+        assert_eq!(Command::parse("gamepad-mode unknown"), None);
+        assert_eq!(Command::parse("gamepad-mode"), None);
+        assert_eq!(Command::parse("gamepad-unknown"), None);
     }
 
     #[test]

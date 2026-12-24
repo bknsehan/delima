@@ -13,9 +13,8 @@ use smithay::backend::input::{ButtonState, KeyState};
 use smithay::input::keyboard::{FilterResult, Keysym, keysyms};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, Focus as PointerFocusMode, GestureHoldBeginEvent, GestureHoldEndEvent,
-    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent,
-    RelativeMotionEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, RelativeMotionEvent,
 };
 use smithay::input::touch::{
     DownEvent as TouchDown, MotionEvent as TouchMotion, UpEvent as TouchUp,
@@ -95,6 +94,30 @@ pub fn key_tap(state: &mut State, keycode: u32) {
     }
 }
 
+/// Injects one key press or release through the seat's keyboard.
+///
+/// Unlike [`key_tap`], this leaves the key in the requested state so a caller
+/// can hold it across events. `keycode` is the raw evdev code, and no
+/// compositor shortcut may claim the key.
+pub fn key_press(state: &mut State, keycode: u32, pressed: bool) {
+    let Some(keyboard) = state.seat().get_keyboard() else {
+        return;
+    };
+    let key_state = if pressed {
+        KeyState::Pressed
+    } else {
+        KeyState::Released
+    };
+    let _ = keyboard.input::<(), _>(
+        state,
+        keycode.into(),
+        key_state,
+        SERIAL_COUNTER.next_serial(),
+        0,
+        |_, _, _| FilterResult::Forward,
+    );
+}
+
 /// Injects a `modifier + key` chord through the seat's keyboard, forwarding
 /// directly to the focused client.
 pub fn key_chord(state: &mut State, modifier_keycode: u32, keycode: u32) {
@@ -153,9 +176,7 @@ pub fn pointer_motion_with_relative(
         location
     };
     let effective = state.apply_pointer_constraint(location);
-    if !state.session_lock_active()
-        && state.keymapper_mouse_motion(effective, motion_time)
-    {
+    if !state.session_lock_active() && state.keymapper_mouse_motion(effective, motion_time) {
         // Stealth mouse-to-touch conversion consumes motion without emitting a
         // `wl_pointer` event, so advance Smithay's pointer location silently to
         // keep it in step with the compositor's authoritative location. A
@@ -601,11 +622,7 @@ impl ThreeFingerSwipe {
 /// The move/resize grabs are Smithay pointer grabs, so they consume pointer
 /// motion events. Touch and pen events that started SSD chrome translate their
 /// own coordinates into that same pointer path while the compositor owns them.
-pub(crate) fn ssd_pointer_motion(
-    state: &mut State,
-    location: Point<f64, Logical>,
-    time: u32,
-) {
+pub(crate) fn ssd_pointer_motion(state: &mut State, location: Point<f64, Logical>, time: u32) {
     state.set_pointer_location(location);
     let _ = state.update_ssd_press_motion(location);
     if !state.grab_active() {
@@ -638,7 +655,8 @@ pub(crate) fn ssd_pointer_release(
     time: u32,
 ) -> bool {
     let consumed = state.handle_ssd_release(location, button);
-    if !consumed && state.grab_active()
+    if !consumed
+        && state.grab_active()
         && let Some(pointer) = state.seat().get_pointer()
     {
         pointer.button(
@@ -660,9 +678,7 @@ pub(crate) fn ssd_pointer_release(
 pub(crate) fn ssd_pointer_cancel(state: &mut State, button: u32, time: u32) {
     let had_grab = state.grab_active();
     state.clear_ssd_interaction();
-    if had_grab
-        && let Some(pointer) = state.seat().get_pointer()
-    {
+    if had_grab && let Some(pointer) = state.seat().get_pointer() {
         pointer.button(
             state,
             &ButtonEvent {
@@ -826,9 +842,7 @@ pub fn touch_up(state: &mut State, slot: smithay::backend::input::TouchSlot, tim
     let slot_id = i32::from(slot);
     state.forget_touch_motion(slot_id);
     if state.bottom_edge_swipe_mut().end(slot_id) {
-        if let Some(TouchSlotBinding::Ssd { button, .. }) =
-            state.take_touch_slot_binding(slot_id)
-        {
+        if let Some(TouchSlotBinding::Ssd { button, .. }) = state.take_touch_slot_binding(slot_id) {
             ssd_pointer_cancel(state, button, time);
         }
         return;
@@ -1137,11 +1151,7 @@ pub fn pointer_button_event(
 
 /// Syncs pointer focus, updates keyboard focus, and dismisses open popovers
 /// or the side panel when a pointer press lands outside their triggers.
-pub fn handle_pointer_press_with_time(
-    state: &mut State,
-    location: Point<f64, Logical>,
-    time: u32,
-) {
+pub fn handle_pointer_press_with_time(state: &mut State, location: Point<f64, Logical>, time: u32) {
     if state.session_lock_active() {
         state.lock_refresh_focus();
         return;
@@ -1153,10 +1163,7 @@ pub fn handle_pointer_press_with_time(
 
 /// Dismisses open shell popovers, side panel, and drawer when a press lands
 /// outside their surfaces. Shared by pointer, touch and tablet tip-down.
-pub(crate) fn dismiss_shell_overlays_for_press(
-    state: &mut State,
-    location: Point<f64, Logical>,
-) {
+pub(crate) fn dismiss_shell_overlays_for_press(state: &mut State, location: Point<f64, Logical>) {
     let layer_ns = state
         .focus_target_under(location)
         .and_then(|(surface, _)| state.layer_surface_for(&surface))

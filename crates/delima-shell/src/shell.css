@@ -30,6 +30,7 @@
 .tupai-workspace-card,
 .tupai-quick-popover,
 .tupai-side-panel,
+.tupai-osk,
 popover.tupai-context-menu > contents,
 popover.tupai-window-preview > contents,
 popover.tupai-confirm > contents {
@@ -57,6 +58,7 @@ popover.tupai-confirm > contents {
 .tupai-light-glass .tupai-workspace-card,
 .tupai-light-glass .tupai-quick-popover,
 .tupai-light-glass .tupai-side-panel,
+.tupai-light-glass .tupai-osk,
 .tupai-light-glass popover.tupai-context-menu > contents,
 .tupai-light-glass popover.tupai-window-preview > contents,
 .tupai-light-glass popover.tupai-confirm > contents {
@@ -2074,6 +2076,48 @@ button.delima-km-edge:hover {
   font-size: 17px;
   font-weight: 800;
   text-shadow: 0 0 3px #000000, 0 1px 2px #000000;
+}
+
+/* On-screen keyboard surface and key grid (reuses the glass palette tokens). */
+.tupai-osk {
+  background-color: @cr_glass_card;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  padding: 10px;
+  box-shadow: 0 18px 56px alpha(#000000, 0.42);
+}
+.tupai-light-glass .tupai-osk {
+  border-color: rgba(0, 0, 0, 0.09);
+  box-shadow: 0 18px 48px alpha(#000000, 0.22);
+}
+.tupai-osk-key {
+  background-color: @cr_glass_float;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  font-weight: 600;
+  box-shadow: none;
+}
+.tupai-osk-key:hover {
+  border-color: @cr_accent;
+}
+.tupai-osk-key:active,
+.tupai-osk-key-active {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
+  border-color: @cr_accent;
+}
+.tupai-osk-indicator {
+  padding: 4px 8px;
+}
+.tupai-osk-state {
+  font-size: 11px;
+  font-weight: 600;
+}
+.tupai-osk-on {
+  color: @cr_accent;
 }
 
 /* Desktop captions remain readable over either light or dark photos. */

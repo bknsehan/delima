@@ -14,6 +14,7 @@ mod capture_stream;
 mod clipboard;
 mod fps_overlay;
 mod gamepad;
+mod gamepad_device;
 mod grabs;
 mod image_copy_capture;
 mod input;

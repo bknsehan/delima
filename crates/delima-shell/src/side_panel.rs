@@ -12,12 +12,13 @@ use std::time::Duration;
 use tupai::TupaiSwitch;
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, Image, Label, Orientation, PolicyType, Scale, ScrolledWindow,
+    Align, Box as GtkBox, Button, DropDown, Image, Label, Orientation, PolicyType, Scale,
+    ScrolledWindow,
 };
 
 use crate::backends::runtime::Runtime;
 use crate::notifications::{NotificationStore, NotificationsPane};
-use crate::quick_state::QuickState;
+use crate::quick_state::{OskGamepadButton, OskMouseButton, OskTabletButton, QuickState};
 use crate::shell_ui::{glass_box, icon_button, install_menu_keyboard, label, surface_popover};
 
 /// Fixed width of the right-edge Side Panel, in logical pixels.
@@ -455,6 +456,9 @@ impl SidePanel {
         // 2. Middle — Compact Media & Display Quick Widget
         root.append(&build_media_and_display(&quick, &runtime));
 
+        // 2b. On-screen keyboard explicit triggers & bindings.
+        root.append(&build_osk_settings(&quick));
+
         // 3. Bottom — Background Tray Apps Slot
         let tray_apps = TrayAppRegistry::new();
         root.append(&build_background_tray_slot(&tray_apps, &runtime));
@@ -712,6 +716,180 @@ fn build_media_and_display(
 
     container.append(&media);
     container.append(&display);
+    container
+}
+
+/// Builds one configurable trigger row: title + enable switch, hint, and the
+/// bound-button dropdown. All labels come from the shared i18n catalog.
+#[allow(clippy::too_many_arguments)]
+fn osk_trigger_row<T: Copy + PartialEq + 'static, const N: usize>(
+    title: &str,
+    hint: &str,
+    options: [T; N],
+    label_of: fn(T) -> String,
+    enabled: bool,
+    selected: T,
+    syncing: Rc<Cell<bool>>,
+    on_enabled: impl Fn(bool) + 'static,
+    on_select: impl Fn(T) + 'static,
+) -> (GtkBox, TupaiSwitch, DropDown) {
+    let container = GtkBox::new(Orientation::Vertical, 6);
+    container.add_css_class("tupai-quick-section");
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title_label = label(title, Some("tupai-card-title"));
+    title_label.set_hexpand(true);
+    let switch = TupaiSwitch::with_active(enabled);
+    header.append(&title_label);
+    header.append(switch.widget());
+
+    let hint_label = label(hint, Some("tupai-caption"));
+    hint_label.set_wrap(true);
+
+    let binding_row = GtkBox::new(Orientation::Horizontal, 8);
+    let binding_label = label(
+        &tupai::i18n::tr("osk.settings.binding"),
+        Some("tupai-caption"),
+    );
+    let labels: Vec<String> = options.iter().map(|option| label_of(*option)).collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let dropdown = DropDown::from_strings(&label_refs);
+    dropdown.set_hexpand(true);
+    let selected_index = options
+        .iter()
+        .position(|option| *option == selected)
+        .unwrap_or(0) as u32;
+    dropdown.set_selected(selected_index);
+    binding_row.append(&binding_label);
+    binding_row.append(&dropdown);
+
+    {
+        let syncing = syncing.clone();
+        switch.connect_toggled(move |active| {
+            if !syncing.get() {
+                on_enabled(active);
+            }
+        });
+    }
+    {
+        let syncing = syncing;
+        dropdown.connect_selected_notify(move |dropdown| {
+            if syncing.get() {
+                return;
+            }
+            if let Some(option) = options.get(dropdown.selected() as usize) {
+                on_select(*option);
+            }
+        });
+    }
+
+    container.append(&header);
+    container.append(&hint_label);
+    container.append(&binding_row);
+    (container, switch, dropdown)
+}
+
+/// Side-panel settings card for the three explicit on-screen keyboard triggers.
+fn build_osk_settings(quick: &QuickState) -> GtkBox {
+    let container = GtkBox::new(Orientation::Vertical, 8);
+    let title = label(
+        &tupai::i18n::tr("osk.settings.title"),
+        Some("tupai-card-title"),
+    );
+    container.append(&title);
+
+    let syncing = Rc::new(Cell::new(false));
+
+    let (controller_row, controller_switch, controller_dropdown) = osk_trigger_row(
+        &tupai::i18n::tr("osk.settings.controller"),
+        &tupai::i18n::tr("osk.settings.controller.hint"),
+        OskGamepadButton::ALL,
+        |button: OskGamepadButton| tupai::i18n::tr(button.label_key()),
+        quick.osk_controller(),
+        quick.osk_controller_button(),
+        syncing.clone(),
+        {
+            let quick = quick.clone();
+            move |enabled| quick.set_osk_controller(enabled)
+        },
+        {
+            let quick = quick.clone();
+            move |button| quick.set_osk_controller_button(button)
+        },
+    );
+    let (mouse_row, mouse_switch, mouse_dropdown) = osk_trigger_row(
+        &tupai::i18n::tr("osk.settings.mouse"),
+        &tupai::i18n::tr("osk.settings.mouse.hint"),
+        OskMouseButton::ALL,
+        |button: OskMouseButton| tupai::i18n::tr(button.label_key()),
+        quick.osk_mouse(),
+        quick.osk_mouse_button(),
+        syncing.clone(),
+        {
+            let quick = quick.clone();
+            move |enabled| quick.set_osk_mouse(enabled)
+        },
+        {
+            let quick = quick.clone();
+            move |button| quick.set_osk_mouse_button(button)
+        },
+    );
+    let (tablet_row, tablet_switch, tablet_dropdown) = osk_trigger_row(
+        &tupai::i18n::tr("osk.settings.tablet"),
+        &tupai::i18n::tr("osk.settings.tablet.hint"),
+        OskTabletButton::ALL,
+        |button: OskTabletButton| tupai::i18n::tr(button.label_key()),
+        quick.osk_tablet(),
+        quick.osk_tablet_button(),
+        syncing.clone(),
+        {
+            let quick = quick.clone();
+            move |enabled| quick.set_osk_tablet(enabled)
+        },
+        {
+            let quick = quick.clone();
+            move |button| quick.set_osk_tablet_button(button)
+        },
+    );
+
+    let note = label(&tupai::i18n::tr("osk.settings.note"), Some("tupai-caption"));
+    note.set_wrap(true);
+
+    container.append(&controller_row);
+    container.append(&mouse_row);
+    container.append(&tablet_row);
+    container.append(&note);
+
+    let weak = quick.downgrade();
+    quick.connect_changed(move || {
+        let Some(quick) = weak.upgrade() else {
+            return;
+        };
+        syncing.set(true);
+        controller_switch.set_active(quick.osk_controller());
+        controller_dropdown.set_selected(
+            OskGamepadButton::ALL
+                .iter()
+                .position(|button| *button == quick.osk_controller_button())
+                .unwrap_or(0) as u32,
+        );
+        mouse_switch.set_active(quick.osk_mouse());
+        mouse_dropdown.set_selected(
+            OskMouseButton::ALL
+                .iter()
+                .position(|button| *button == quick.osk_mouse_button())
+                .unwrap_or(0) as u32,
+        );
+        tablet_switch.set_active(quick.osk_tablet());
+        tablet_dropdown.set_selected(
+            OskTabletButton::ALL
+                .iter()
+                .position(|button| *button == quick.osk_tablet_button())
+                .unwrap_or(0) as u32,
+        );
+        syncing.set(false);
+    });
+
     container
 }
 
@@ -1015,6 +1193,55 @@ mod tests {
     fn side_panel_width_budget_is_fixed_at_340() {
         assert_eq!(SIDE_PANEL_WIDTH, 340);
         assert!(MARQUEE_MAX_CONTENT_WIDTH < SIDE_PANEL_WIDTH);
+    }
+
+    #[gtk::test]
+    fn osk_settings_section_exposes_three_triggers_and_bindings() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let quick = QuickState::new();
+        let card = build_osk_settings(&quick);
+        let root: gtk::Widget = card.clone().upcast();
+        let mut switches = Vec::new();
+        let mut dropdowns = Vec::new();
+        collect_widgets(&root, &mut |widget| {
+            if let Ok(switch) = widget.clone().downcast::<gtk::Switch>() {
+                switches.push(switch);
+            }
+            if let Ok(dropdown) = widget.clone().downcast::<DropDown>() {
+                dropdowns.push(dropdown);
+            }
+        });
+        assert_eq!(switches.len(), 3, "controller, mouse and tablet switches");
+        assert_eq!(dropdowns.len(), 3, "one binding dropdown per trigger");
+        assert!(!quick.osk_controller() && !quick.osk_mouse() && !quick.osk_tablet());
+
+        switches[0].set_active(true);
+        assert!(quick.osk_controller());
+        switches[1].set_active(true);
+        assert!(quick.osk_mouse());
+        switches[2].set_active(true);
+        assert!(quick.osk_tablet());
+
+        let gamepad_index = OskGamepadButton::ALL
+            .iter()
+            .position(|button| *button == OskGamepadButton::Start)
+            .unwrap() as u32;
+        dropdowns[0].set_selected(gamepad_index);
+        assert_eq!(quick.osk_controller_button(), OskGamepadButton::Start);
+
+        let mouse_index = OskMouseButton::ALL
+            .iter()
+            .position(|button| *button == OskMouseButton::Right)
+            .unwrap() as u32;
+        dropdowns[1].set_selected(mouse_index);
+        assert_eq!(quick.osk_mouse_button(), OskMouseButton::Right);
+
+        let tablet_index = OskTabletButton::ALL
+            .iter()
+            .position(|button| *button == OskTabletButton::Barrel2)
+            .unwrap() as u32;
+        dropdowns[2].set_selected(tablet_index);
+        assert_eq!(quick.osk_tablet_button(), OskTabletButton::Barrel2);
     }
 
     #[gtk::test]

@@ -61,6 +61,14 @@ pub struct ShellView {
     ws_overview: WorkspaceOverviewHandle,
     panel: BottomPanel,
     island: FullscreenIsland,
+    /// On-screen keyboard model and trigger state.
+    osk: Rc<RefCell<crate::osk::Osk>>,
+    /// On-screen keyboard GTK key grid.
+    osk_widget: crate::osk::OskWidget,
+    /// Monotonic epoch for the 1-second controller hold timer.
+    osk_epoch: std::time::Instant,
+    /// Whether the gamepad evdev watcher was installed once.
+    osk_watcher_started: Cell<bool>,
     /// Live window snapshot shared by the panel and the workspace overview.
     windows: WindowFeed,
     /// Windows explicitly hidden through their own tray menu. Kept separate
@@ -257,6 +265,8 @@ impl ShellView {
         // run, when `pins.conf` does not exist yet.
         let pins = PinState::load(pin_state::pins_file_path(), &apps, pinned(&apps));
         let bridge = Bridge::connect();
+        let osk = Rc::new(RefCell::new(crate::osk::Osk::new(quick_state.clone())));
+        let osk_widget = crate::osk::OskWidget::new(osk.clone(), bridge.clone());
         let island =
             FullscreenIsland::new(&clock, quick_state.clone(), config.clone(), pins.clone());
         let workspace_actions = {
@@ -509,6 +519,10 @@ impl ShellView {
             ws_overview,
             panel,
             island,
+            osk,
+            osk_widget,
+            osk_epoch: std::time::Instant::now(),
+            osk_watcher_started: Cell::new(false),
             windows,
             tray_only: Rc::new(RefCell::new(tray_only)),
             toast: NotificationToast::new(),
@@ -2283,6 +2297,22 @@ impl ShellView {
                 }
             });
         }
+        // Keyboard indicator: primary click always toggles; non-primary
+        // buttons feed the optional configurable mouse trigger.
+        {
+            let click_weak = weak.clone();
+            self.panel.set_osk_click(move || {
+                if let Some(view) = click_weak.upgrade() {
+                    view.toggle_osk();
+                }
+            });
+            let pointer_weak = weak.clone();
+            self.panel.set_osk_pointer_click(move |button| {
+                if let Some(view) = pointer_weak.upgrade() {
+                    view.handle_osk_pointer_button(button);
+                }
+            });
+        }
         // Panel quick control: click is a full screenshot; the right-click
         // menu offers Screenshot/Record Full & Region plus DELIMA Capture.
         {
@@ -2913,6 +2943,14 @@ impl ShellView {
     #[cfg(feature = "layer-shell")]
     pub fn mount_native(self: &Rc<Self>, application: &gtk::Application) {
         self.start_tray_apps();
+        if !self.osk_watcher_started.replace(true) {
+            let weak = self.self_weak.borrow().clone();
+            crate::osk::install_gamepad_watcher(Rc::new(move |button, pressed| {
+                if let Some(view) = weak.upgrade() {
+                    view.handle_gamepad_button(button, pressed);
+                }
+            }));
+        }
         self.keymapper
             .replace(Some(crate::keymapper_overlay::Overlay::new(
                 application,
@@ -2936,6 +2974,7 @@ impl ShellView {
             quick_popover: self.tray_popover.widget().clone().upcast(),
             side_panel: self.side_panel.widget().clone().upcast(),
             wallpaper: Some(self.background.clone().upcast()),
+            osk: self.osk_widget.widget().clone().upcast(),
         };
         let mut to_detach: Vec<&gtk::Widget> = vec![
             &parts.panel,
@@ -2948,6 +2987,7 @@ impl ShellView {
             &parts.alt_tab,
             &parts.quick_popover,
             &parts.side_panel,
+            &parts.osk,
         ];
         if let Some(wallpaper) = parts.wallpaper.as_ref() {
             to_detach.push(wallpaper);
@@ -3295,6 +3335,7 @@ impl ShellView {
         windows.set_overlay_visible(overlay_open, overlay_open, overlay_open);
         windows.set_alt_tab_visible(alt_tab);
         windows.set_osd_visible(osd);
+        windows.set_osk_visible(self.osk.borrow().is_visible());
         // The toast has its own `delima-toast` layer surface: unlike
         // `delima-overlay`, it is not gated by `shell_layer_gate.overlay`, so
         // "Open Folder" and other action buttons stay clickable while the
@@ -3623,6 +3664,110 @@ impl ShellView {
         }
     }
 
+    /// Sends on-screen keyboard key commands to the compositor.
+    fn dispatch_osk_commands(&self, commands: Vec<delima_ipc::Command>) {
+        for command in commands {
+            self.bridge.send(command);
+        }
+    }
+
+    /// Refreshes every surface that mirrors the keyboard's open/closed state.
+    fn after_osk_changed(&self) {
+        self.osk_widget.sync_shift();
+        let visible = self.osk.borrow().is_visible();
+        self.panel.set_osk_visible(visible);
+        self.sync_native_windows();
+    }
+
+    /// Toggles the on-screen keyboard from the always-available panel button.
+    pub fn toggle_osk(&self) {
+        let commands = self.osk.borrow_mut().panel_toggle();
+        self.dispatch_osk_commands(commands);
+        self.after_osk_changed();
+    }
+
+    /// Handles a non-primary button on the panel keyboard indicator.
+    pub fn handle_osk_pointer_button(&self, button: u32) {
+        let Some(button) = crate::osk::mouse_button_from_gtk(button) else {
+            return;
+        };
+        let commands = self.osk.borrow_mut().mouse_trigger(button);
+        if let Some(commands) = commands {
+            self.dispatch_osk_commands(commands);
+            self.after_osk_changed();
+        }
+    }
+
+    /// Handles a pen barrel button from the optional tablet trigger.
+    pub fn handle_osk_tablet_button(
+        &self,
+        button: crate::quick_state::OskTabletButton,
+        pressed: bool,
+    ) {
+        let commands = self.osk.borrow_mut().tablet_trigger(button, pressed);
+        if let Some(commands) = commands {
+            self.dispatch_osk_commands(commands);
+            self.after_osk_changed();
+        }
+    }
+
+    fn handle_gamepad_button_at(
+        &self,
+        button: crate::quick_state::OskGamepadButton,
+        pressed: bool,
+        now: std::time::Duration,
+    ) {
+        let commands = self
+            .osk
+            .borrow_mut()
+            .controller_button(button, pressed, now);
+        self.dispatch_osk_commands(commands);
+        if pressed && self.osk.borrow().controller_pending() {
+            let weak = self.self_weak.borrow().clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1_000), move || {
+                if let Some(view) = weak.upgrade() {
+                    view.tick_osk_triggers();
+                }
+            });
+        }
+    }
+
+    /// Handles a gamepad button edge from the shell-side evdev watcher.
+    pub fn handle_gamepad_button(
+        &self,
+        button: crate::quick_state::OskGamepadButton,
+        pressed: bool,
+    ) {
+        self.handle_gamepad_button_at(button, pressed, self.osk_epoch.elapsed());
+    }
+
+    fn tick_osk_triggers_at(&self, now: std::time::Duration) {
+        let commands = self.osk.borrow_mut().controller_tick(now);
+        if let Some(commands) = commands {
+            self.dispatch_osk_commands(commands);
+            self.after_osk_changed();
+        }
+    }
+
+    /// Advances the controller hold timer.
+    pub fn tick_osk_triggers(&self) {
+        self.tick_osk_triggers_at(self.osk_epoch.elapsed());
+    }
+
+    /// Pushes the compositor's "press Start" gamepad prompt notification.
+    pub fn handle_gamepad_prompt(&self) {
+        let title = tupai::i18n::tr("osk.gamepad.prompt.title");
+        let body = tupai::i18n::tr("osk.gamepad.prompt.body");
+        let app = tupai::i18n::tr("osk.gamepad.prompt.app");
+        let item = self.notifications.push(&title, &body, &app);
+        self.surface_notification(&item);
+    }
+
+    /// Updates the panel indicator with the compositor's gamepad mode.
+    pub fn handle_gamepad_mode(&self, mode: crate::ipc::ControlModeWire) {
+        self.panel.set_gamepad_mode(mode);
+    }
+
     /// Adds a preview notification (HUD button).
     pub fn test_notification(&self) {
         let app = ["Preview", "Settings", "Files"][self.notifications.len() % 3];
@@ -3915,6 +4060,8 @@ impl ShellView {
 
     /// Stops timers (window teardown).
     pub fn shutdown(&self) {
+        let commands = self.osk.borrow_mut().close();
+        self.dispatch_osk_commands(commands);
         self.cancel_overview_thumbnail_retry();
         if let Some(source) = self.launch_tick.borrow_mut().take() {
             source.remove();
@@ -5498,5 +5645,106 @@ mod tests {
         assert!(workspace_overview_card_hit(&root_widget, &cards, cx, cy));
         assert!(!workspace_overview_card_hit(&root_widget, &cards, 0.0, 0.0));
         window.destroy();
+    }
+
+    #[gtk::test]
+    fn gamepad_prompt_pushes_one_notification_and_mode_pushes_none() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+        let before = view.notifications.len();
+        view.handle_gamepad_prompt();
+        assert_eq!(view.notifications.len(), before + 1);
+        let items = view.notifications.snapshot();
+        assert_eq!(items[0].title, tupai::i18n::tr("osk.gamepad.prompt.title"));
+        assert_eq!(items[0].body, tupai::i18n::tr("osk.gamepad.prompt.body"));
+
+        for mode in [
+            crate::ipc::ControlModeWire::Normal,
+            crate::ipc::ControlModeWire::Armed,
+            crate::ipc::ControlModeWire::Control,
+        ] {
+            view.handle_gamepad_mode(mode);
+            assert_eq!(
+                view.notifications.len(),
+                before + 1,
+                "GamepadMode must not push a notification"
+            );
+            assert!(
+                view.panel
+                    .osk_indicator_text()
+                    .contains(&crate::osk::gamepad_mode_label(mode))
+            );
+        }
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
+    }
+
+    #[gtk::test]
+    fn panel_indicator_toggles_the_keyboard_with_all_triggers_disabled() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+        assert!(!view.quick_state.osk_controller());
+        assert!(!view.quick_state.osk_mouse());
+        assert!(!view.quick_state.osk_tablet());
+        assert!(!view.osk.borrow().is_visible());
+
+        view.panel.activate_osk_indicator_for_test();
+        assert!(view.osk.borrow().is_visible());
+        assert!(
+            view.panel
+                .osk_indicator_text()
+                .contains(&tupai::i18n::tr("osk.state.on"))
+        );
+        view.panel.activate_osk_indicator_for_test();
+        assert!(!view.osk.borrow().is_visible());
+        assert!(
+            view.panel
+                .osk_indicator_text()
+                .contains(&tupai::i18n::tr("osk.state.off"))
+        );
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
+    }
+
+    #[gtk::test]
+    fn triggers_toggle_through_the_shell_view() {
+        use crate::quick_state::{OskGamepadButton, OskTabletButton};
+
+        let _gtk = crate::gtk_test_lock::lock();
+        let (view, appearance_path) = gtk_view();
+
+        // Mouse trigger: disabled by default; enabling the middle button works.
+        view.panel
+            .pointer_osk_indicator_for_test(gtk::gdk::BUTTON_MIDDLE);
+        assert!(!view.osk.borrow().is_visible());
+        view.quick_state.set_osk_mouse(true);
+        view.panel
+            .pointer_osk_indicator_for_test(gtk::gdk::BUTTON_MIDDLE);
+        assert!(view.osk.borrow().is_visible());
+        // Primary button is owned by the always-available click path.
+        let before = view.osk.borrow().is_visible();
+        view.panel
+            .pointer_osk_indicator_for_test(gtk::gdk::BUTTON_PRIMARY);
+        assert_eq!(view.osk.borrow().is_visible(), before);
+
+        // Tablet trigger path.
+        view.quick_state.set_osk_tablet(true);
+        let was_visible = view.osk.borrow().is_visible();
+        view.handle_osk_tablet_button(OskTabletButton::Barrel1, true);
+        assert_ne!(view.osk.borrow().is_visible(), was_visible);
+
+        // Controller trigger: Select held for one second.
+        view.quick_state.set_osk_controller(true);
+        let was_visible = view.osk.borrow().is_visible();
+        view.handle_gamepad_button_at(OskGamepadButton::Select, true, std::time::Duration::ZERO);
+        view.tick_osk_triggers_at(std::time::Duration::from_millis(999));
+        assert_eq!(view.osk.borrow().is_visible(), was_visible);
+        view.tick_osk_triggers_at(std::time::Duration::from_secs(1));
+        assert_ne!(view.osk.borrow().is_visible(), was_visible);
+
+        view.shutdown();
+        let _ = std::fs::remove_file(appearance_path);
     }
 }

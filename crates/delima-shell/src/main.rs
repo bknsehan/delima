@@ -24,6 +24,7 @@ mod launcher_store;
 #[cfg(feature = "layer-shell")]
 mod layer_mount;
 mod notifications;
+mod osk;
 mod panel;
 mod pin_state;
 mod resources;
@@ -181,6 +182,24 @@ impl DrainCoalescer {
     }
 }
 
+/// Applies one gamepad command to the shell view.
+///
+/// Returns `false` for every other command so the IPC loop falls through to
+/// its full match without duplicating the arms here.
+fn apply_gamepad_command(view: &shell_view::ShellView, command: &ipc::Command) -> bool {
+    match command {
+        ipc::Command::GamepadPrompt => {
+            view.handle_gamepad_prompt();
+            true
+        }
+        ipc::Command::GamepadMode(mode) => {
+            view.handle_gamepad_mode(*mode);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Bridges the compositor IPC seam into the shell UI.
 ///
 /// The view owns a shared [`shell_ipc::Bridge`] (so taskbar clicks can send
@@ -217,6 +236,9 @@ fn start_ipc_bridge(view: &Rc<shell_view::ShellView>) {
             commands.extend(bridge.poll());
             let mut windows_ready = false;
             for command in commands {
+                if apply_gamepad_command(&view, &command) {
+                    continue;
+                }
                 match command {
                     #[cfg(feature = "layer-shell")]
                     event @ (ipc::Command::WaydroidFocusChanged { .. }
@@ -448,7 +470,7 @@ fn mount_native_when_supported(
 
 #[cfg(test)]
 mod tests {
-    use super::{DrainCoalescer, Options};
+    use super::{DrainCoalescer, Options, apply_gamepad_command};
 
     fn parse(args: &[&str]) -> Options {
         Options::parse(args.iter().map(|arg| arg.to_string()))
@@ -501,6 +523,37 @@ mod tests {
             coalescer.request(),
             "after the idle runs, the next wakeup schedules again"
         );
+    }
+
+    #[gtk::test]
+    fn gamepad_commands_route_through_the_view() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "delima-main-gamepad-{}-{unique}.conf",
+            std::process::id()
+        ));
+        let theme = tupai::ThemeManager::install_with_path(path.clone());
+        let view = crate::shell_view::ShellView::new_with_mode(Vec::new(), theme, None, false);
+
+        assert!(apply_gamepad_command(
+            &view,
+            &crate::ipc::Command::GamepadPrompt
+        ));
+        assert!(apply_gamepad_command(
+            &view,
+            &crate::ipc::Command::GamepadMode(crate::ipc::ControlModeWire::Armed)
+        ));
+        assert!(!apply_gamepad_command(
+            &view,
+            &crate::ipc::Command::ToggleDrawer
+        ));
+
+        view.shutdown();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

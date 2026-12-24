@@ -45,6 +45,323 @@ impl PowerMode {
     }
 }
 
+/// Configurable gamepad button for the on-screen keyboard trigger.
+///
+/// Mirrors the compositor's gamepad button vocabulary so a binding written in
+/// `quick.conf` names the same physical button the user sees in Settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OskGamepadButton {
+    /// Select / Back / Share (the default trigger).
+    #[default]
+    Select,
+    /// Start / Menu.
+    Start,
+    /// Bottom face button (Xbox A, PlayStation Cross).
+    South,
+    /// Right face button (Xbox B, PlayStation Circle).
+    East,
+    /// Left face button (Xbox X, PlayStation Square).
+    West,
+    /// Top face button (Xbox Y, PlayStation Triangle).
+    North,
+    /// Left shoulder bumper (L1).
+    LB,
+    /// Right shoulder bumper (R1).
+    RB,
+    /// Left trigger (L2).
+    LT,
+    /// Right trigger (R2).
+    RT,
+    /// D-pad up.
+    DPadUp,
+    /// D-pad down.
+    DPadDown,
+    /// D-pad left.
+    DPadLeft,
+    /// D-pad right.
+    DPadRight,
+    /// Left stick click (L3).
+    LeftStick,
+    /// Right stick click (R3).
+    RightStick,
+}
+
+impl OskGamepadButton {
+    /// Every selectable button in stable UI order.
+    pub const ALL: [Self; 16] = [
+        Self::Select,
+        Self::Start,
+        Self::South,
+        Self::East,
+        Self::West,
+        Self::North,
+        Self::LB,
+        Self::RB,
+        Self::LT,
+        Self::RT,
+        Self::DPadUp,
+        Self::DPadDown,
+        Self::DPadLeft,
+        Self::DPadRight,
+        Self::LeftStick,
+        Self::RightStick,
+    ];
+
+    /// Canonical `quick.conf` token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Start => "start",
+            Self::South => "south",
+            Self::East => "east",
+            Self::West => "west",
+            Self::North => "north",
+            Self::LB => "lb",
+            Self::RB => "rb",
+            Self::LT => "lt",
+            Self::RT => "rt",
+            Self::DPadUp => "dpad_up",
+            Self::DPadDown => "dpad_down",
+            Self::DPadLeft => "dpad_left",
+            Self::DPadRight => "dpad_right",
+            Self::LeftStick => "left_stick",
+            Self::RightStick => "right_stick",
+        }
+    }
+
+    /// Parses a persisted or human button name. Unknown names return `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "select" | "back" | "share" => Some(Self::Select),
+            "start" | "menu" => Some(Self::Start),
+            "south" | "a" | "cross" => Some(Self::South),
+            "east" | "b" | "circle" => Some(Self::East),
+            "west" | "x" | "square" => Some(Self::West),
+            "north" | "y" | "triangle" => Some(Self::North),
+            "lb" | "l1" | "left_bumper" | "bumper_left" => Some(Self::LB),
+            "rb" | "r1" | "right_bumper" | "bumper_right" => Some(Self::RB),
+            "lt" | "l2" | "left_trigger" | "trigger_left" => Some(Self::LT),
+            "rt" | "r2" | "right_trigger" | "trigger_right" => Some(Self::RT),
+            "dpad_up" | "up" => Some(Self::DPadUp),
+            "dpad_down" | "down" => Some(Self::DPadDown),
+            "dpad_left" | "left" => Some(Self::DPadLeft),
+            "dpad_right" | "right" => Some(Self::DPadRight),
+            "left_stick" | "left_stick_click" | "l3" | "ls_click" => Some(Self::LeftStick),
+            "right_stick" | "right_stick_click" | "r3" | "rs_click" => Some(Self::RightStick),
+            _ => None,
+        }
+    }
+
+    /// Linux evdev key code for this button, when it has a discrete key event.
+    #[must_use]
+    pub const fn evdev_code(self) -> u16 {
+        match self {
+            Self::South => 0x130,
+            Self::East => 0x131,
+            Self::North => 0x133,
+            Self::West => 0x134,
+            Self::LB => 0x136,
+            Self::RB => 0x137,
+            Self::LT => 0x138,
+            Self::RT => 0x139,
+            Self::Select => 0x13a,
+            Self::Start => 0x13b,
+            Self::LeftStick => 0x13d,
+            Self::RightStick => 0x13e,
+            Self::DPadUp => 0x220,
+            Self::DPadDown => 0x221,
+            Self::DPadLeft => 0x222,
+            Self::DPadRight => 0x223,
+        }
+    }
+
+    /// Resolves a raw evdev key code to a supported gamepad button.
+    #[must_use]
+    pub const fn from_evdev_code(code: u16) -> Option<Self> {
+        match code {
+            0x130 => Some(Self::South),
+            0x131 => Some(Self::East),
+            0x133 => Some(Self::North),
+            0x134 => Some(Self::West),
+            0x136 => Some(Self::LB),
+            0x137 => Some(Self::RB),
+            0x138 => Some(Self::LT),
+            0x139 => Some(Self::RT),
+            0x13a => Some(Self::Select),
+            0x13b => Some(Self::Start),
+            0x13d => Some(Self::LeftStick),
+            0x13e => Some(Self::RightStick),
+            0x220 => Some(Self::DPadUp),
+            0x221 => Some(Self::DPadDown),
+            0x222 => Some(Self::DPadLeft),
+            0x223 => Some(Self::DPadRight),
+            _ => None,
+        }
+    }
+
+    /// i18n key for the button's human label.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Select => "osk.binding.gamepad.select",
+            Self::Start => "osk.binding.gamepad.start",
+            Self::South => "osk.binding.gamepad.south",
+            Self::East => "osk.binding.gamepad.east",
+            Self::West => "osk.binding.gamepad.west",
+            Self::North => "osk.binding.gamepad.north",
+            Self::LB => "osk.binding.gamepad.lb",
+            Self::RB => "osk.binding.gamepad.rb",
+            Self::LT => "osk.binding.gamepad.lt",
+            Self::RT => "osk.binding.gamepad.rt",
+            Self::DPadUp => "osk.binding.gamepad.dpad_up",
+            Self::DPadDown => "osk.binding.gamepad.dpad_down",
+            Self::DPadLeft => "osk.binding.gamepad.dpad_left",
+            Self::DPadRight => "osk.binding.gamepad.dpad_right",
+            Self::LeftStick => "osk.binding.gamepad.left_stick",
+            Self::RightStick => "osk.binding.gamepad.right_stick",
+        }
+    }
+}
+
+/// Configurable mouse button for the panel indicator trigger.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OskMouseButton {
+    /// Primary button.
+    Left,
+    /// Middle button (the default trigger).
+    #[default]
+    Middle,
+    /// Secondary button.
+    Right,
+    /// First side button.
+    Side,
+    /// Second extra button.
+    Extra,
+}
+
+impl OskMouseButton {
+    /// Every selectable mouse button in stable UI order.
+    pub const ALL: [Self; 5] = [
+        Self::Left,
+        Self::Middle,
+        Self::Right,
+        Self::Side,
+        Self::Extra,
+    ];
+
+    /// Canonical `quick.conf` token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+            Self::Side => "side",
+            Self::Extra => "extra",
+        }
+    }
+
+    /// Parses a persisted or human button name. Unknown names return `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "left" | "lmb" | "primary" | "button1" | "1" => Some(Self::Left),
+            "middle" | "mmb" | "button2" | "2" => Some(Self::Middle),
+            "right" | "rmb" | "secondary" | "button3" | "3" => Some(Self::Right),
+            "side" | "button8" | "8" | "back" => Some(Self::Side),
+            "extra" | "button9" | "9" | "forward" => Some(Self::Extra),
+            _ => None,
+        }
+    }
+
+    /// GTK/GDK button number used by the panel indicator gesture.
+    #[must_use]
+    pub const fn gtk_button(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Middle => 2,
+            Self::Right => 3,
+            Self::Side => 8,
+            Self::Extra => 9,
+        }
+    }
+
+    /// Resolves a GTK/GDK button number back to a supported configuration.
+    #[must_use]
+    pub const fn from_gtk_button(button: u32) -> Option<Self> {
+        match button {
+            1 => Some(Self::Left),
+            2 => Some(Self::Middle),
+            3 => Some(Self::Right),
+            8 => Some(Self::Side),
+            9 => Some(Self::Extra),
+            _ => None,
+        }
+    }
+
+    /// i18n key for the button's human label.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Left => "osk.binding.mouse.left",
+            Self::Middle => "osk.binding.mouse.middle",
+            Self::Right => "osk.binding.mouse.right",
+            Self::Side => "osk.binding.mouse.side",
+            Self::Extra => "osk.binding.mouse.extra",
+        }
+    }
+}
+
+/// Configurable pen-tablet barrel button.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OskTabletButton {
+    /// First barrel/stylus button.
+    #[default]
+    Barrel1,
+    /// Second barrel/stylus button.
+    Barrel2,
+}
+
+impl OskTabletButton {
+    /// Every selectable tablet button in stable UI order.
+    pub const ALL: [Self; 2] = [Self::Barrel1, Self::Barrel2];
+
+    /// Canonical `quick.conf` token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Barrel1 => "barrel1",
+            Self::Barrel2 => "barrel2",
+        }
+    }
+
+    /// Parses a persisted or human button name. Unknown names return `None`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "barrel1" | "barrel_1" | "barrel" | "stylus" | "btn_stylus" | "1" => {
+                Some(Self::Barrel1)
+            }
+            "barrel2" | "barrel_2" | "stylus2" | "btn_stylus2" | "2" => Some(Self::Barrel2),
+            _ => None,
+        }
+    }
+
+    /// i18n key for the button's human label.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Barrel1 => "osk.binding.tablet.barrel1",
+            Self::Barrel2 => "osk.binding.tablet.barrel2",
+        }
+    }
+}
+
 struct QuickInner {
     volume: Cell<f64>,
     muted: Cell<bool>,
@@ -55,6 +372,13 @@ struct QuickInner {
     wifi_network: RefCell<String>,
     dnd: Cell<bool>,
     night_light: Cell<bool>,
+    /// On-screen keyboard triggers (all off by default).
+    osk_controller: Cell<bool>,
+    osk_controller_button: Cell<OskGamepadButton>,
+    osk_mouse: Cell<bool>,
+    osk_mouse_button: Cell<OskMouseButton>,
+    osk_tablet: Cell<bool>,
+    osk_tablet_button: Cell<OskTabletButton>,
     audio_output: Cell<usize>,
     audio_input: Cell<usize>,
     power_mode: Cell<PowerMode>,
@@ -244,6 +568,12 @@ impl QuickState {
                 wifi_network: RefCell::new("Delima-5G".to_string()),
                 dnd: Cell::new(false),
                 night_light: Cell::new(false),
+                osk_controller: Cell::new(false),
+                osk_controller_button: Cell::new(OskGamepadButton::Select),
+                osk_mouse: Cell::new(false),
+                osk_mouse_button: Cell::new(OskMouseButton::Middle),
+                osk_tablet: Cell::new(false),
+                osk_tablet_button: Cell::new(OskTabletButton::Barrel1),
                 audio_output: Cell::new(0),
                 audio_input: Cell::new(0),
                 power_mode: Cell::new(PowerMode::Balanced),
@@ -685,6 +1015,96 @@ impl QuickState {
 
     pub fn set_night_light(&self, enabled: bool) {
         if self.inner.night_light.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// Whether the controller trigger is enabled.
+    #[must_use]
+    pub fn osk_controller(&self) -> bool {
+        self.inner.osk_controller.get()
+    }
+
+    /// Enables or disables the controller trigger.
+    pub fn set_osk_controller(&self, enabled: bool) {
+        if self.inner.osk_controller.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// The gamepad button bound to the controller trigger.
+    #[must_use]
+    pub fn osk_controller_button(&self) -> OskGamepadButton {
+        self.inner.osk_controller_button.get()
+    }
+
+    /// Rebind the controller trigger button.
+    pub fn set_osk_controller_button(&self, button: OskGamepadButton) {
+        if self.inner.osk_controller_button.replace(button) == button {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// Whether the mouse trigger is enabled.
+    #[must_use]
+    pub fn osk_mouse(&self) -> bool {
+        self.inner.osk_mouse.get()
+    }
+
+    /// Enables or disables the mouse trigger.
+    pub fn set_osk_mouse(&self, enabled: bool) {
+        if self.inner.osk_mouse.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// The mouse button bound to the panel indicator trigger.
+    #[must_use]
+    pub fn osk_mouse_button(&self) -> OskMouseButton {
+        self.inner.osk_mouse_button.get()
+    }
+
+    /// Rebind the mouse trigger button.
+    pub fn set_osk_mouse_button(&self, button: OskMouseButton) {
+        if self.inner.osk_mouse_button.replace(button) == button {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// Whether the tablet trigger is enabled.
+    #[must_use]
+    pub fn osk_tablet(&self) -> bool {
+        self.inner.osk_tablet.get()
+    }
+
+    /// Enables or disables the tablet trigger.
+    pub fn set_osk_tablet(&self, enabled: bool) {
+        if self.inner.osk_tablet.replace(enabled) == enabled {
+            return;
+        }
+        self.notify();
+        self.persist();
+    }
+
+    /// The pen barrel button bound to the tablet trigger.
+    #[must_use]
+    pub fn osk_tablet_button(&self) -> OskTabletButton {
+        self.inner.osk_tablet_button.get()
+    }
+
+    /// Rebind the tablet trigger button.
+    pub fn set_osk_tablet_button(&self, button: OskTabletButton) {
+        if self.inner.osk_tablet_button.replace(button) == button {
             return;
         }
         self.notify();
@@ -1199,6 +1619,40 @@ mod tests {
         assert!(devices[0].paired);
         assert!(devices.iter().all(|device| !device.path.is_empty()));
         assert!(devices.iter().all(|device| !device.icon.is_empty()));
+    }
+
+    #[test]
+    fn osk_triggers_default_off_and_persistable_setters_notify() {
+        let state = QuickState::new();
+        assert!(!state.osk_controller());
+        assert_eq!(state.osk_controller_button(), OskGamepadButton::Select);
+        assert!(!state.osk_mouse());
+        assert_eq!(state.osk_mouse_button(), OskMouseButton::Middle);
+        assert!(!state.osk_tablet());
+        assert_eq!(state.osk_tablet_button(), OskTabletButton::Barrel1);
+
+        let hits = Rc::new(Cell::new(0));
+        let counter = hits.clone();
+        state.connect_changed(move || counter.set(counter.get() + 1));
+
+        state.set_osk_controller(true);
+        state.set_osk_controller_button(OskGamepadButton::Start);
+        state.set_osk_mouse(true);
+        state.set_osk_mouse_button(OskMouseButton::Right);
+        state.set_osk_tablet(true);
+        state.set_osk_tablet_button(OskTabletButton::Barrel2);
+        assert_eq!(hits.get(), 6);
+        assert!(state.osk_controller());
+        assert_eq!(state.osk_controller_button(), OskGamepadButton::Start);
+        assert!(state.osk_mouse());
+        assert_eq!(state.osk_mouse_button(), OskMouseButton::Right);
+        assert!(state.osk_tablet());
+        assert_eq!(state.osk_tablet_button(), OskTabletButton::Barrel2);
+
+        // Same value is silent.
+        state.set_osk_controller(true);
+        state.set_osk_controller_button(OskGamepadButton::Start);
+        assert_eq!(hits.get(), 6);
     }
 
     #[test]
