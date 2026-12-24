@@ -5038,6 +5038,9 @@ impl State {
                     tray,
                     sidepanel,
                 } => self.set_shell_layer_gate(overlay, tray, sidepanel),
+                crate::ipc::Command::InjectKey { keycode, pressed } => {
+                    crate::input::key_press(self, keycode, pressed);
+                }
                 other => info!(?other, "shell command"),
             }
         }
@@ -27522,6 +27525,69 @@ mod tests {
         state.gamepad_starvation_hint = false;
         assert!(!state.maybe_emit_gamepad_starvation(Duration::from_secs(24)));
         assert!(state.maybe_emit_gamepad_starvation(Duration::from_secs(25)));
+    }
+
+    #[test]
+    fn shell_inject_key_presses_and_releases_seat_key() {
+        let (_display, mut state) = test_state();
+        let (_server, mut shell) = connect_test_shell(&mut state);
+        let _ = drain_commands(&mut shell);
+
+        shell.send(&crate::ipc::Command::InjectKey {
+            keycode: 30,
+            pressed: true,
+        });
+        for _ in 0..100 {
+            let _ = state.poll_ipc();
+            if state
+                .seat()
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 30))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            state
+                .seat()
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 30)),
+            "InjectKey press must leave keycode 30 pressed"
+        );
+
+        shell.send(&crate::ipc::Command::InjectKey {
+            keycode: 30,
+            pressed: false,
+        });
+        for _ in 0..100 {
+            let _ = state.poll_ipc();
+            if state
+                .seat()
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 30))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            state
+                .seat()
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 30)),
+            "InjectKey release must clear keycode 30"
+        );
+    }
+
+    #[test]
+    fn inject_key_is_not_allowed_while_session_locked() {
+        assert!(!ipc_command_allowed_while_locked(
+            &crate::ipc::Command::InjectKey {
+                keycode: 30,
+                pressed: true,
+            }
+        ));
     }
 }
 
