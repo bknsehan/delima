@@ -10,6 +10,7 @@
 //! atomic snapshot instead of guessing when a partial update is complete.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -1376,8 +1377,19 @@ fn last_segment(value: &str) -> String {
 }
 
 /// Default socket path for a given uid.
+///
+/// Prefers an absolute, non-empty `$XDG_RUNTIME_DIR` when set; otherwise falls
+/// back to `/run/user/<uid>`, matching the other runtime-path helpers.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let directory = PathBuf::from(runtime_dir);
+        if directory.is_absolute() {
+            return directory.join("delima-shell.sock");
+        }
+    }
     let uid = uid();
     PathBuf::from(format!("/run/user/{uid}/delima-shell.sock"))
 }
@@ -1405,13 +1417,33 @@ pub struct Server {
 
 impl Server {
     /// Binds the socket, replacing a stale one from a previous run.
+    ///
+    /// A second compositor must never unlink a live session's listener. Bind
+    /// first, and only reclaim the path when it is a socket no listener owns.
     pub fn bind(path: &Path) -> std::io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A leftover socket from a crashed run would block `bind`.
-        let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path)?;
+        let listener = match UnixListener::bind(path) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                match UnixStream::connect(path) {
+                    // A live listener owns the path.
+                    Ok(_probe) => return Err(error),
+                    Err(probe) if probe.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        let is_socket = std::fs::symlink_metadata(path)
+                            .is_ok_and(|meta| meta.file_type().is_socket());
+                        if !is_socket {
+                            return Err(error);
+                        }
+                        std::fs::remove_file(path)?;
+                        UnixListener::bind(path)?
+                    }
+                    Err(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -1630,7 +1662,171 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::io::Read;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "delima-ipc-socket-test-{}-{label}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn second_bind_keeps_live_listener_and_accepts_afterwards() {
+        let dir = test_dir("live");
+        let path = dir.join("delima-shell.sock");
+        let server = Server::bind(&path).expect("first bind");
+
+        let error = Server::bind(&path).err().expect("second bind must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("socket still linked")
+                .file_type()
+                .is_socket(),
+            "failed second bind must not unlink the live socket"
+        );
+
+        // The failed bind probes the live listener with one connection.
+        let probe = server.accept();
+        assert_eq!(probe.len(), 1, "failed bind probes the live listener");
+        drop(probe);
+
+        let _connection = Connection::connect(&path).expect("connect after failed bind");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut accepted = Vec::new();
+        while accepted.is_empty() && std::time::Instant::now() < deadline {
+            accepted.extend(server.accept());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            accepted.len(),
+            1,
+            "first listener still accepts connections"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_replaces_stale_socket() {
+        let dir = test_dir("stale");
+        let path = dir.join("delima-shell.sock");
+        {
+            let stale = UnixListener::bind(&path).expect("bind stale socket");
+            drop(stale);
+        }
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("stale socket exists")
+                .file_type()
+                .is_socket()
+        );
+
+        let _server = Server::bind(&path).expect("replace stale socket");
+        let _connection = Connection::connect(&path).expect("connect to replacement");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_does_not_remove_regular_file() {
+        let dir = test_dir("regular");
+        let path = dir.join("delima-shell.sock");
+        std::fs::write(&path, b"keep").expect("write regular file");
+
+        assert!(
+            Server::bind(&path).is_err(),
+            "bind over regular file must fail"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("regular file preserved"),
+            b"keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_does_not_remove_directory() {
+        let dir = test_dir("directory");
+        let path = dir.join("delima-shell.sock");
+        std::fs::create_dir(&path).expect("create directory at path");
+
+        assert!(
+            Server::bind(&path).is_err(),
+            "bind over directory must fail"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("directory preserved")
+                .file_type()
+                .is_dir()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ENV_CHILD: &str = "DELIMA_IPC_SOCKET_ENV_CHILD";
+
+    #[test]
+    fn default_socket_path_honours_xdg_runtime_dir() {
+        if let Some(expected) = std::env::var_os(ENV_CHILD) {
+            assert_eq!(
+                default_socket_path(),
+                PathBuf::from(expected),
+                "XDG_RUNTIME_DIR={:?}",
+                std::env::var_os("XDG_RUNTIME_DIR")
+            );
+            return;
+        }
+
+        let dir = test_dir("xdg");
+        let runtime_dir = dir.clone();
+        assert!(runtime_dir.is_absolute(), "temp path must be absolute");
+        let fallback = PathBuf::from(format!("/run/user/{}/delima-shell.sock", uid()));
+        let cases: [(&str, Option<OsString>, PathBuf); 4] = [
+            (
+                "absolute XDG_RUNTIME_DIR",
+                Some(runtime_dir.clone().into_os_string()),
+                runtime_dir.join("delima-shell.sock"),
+            ),
+            ("unset XDG_RUNTIME_DIR", None, fallback.clone()),
+            (
+                "relative XDG_RUNTIME_DIR",
+                Some(OsString::from("relative/runtime")),
+                fallback.clone(),
+            ),
+            ("empty XDG_RUNTIME_DIR", Some(OsString::from("")), fallback),
+        ];
+
+        let exe = std::env::current_exe().expect("current test binary");
+        for (label, xdg_runtime_dir, expected) in cases {
+            let mut command = std::process::Command::new(&exe);
+            command
+                .args([
+                    "--exact",
+                    "tests::default_socket_path_honours_xdg_runtime_dir",
+                    "--nocapture",
+                ])
+                .env(ENV_CHILD, &expected)
+                .env_remove("XDG_RUNTIME_DIR");
+            if let Some(value) = xdg_runtime_dir {
+                command.env("XDG_RUNTIME_DIR", value);
+            }
+            let output = command.output().expect("run env test in child");
+            assert!(
+                output.status.success(),
+                "{label} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn server_client_broadcast_reaches_a_connection() {
