@@ -737,6 +737,9 @@ pub struct MappedWindow {
     /// smaller windowed geometry, without affecting explicit fullscreen
     /// clients that keep requesting the full output.
     pub x11_borderless_fullscreen: bool,
+    /// Whether this X11 window asked to stay out of the taskbar
+    /// (`_NET_WM_STATE_SKIP_TASKBAR`). Wayland windows always report false.
+    pub skip_taskbar: bool,
 }
 
 /// The pointer constraint currently active for the focused client.
@@ -1345,6 +1348,8 @@ pub struct State {
     pub(crate) xwm: Option<X11Wm>,
     /// XWayland display number (`DISPLAY=:N`), once ready.
     pub(crate) xwayland_display: Option<u32>,
+    /// Private X11 connection watching `_NET_WM_STATE_SKIP_TASKBAR`.
+    x11_taskbar: Option<crate::x11_taskbar::X11TaskbarWatcher>,
     /// X11 window id -> compositor window id.
     pub(crate) x11_to_window: HashMap<u32, usize>,
     /// X11 window ids that requested `_NET_WM_STATE_FULLSCREEN` before mapping.
@@ -1715,6 +1720,7 @@ impl State {
             xwayland_keyboard_grab_serial: None,
             xwm: None,
             xwayland_display: None,
+            x11_taskbar: None,
             x11_to_window: HashMap::new(),
             pending_x11_fullscreen: HashSet::new(),
             pending_x11_maximized: HashSet::new(),
@@ -4210,6 +4216,7 @@ impl State {
                 app_id: entry.app_id.clone(),
                 title: entry.title.clone(),
                 parent_id: entry.parent_id.map(|parent| parent as u32),
+                skip_taskbar: entry.skip_taskbar,
             })
             .collect();
         records.sort_by_key(|record| record.id);
@@ -6058,6 +6065,15 @@ impl State {
             self.surface_to_window.insert(surface.clone(), id);
         }
         let x11_id = x11.window_id();
+        if self.x11_taskbar.is_none()
+            && let Some(display) = self.xwayland_display
+        {
+            self.install_x11_taskbar_watcher(display);
+        }
+        let skip_taskbar = self.x11_taskbar.as_ref().is_some_and(|watcher| {
+            watcher.watch(x11_id);
+            watcher.skip_taskbar(x11_id)
+        });
         self.x11_to_window.insert(x11_id, id);
         let parent_id = x11
             .is_transient_for()
@@ -6156,6 +6172,7 @@ impl State {
                 fullscreen: false,
                 waydroid_promoted: false,
                 x11_borderless_fullscreen: borderless_fullscreen,
+                skip_taskbar,
             },
         );
         self.workspaces.assign(id as u64, ws);
@@ -6890,7 +6907,61 @@ impl State {
         self.xwm = Some(wm);
         self.xwayland_display = Some(display);
         crate::process::set_x11_display(Some(display));
+        self.install_x11_taskbar_watcher(display);
         self.sync_xwayland_outputs();
+    }
+
+    /// Connects the private X11 watcher and registers its readiness source.
+    fn install_x11_taskbar_watcher(&mut self, display: u32) {
+        if self.x11_taskbar.is_some() {
+            return;
+        }
+        let Some(watcher) = crate::x11_taskbar::X11TaskbarWatcher::connect(display) else {
+            return;
+        };
+        if let (Some(fd), Some(handle)) = (watcher.event_fd(), self.loop_handle.clone())
+            && let Err(error) = handle.insert_source(
+                smithay::reexports::calloop::generic::Generic::new(
+                    fd,
+                    smithay::reexports::calloop::Interest::READ,
+                    smithay::reexports::calloop::Mode::Level,
+                ),
+                |_, _, state: &mut State| {
+                    state.service_x11_taskbar_events();
+                    Ok(smithay::reexports::calloop::PostAction::Continue)
+                },
+            )
+        {
+            warn!(%error, "skip-taskbar: cannot register X11 watcher");
+        }
+        self.x11_taskbar = Some(watcher);
+    }
+
+    /// Applies queued `_NET_WM_STATE` changes to managed window records.
+    fn service_x11_taskbar_events(&mut self) {
+        let Some(watcher) = self.x11_taskbar.as_ref() else {
+            return;
+        };
+        let changes = watcher.drain_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (x11_id, skip_taskbar) in changes {
+            let Some(&id) = self.x11_to_window.get(&x11_id) else {
+                continue;
+            };
+            let Some(entry) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if entry.skip_taskbar != skip_taskbar {
+                entry.skip_taskbar = skip_taskbar;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_ipc_dirty();
+        }
     }
 
     /// Updates XWayland's RandR primary output after an output change.
@@ -12683,6 +12754,7 @@ impl XdgShellHandler for State {
                 fullscreen: false,
                 waydroid_promoted: false,
                 x11_borderless_fullscreen: false,
+                skip_taskbar: false,
             },
         );
         self.workspaces.assign(id as u64, ws);

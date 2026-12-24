@@ -129,6 +129,9 @@ pub struct WindowRecord {
     /// Child windows stay stacked above their parent and the taskbar groups
     /// them into the parent's slot, even when the client never set an app id.
     pub parent_id: Option<u32>,
+    /// Whether the X11 client asked to stay out of the taskbar
+    /// (`_NET_WM_STATE_SKIP_TASKBAR`). Always false for Wayland windows.
+    pub skip_taskbar: bool,
 }
 
 /// One advertised mode of a monitor, as the settings UI lists it.
@@ -598,7 +601,7 @@ impl Command {
             Self::State { workspace } => format!("state {workspace}"),
             Self::WindowsBegin => "windows-begin".into(),
             Self::Window(record) => format!(
-                "window {} {} {} {} {} {} {} {} {} {} {} {}",
+                "window {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 record.id,
                 record.workspace,
                 u8::from(record.focused),
@@ -613,6 +616,7 @@ impl Command {
                 record
                     .parent_id
                     .map_or_else(|| "-".to_string(), |parent| parent.to_string()),
+                u8::from(record.skip_taskbar),
             ),
             Self::WindowsEnd { count } => format!("windows-end {count}"),
             Self::RequestWindows => "windows?".into(),
@@ -1042,9 +1046,9 @@ impl Command {
             }
             "window" => {
                 // Two encoded trailing fields may be empty, so split by the
-                // fixed prefix and never trim the payload. The parent token is
-                // optional, so lines from a shell without it still parse.
-                let mut fields = line.splitn(13, ' ');
+                // fixed prefix and never trim the payload. The parent and
+                // skip_taskbar tokens are optional, so older lines still parse.
+                let mut fields = line.splitn(14, ' ');
                 let _ = fields.next()?;
                 let id = fields.next()?.parse().ok()?;
                 let workspace = fields.next()?.parse().ok()?;
@@ -1060,6 +1064,10 @@ impl Command {
                 let app_id = decode_field(fields.next()?);
                 let title = decode_field(fields.next().unwrap_or_default());
                 let parent_id = fields.next().and_then(|raw| raw.trim().parse().ok());
+                let skip_taskbar = matches!(
+                    fields.next().unwrap_or_default().trim(),
+                    "1" | "true" | "on"
+                );
                 Some(Self::Window(WindowRecord {
                     id,
                     workspace,
@@ -1070,6 +1078,7 @@ impl Command {
                     app_id,
                     title,
                     parent_id,
+                    skip_taskbar,
                 }))
             }
             "clipboard-toggle" => Some(Self::ToggleClipboard),
@@ -1735,6 +1744,7 @@ mod tests {
             app_id: "io.delima.TupaiShowcase".into(),
             title: "Tupai Showcase — 100% done".into(),
             parent_id: None,
+            skip_taskbar: false,
         }
     }
 
@@ -2073,6 +2083,7 @@ mod tests {
             app_id: String::new(),
             title: String::new(),
             parent_id: Some(3),
+            skip_taskbar: false,
         };
         assert_eq!(
             Command::parse(&Command::Window(record.clone()).encode()),
@@ -2089,7 +2100,30 @@ mod tests {
             panic!("legacy window line must parse");
         };
         assert_eq!(record.parent_id, None);
+        assert!(!record.skip_taskbar);
         assert_eq!(record.title, "title");
+
+        // A line from before skip_taskbar, but with a parent, also parses.
+        let line = "window 7 2 1 0 1 125 90 500 640 app title 3";
+        let Some(Command::Window(record)) = Command::parse(line) else {
+            panic!("legacy parent window line must parse");
+        };
+        assert_eq!(record.parent_id, Some(3));
+        assert!(!record.skip_taskbar);
+    }
+
+    #[test]
+    fn window_record_skip_taskbar_round_trips() {
+        for skip_taskbar in [false, true] {
+            let mut record = record();
+            record.skip_taskbar = skip_taskbar;
+            let encoded = Command::Window(record.clone()).encode();
+            assert_eq!(
+                Command::parse(&encoded),
+                Some(Command::Window(record)),
+                "skip_taskbar={skip_taskbar} must survive the wire"
+            );
+        }
     }
 
     #[test]
