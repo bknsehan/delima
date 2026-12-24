@@ -1,5 +1,6 @@
 # Catálogo de DELIMA en español.
-# Superficie piloto: títulos de las páginas de Configuración y la página Idioma y teclado.
+# Superficie piloto: títulos de las páginas de Configuración, grupos de la barra
+# lateral, marco de la ventana y la página Idioma y teclado.
 # Formato: una `key = value` por línea; las líneas que empiezan por `#` son comentarios.
 
 i18n.missing = Sin traducir
@@ -7,6 +8,17 @@ i18n.missing = Sin traducir
 language.en = English
 language.id = Bahasa Indonesia
 language.es = Español
+
+settings.window.title = Configuración
+settings.window.subtitle = Preferencias
+settings.search_placeholder = Buscar configuración (Ctrl+F)
+
+settings.group.personalization = Personalización
+settings.group.hardware = Sistema
+settings.group.navigation = Entrada y navegación
+settings.group.applications = Aplicaciones
+settings.group.personal = Personal
+settings.group.system = Acerca de
 
 settings.page.wallpaper = Fondo de pantalla
 settings.page.desktop = Escritorio y panel

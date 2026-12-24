@@ -1,5 +1,6 @@
 # DELIMA catalog Bahasa Indonesia.
-# Permukaan percontohan: judul halaman Pengaturan dan halaman Bahasa & Keyboard.
+# Permukaan percontohan: judul halaman Pengaturan, grup bilah sisi, bingkai
+# jendela, dan halaman Bahasa & Keyboard.
 # Format: satu `key = value` per baris; baris yang diawali `#` adalah komentar.
 
 i18n.missing = Tidak diterjemahkan
@@ -7,6 +8,17 @@ i18n.missing = Tidak diterjemahkan
 language.en = English
 language.id = Bahasa Indonesia
 language.es = Español
+
+settings.window.title = Pengaturan
+settings.window.subtitle = Preferensi
+settings.search_placeholder = Cari pengaturan (Ctrl+F)
+
+settings.group.personalization = Personalisasi
+settings.group.hardware = Sistem
+settings.group.navigation = Input & Navigasi
+settings.group.applications = Aplikasi
+settings.group.personal = Pribadi
+settings.group.system = Tentang
 
 settings.page.wallpaper = Latar Belakang
 settings.page.desktop = Desktop & Panel
