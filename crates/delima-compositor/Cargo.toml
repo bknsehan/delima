@@ -48,6 +48,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The client feature is pulled in by the dev-dependency below; `Cargo.lock`
 # already pins 0.32.13.
 wayland-protocols = { version = "0.32", features = ["server", "staging"] }
+# Direct `/dev/input/event*` gamepad reading: libinput has no joystick type and
+# the `input` crate Smithay binds has no joystick support.
+evdev = "0.13"
 
 [dev-dependencies]
 # In-process Wayland client used by the thumbnail-selection test: it maps real
