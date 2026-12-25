@@ -97,8 +97,9 @@ pub fn key_tap(state: &mut State, keycode: u32) {
 /// Injects one key press or release through the seat's keyboard.
 ///
 /// Unlike [`key_tap`], this leaves the key in the requested state so a caller
-/// can hold it across events. `keycode` is the raw evdev code, and no
-/// compositor shortcut may claim the key.
+/// can hold it across events. `keycode` is the raw evdev code (converted to
+/// Smithay/XKB with the standard `+ 8` offset), and no compositor shortcut may
+/// claim the key.
 pub fn key_press(state: &mut State, keycode: u32, pressed: bool) {
     let Some(keyboard) = state.seat().get_keyboard() else {
         return;
@@ -108,9 +109,10 @@ pub fn key_press(state: &mut State, keycode: u32, pressed: bool) {
     } else {
         KeyState::Released
     };
+    let xkb_keycode = keycode.saturating_add(8);
     let _ = keyboard.input::<(), _>(
         state,
-        keycode.into(),
+        xkb_keycode.into(),
         key_state,
         SERIAL_COUNTER.next_serial(),
         0,
@@ -1050,7 +1052,8 @@ pub fn pointer_button(state: &mut State, button: u32, pressed: bool) {
 /// and double-click tracking sees real timestamps; the test helpers keep the
 /// zero-time `pointer_button` wrapper.
 pub fn pointer_button_with_time(state: &mut State, button: u32, pressed: bool, time: u32) {
-    pointer_button_event(state, button, pressed, time, false);
+    let allow_alt_grab = state.input_config().alt_drag;
+    pointer_button_event(state, button, pressed, time, allow_alt_grab);
 }
 
 /// Shared pointer-button path, optionally allowing the nested backend's

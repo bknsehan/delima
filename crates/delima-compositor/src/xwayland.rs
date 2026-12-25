@@ -205,6 +205,7 @@ impl XwmHandler for State {
     }
 
     fn map_window_notify(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.sync_x11_window_shape(&window);
         if let Some(id) = self.window_id_for_x11(x11_id(&window)) {
             if !self.sync_x11_fullscreen(&window, false) {
                 self.configure_window(id);
@@ -219,6 +220,7 @@ impl XwmHandler for State {
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let id = x11_id(&window);
+        self.forget_x11_window_shape(id);
         self.pending_x11_fullscreen.remove(&id);
         self.pending_x11_maximized.remove(&id);
         if let Some(&window_id) = self.x11_to_window.get(&id) {
@@ -232,6 +234,7 @@ impl XwmHandler for State {
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let id = x11_id(&window);
+        self.forget_x11_window_shape(id);
         self.pending_x11_fullscreen.remove(&id);
         self.pending_x11_maximized.remove(&id);
         if let Some(window_id) = self.x11_to_window.remove(&id) {

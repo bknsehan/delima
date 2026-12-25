@@ -35,7 +35,7 @@ pub const MAX_REPEAT_RATE: u32 = 200;
 pub const COMPOSE_KEYS: [&str; 7] = ["none", "ralt", "caps", "menu", "lwin", "rwin", "scroll"];
 
 /// The keys this module owns inside `input.conf`.
-const KNOWN_KEYS: [&str; 11] = [
+const KNOWN_KEYS: [&str; 12] = [
     "layouts",
     "variants",
     "compose_key",
@@ -47,6 +47,7 @@ const KNOWN_KEYS: [&str; 11] = [
     "natural_scroll",
     "tap_to_click",
     "tablet_left_handed",
+    "alt_drag",
 ];
 
 /// One keyboard and pointing-device configuration.
@@ -77,6 +78,8 @@ pub struct InputConfig {
     pub tap_to_click: bool,
     /// Tablet left-handed mode.
     pub tablet_left_handed: bool,
+    /// Hold `Alt` and drag anywhere on a window to move/resize it.
+    pub alt_drag: bool,
 }
 
 impl Default for InputConfig {
@@ -93,6 +96,7 @@ impl Default for InputConfig {
             natural_scroll: false,
             tap_to_click: true,
             tablet_left_handed: false,
+            alt_drag: false,
         }
     }
 }
@@ -299,6 +303,9 @@ impl InputConfigFile {
                 "tablet_left_handed" => {
                     config.tablet_left_handed = parse_bool(value).unwrap_or(false);
                 }
+                "alt_drag" => {
+                    config.alt_drag = parse_bool(value).unwrap_or(false);
+                }
                 _ => {}
             }
         }
@@ -329,6 +336,7 @@ impl InputConfigFile {
                 "tablet_left_handed",
                 u8::from(config.tablet_left_handed).to_string(),
             ),
+            ("alt_drag", u8::from(config.alt_drag).to_string()),
         ];
         for (key, value) in fields {
             let replacement = format!("{key} = {value}");
@@ -692,6 +700,7 @@ vendor_note = keep me
             natural_scroll: false,
             tap_to_click: true,
             tablet_left_handed: false,
+            alt_drag: false,
         });
         let text = file.serialize();
         assert!(text.contains("# a comment the compositor must never drop"));
@@ -743,6 +752,7 @@ vendor_note = keep me
             natural_scroll: true,
             tap_to_click: true,
             tablet_left_handed: true,
+            alt_drag: false,
         };
         InputConfigFile::save_config(&path, &config).expect("save");
         let reread = InputConfigFile::load(&path).config();
@@ -770,6 +780,7 @@ vendor_note = keep me
             natural_scroll: false,
             tap_to_click: false,
             tablet_left_handed: true,
+            alt_drag: true,
         };
         let mut file = InputConfigFile::default();
         file.upsert(&config);

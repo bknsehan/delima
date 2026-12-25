@@ -234,7 +234,7 @@ fn cursor_plane_signature(
             hotspot: bitmap.hotspot,
         });
     }
-    match state.cursor_status() {
+    match state.render_cursor_status().as_ref() {
         CursorImageStatus::Hidden => None,
         CursorImageStatus::Named(icon) => {
             let bitmap = cache.bitmap(*icon, scale);
@@ -2422,7 +2422,7 @@ impl Kms {
                         cursor_plane_signature(state, &mut self.cursor_cache, output_scale);
                     let cursors = cursor_elements(
                         &mut self.renderer,
-                        state.cursor_status(),
+                        state.render_cursor_status().as_ref(),
                         local,
                         output_scale,
                         &mut self.cursor_cache,

@@ -1000,7 +1000,7 @@ fn window_ui_elements_inner_impl(
         mapping.is_some() || (scale - 1.0).abs() >= 1e-9 || (alpha - 1.0).abs() >= 1e-6;
     let location = window.location - origin;
     let appearance = state.appearance();
-    let params = crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
+    let mut params = crate::window_shape::frame_params(crate::window_shape::FrameRequest::managed(
         appearance.window_shape,
         appearance.window_border,
         output_scale,
@@ -1008,6 +1008,15 @@ fn window_ui_elements_inner_impl(
         window.snapped,
         window.override_redirect,
     ));
+    if !window.fullscreen
+        && !window.snapped
+        && !window.override_redirect
+        && let Some(id) = window.id
+        && let Some(shape_radius) = state.x11_shape_corner_radius(id)
+    {
+        params.clip = true;
+        params.radius_px = params.radius_px.max((f64::from(shape_radius) * output_scale) as f32);
+    }
     let clip_program = frame_cache
         .as_ref()
         .and_then(|cache| cache.clip_program.clone());

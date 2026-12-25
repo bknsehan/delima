@@ -46,6 +46,8 @@ const KEY_BTN_NORTH: u16 = KeyCode::BTN_NORTH.code();
 const KEY_BTN_WEST: u16 = KeyCode::BTN_WEST.code();
 const KEY_BTN_TL: u16 = KeyCode::BTN_TL.code();
 const KEY_BTN_TR: u16 = KeyCode::BTN_TR.code();
+const KEY_BTN_TL2: u16 = KeyCode::BTN_TL2.code();
+const KEY_BTN_TR2: u16 = KeyCode::BTN_TR2.code();
 const KEY_BTN_START: u16 = KeyCode::BTN_START.code();
 const KEY_BTN_SELECT: u16 = KeyCode::BTN_SELECT.code();
 const KEY_BTN_DPAD_UP: u16 = KeyCode::BTN_DPAD_UP.code();
@@ -230,6 +232,8 @@ fn key_button(code: u16) -> Option<PadButton> {
         KEY_BTN_WEST => Some(PadButton::West),
         KEY_BTN_TL => Some(PadButton::LB),
         KEY_BTN_TR => Some(PadButton::RB),
+        KEY_BTN_TL2 => Some(PadButton::LT),
+        KEY_BTN_TR2 => Some(PadButton::RT),
         KEY_BTN_START => Some(PadButton::Start),
         KEY_BTN_SELECT => Some(PadButton::Select),
         KEY_BTN_DPAD_UP => Some(PadButton::DPadUp),
@@ -280,11 +284,35 @@ fn apply_abs_event(caps: &AxisCaps, sample: &mut PadSample, code: u16, value: i3
         AXIS_Y => set_axis(&mut sample.left.1, normalize_stick(range, value)),
         AXIS_RX => set_axis(&mut sample.right.0, normalize_stick(range, value)),
         AXIS_RY => set_axis(&mut sample.right.1, normalize_stick(range, value)),
-        AXIS_Z | AXIS_BRAKE => {
+        AXIS_Z => {
+            if caps.range(AXIS_X).is_some()
+                && caps.range(AXIS_Y).is_some()
+                && caps.range(AXIS_RX).is_none()
+                && caps.range(AXIS_BRAKE).is_some()
+            {
+                set_axis(&mut sample.right.0, normalize_stick(range, value))
+            } else {
+                let pressed = normalize_trigger(range, value) > TRIGGER_THRESHOLD;
+                set_button_bit(sample, PadButton::LT, pressed)
+            }
+        }
+        AXIS_BRAKE => {
             let pressed = normalize_trigger(range, value) > TRIGGER_THRESHOLD;
             set_button_bit(sample, PadButton::LT, pressed)
         }
-        AXIS_RZ | AXIS_GAS => {
+        AXIS_RZ => {
+            if caps.range(AXIS_X).is_some()
+                && caps.range(AXIS_Y).is_some()
+                && caps.range(AXIS_RY).is_none()
+                && caps.range(AXIS_GAS).is_some()
+            {
+                set_axis(&mut sample.right.1, normalize_stick(range, value))
+            } else {
+                let pressed = normalize_trigger(range, value) > TRIGGER_THRESHOLD;
+                set_button_bit(sample, PadButton::RT, pressed)
+            }
+        }
+        AXIS_GAS => {
             let pressed = normalize_trigger(range, value) > TRIGGER_THRESHOLD;
             set_button_bit(sample, PadButton::RT, pressed)
         }
@@ -434,6 +462,40 @@ impl GamepadDevices {
             self.pads.remove(&path);
         }
         outputs
+    }
+
+    /// Advances time-based gamepad state (chord hold, armed timeout, and
+    /// continuous control-mode stick/repeat output) without waiting for new
+    /// evdev events.
+    pub fn tick(&mut self, now: Duration, suspend: bool, config: &GamepadConfig) -> Vec<PadOutput> {
+        let mut outputs = Vec::new();
+        for pad in self.pads.values_mut() {
+            let active = pad.state.chord_pending()
+                || pad.state.mode() == crate::gamepad::ControlMode::Armed
+                || pad.state.mode() == crate::gamepad::ControlMode::Control;
+            if active {
+                outputs.push(step(&mut pad.state, pad.sample, now, suspend, config));
+            }
+        }
+        outputs
+    }
+
+    /// Suggested calloop tick interval while any pad needs time-based updates,
+    /// or `None` when every pad is idle.
+    #[must_use]
+    pub fn next_tick_interval(&self) -> Option<Duration> {
+        let mut waiting = false;
+        for pad in self.pads.values() {
+            match pad.state.mode() {
+                crate::gamepad::ControlMode::Control => {
+                    return Some(Duration::from_millis(16));
+                }
+                crate::gamepad::ControlMode::Armed => waiting = true,
+                crate::gamepad::ControlMode::Normal if pad.state.chord_pending() => waiting = true,
+                crate::gamepad::ControlMode::Normal => {}
+            }
+        }
+        waiting.then_some(Duration::from_millis(50))
     }
 
     /// Number of open gamepads.
@@ -943,5 +1005,89 @@ mod tests {
         let outputs = devices.poll(Duration::ZERO, false, &GamepadConfig::default());
         assert!(outputs.is_empty());
         assert_eq!(devices.device_count(), 0);
+    }
+
+    #[test]
+    fn digital_triggers_map_to_lt_and_rt() {
+        let caps = AxisCaps::new();
+        let mut sample = PadSample::default();
+        assert!(apply_event(&caps, &mut sample, EVENT_TYPE_KEY, KEY_BTN_TL2, 1));
+        assert!(apply_event(&caps, &mut sample, EVENT_TYPE_KEY, KEY_BTN_TR2, 1));
+        assert_ne!(sample.buttons & PadButton::LT.bit(), 0);
+        assert_ne!(sample.buttons & PadButton::RT.bit(), 0);
+        assert!(apply_event(&caps, &mut sample, EVENT_TYPE_KEY, KEY_BTN_TL2, 0));
+        assert_eq!(sample.buttons & PadButton::LT.bit(), 0);
+    }
+
+    #[test]
+    fn abs_z_rz_map_to_right_stick_when_brake_gas_present_without_rx_ry() {
+        let caps = caps(&[
+            (AXIS_X, 0, 255),
+            (AXIS_Y, 0, 255),
+            (AXIS_Z, 0, 255),
+            (AXIS_RZ, 0, 255),
+            (AXIS_BRAKE, 0, 255),
+            (AXIS_GAS, 0, 255),
+        ]);
+        let mut sample = PadSample::default();
+        assert!(apply_event(
+            &caps,
+            &mut sample,
+            EVENT_TYPE_ABSOLUTE,
+            AXIS_Z,
+            255
+        ));
+        assert!(apply_event(
+            &caps,
+            &mut sample,
+            EVENT_TYPE_ABSOLUTE,
+            AXIS_RZ,
+            0
+        ));
+        assert_approx(sample.right.0, 1.0, "right stick x");
+        assert_approx(sample.right.1, -1.0, "right stick y");
+        assert_eq!(
+            sample.buttons & (PadButton::LT.bit() | PadButton::RT.bit()),
+            0
+        );
+        assert!(apply_event(
+            &caps,
+            &mut sample,
+            EVENT_TYPE_ABSOLUTE,
+            AXIS_BRAKE,
+            255
+        ));
+        assert!(apply_event(
+            &caps,
+            &mut sample,
+            EVENT_TYPE_ABSOLUTE,
+            AXIS_GAS,
+            255
+        ));
+        assert_ne!(sample.buttons & PadButton::LT.bit(), 0);
+        assert_ne!(sample.buttons & PadButton::RT.bit(), 0);
+    }
+
+    #[test]
+    fn chord_hold_sets_pending_and_fires_on_tick_without_new_events() {
+        let mut state = GamepadState::new();
+        let config = GamepadConfig::default();
+        let sample = PadSample {
+            buttons: PadButton::CHORD_MASK,
+            ..PadSample::default()
+        };
+        let first = step(&mut state, sample, Duration::ZERO, false, &config);
+        assert!(state.chord_pending());
+        assert_eq!(first.prompt, None);
+        let armed = step(
+            &mut state,
+            sample,
+            crate::gamepad::CHORD_HOLD,
+            false,
+            &config,
+        );
+        assert!(!state.chord_pending());
+        assert_eq!(armed.mode, crate::gamepad::ControlMode::Armed);
+        assert_eq!(armed.prompt, Some(crate::gamepad::Prompt::PressStartToActivate));
     }
 }

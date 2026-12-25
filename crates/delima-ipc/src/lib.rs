@@ -207,6 +207,8 @@ pub struct InputConfigRecord {
     pub tap_to_click: bool,
     /// Tablet left-handed (button-swapped) mode.
     pub tablet_left_handed: bool,
+    /// Hold `Alt` and drag anywhere on a window to move (left) or resize (right).
+    pub alt_drag: bool,
 }
 
 /// What the running backend and its hardware can do.
@@ -1290,7 +1292,7 @@ impl Command {
 /// empty layouts list or a variant list of empty entries still round-trips.
 fn encode_input_config(record: &InputConfigRecord) -> String {
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {}",
         encode_field(&record.layouts),
         encode_field(&record.variants),
         record.active_layout,
@@ -1302,6 +1304,7 @@ fn encode_input_config(record: &InputConfigRecord) -> String {
         u8::from(record.natural_scroll),
         u8::from(record.tap_to_click),
         u8::from(record.tablet_left_handed),
+        u8::from(record.alt_drag),
     )
 }
 
@@ -1322,7 +1325,7 @@ fn sanitize_speed(speed: f64) -> f64 {
 /// Split by the fixed field count instead of whitespace tokens: an empty
 /// layouts or variants field is legal and must not shift the remaining fields.
 fn decode_input_config(line: &str, head: &str) -> Option<InputConfigRecord> {
-    let mut fields = line.strip_prefix(head)?.strip_prefix(' ')?.splitn(11, ' ');
+    let mut fields = line.strip_prefix(head)?.strip_prefix(' ')?.splitn(12, ' ');
     let layouts = decode_field(fields.next()?);
     let variants = decode_field(fields.next()?);
     let active_layout = fields.next()?.parse().ok()?;
@@ -1334,6 +1337,7 @@ fn decode_input_config(line: &str, head: &str) -> Option<InputConfigRecord> {
     let natural_scroll = matches!(fields.next()?, "1" | "true" | "on");
     let tap_to_click = matches!(fields.next()?, "1" | "true" | "on");
     let tablet_left_handed = matches!(fields.next().unwrap_or("0"), "1" | "true" | "on");
+    let alt_drag = matches!(fields.next().unwrap_or("0"), "1" | "true" | "on");
     Some(InputConfigRecord {
         layouts,
         variants,
@@ -1346,6 +1350,7 @@ fn decode_input_config(line: &str, head: &str) -> Option<InputConfigRecord> {
         natural_scroll,
         tap_to_click,
         tablet_left_handed,
+        alt_drag,
     })
 }
 
@@ -1957,6 +1962,7 @@ mod tests {
             natural_scroll: true,
             tap_to_click: false,
             tablet_left_handed: true,
+            alt_drag: true,
         }
     }
 

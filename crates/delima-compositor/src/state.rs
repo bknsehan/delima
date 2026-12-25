@@ -816,6 +816,27 @@ fn launch_ids_match(left: &str, right: &str) -> bool {
 /// The launch carries both the desktop id and the human name; either may
 /// identify the window (`delima-capture` vs `io.delima.DelimaCapture`, or
 /// `Name=Terminal` vs `dev.delima.Terminal`).
+fn normalize_launch_token(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether a window title matches a pending launch name after ignoring case,
+/// spaces, underscores and punctuation (e.g. `"Silver Palace"` vs
+/// `"SilverPalace_1"` under Proton/Wine).
+fn launch_title_matches(launch_name: &str, window_title: &str) -> bool {
+    let want = normalize_launch_token(launch_name);
+    let got = normalize_launch_token(window_title);
+    if want.is_empty() || got.is_empty() {
+        return false;
+    }
+    want == got
+        || (want.len() >= 4 && got.starts_with(&want))
+        || (got.len() >= 4 && want.starts_with(&got))
+}
+
 fn launch_entry_matches_app(launch: &LaunchEntry, app_id: &str) -> bool {
     launch_ids_match(&launch.app_id, app_id) || launch_ids_match(&launch.name, app_id)
 }
@@ -1187,6 +1208,7 @@ pub struct State {
     gamepad_starvation_hint: bool,
     /// Calloop timer waiting for the starvation deadline.
     gamepad_starvation_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    gamepad_tick_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Event-loop handle, so a selection capture can register its pipe.
     ///
     /// `SelectionHandler::new_selection` runs inside client dispatch, where no
@@ -1403,6 +1425,9 @@ pub struct State {
     pub(crate) xwm: Option<X11Wm>,
     /// XWayland display number (`DISPLAY=:N`), once ready.
     pub(crate) xwayland_display: Option<u32>,
+    /// X11 input focus mirrored into XWayland (needed for Wine/Proton/CEF
+    /// windows that use `WM_HINTS.input=False` + `WM_TAKE_FOCUS`).
+    xfocus: Option<crate::xfocus::XFocus>,
     /// Private X11 connection watching `_NET_WM_STATE_SKIP_TASKBAR`.
     x11_taskbar: Option<crate::x11_taskbar::X11TaskbarWatcher>,
     /// X11 window id -> compositor window id.
@@ -1689,6 +1714,7 @@ impl State {
             gamepad_last_event: None,
             gamepad_starvation_hint: false,
             gamepad_starvation_timer: None,
+            gamepad_tick_timer: None,
             loop_handle: None,
             ipc_wakeups: HashMap::new(),
             clipboard_capture: crate::clipboard::ClipboardCapture::default(),
@@ -1785,6 +1811,7 @@ impl State {
             xwayland_keyboard_grab_serial: None,
             xwm: None,
             xwayland_display: None,
+            xfocus: None,
             x11_taskbar: None,
             x11_to_window: HashMap::new(),
             pending_x11_fullscreen: HashSet::new(),
@@ -1997,6 +2024,7 @@ impl State {
             });
         let topmost = self.is_topmost_shown(id);
         if already_focused && topmost {
+            self.revalidate_x11_input_focus();
             return;
         }
         // Raising through `z_order` (not `Space::raise_element`) keeps
@@ -2007,6 +2035,7 @@ impl State {
             self.sync_space_to_camera();
         }
         if already_focused {
+            self.revalidate_x11_input_focus();
             return;
         }
         self.focused = Some(id);
@@ -2044,6 +2073,7 @@ impl State {
         // input method has to follow it exactly like a window.
         self.sync_text_input_focus(Some(surface.clone()));
         self.keyboard_focus = Some(surface.clone());
+        self.sync_x11_input_focus();
         self.revalidate_keymapper();
     }
 
@@ -2320,7 +2350,7 @@ impl State {
             (local_x, entry.world_y, size.0.max(1), size.1.max(1))
         };
         managed.set_activated(activated);
-        managed.set_maximized(snap == SnapState::Maximized);
+        managed.set_maximized(!fullscreen && snap == SnapState::Maximized);
         managed.set_fullscreen(fullscreen);
         managed.set_suspended(minimized);
         managed.configure_rect(Rect::new(local_x, world_y, width, height));
@@ -2702,13 +2732,24 @@ impl State {
             self.release_xwayland_keyboard_grab();
         }
         // EWMH focus follows keyboard focus for XWayland surfaces.
-        if let Some(previous) = self.keyboard_focus.clone()
-            && let Some(previous_id) = self.window_id_for_surface(&previous)
+        let previous_id = self
+            .keyboard_focus
+            .as_ref()
+            .and_then(|previous| self.window_id_for_surface(previous));
+        if let Some(previous_id) = previous_id
             && Some(previous_id) != self.focused
             && let Some(entry) = self.windows.get(&previous_id)
             && let Some(x11) = entry.managed.x11()
         {
             let _ = x11.set_activated(false);
+        }
+        if previous_id != self.focused {
+            let target_is_waydroid = surface
+                .as_ref()
+                .is_some_and(|s| self.surface_belongs_to_waydroid(s));
+            if !target_is_waydroid {
+                self.reset_hidden_client_cursor_if_needed();
+            }
         }
         if let Some(id) = self.focused
             && let Some(entry) = self.windows.get(&id)
@@ -2745,6 +2786,7 @@ impl State {
         // empty.
         self.sync_data_device_focus(surface.as_ref());
         self.keyboard_focus = surface;
+        self.sync_x11_input_focus();
         self.sync_toplevel_activation();
         self.revalidate_keymapper();
     }
@@ -3010,6 +3052,7 @@ impl State {
             natural_scroll: config.natural_scroll,
             tap_to_click: config.tap_to_click,
             tablet_left_handed: config.tablet_left_handed,
+            alt_drag: config.alt_drag,
         }
     }
 
@@ -3031,6 +3074,7 @@ impl State {
             natural_scroll: record.natural_scroll,
             tap_to_click: record.tap_to_click,
             tablet_left_handed: record.tablet_left_handed,
+            alt_drag: record.alt_drag,
         }
     }
 
@@ -4103,6 +4147,29 @@ impl State {
         &self.cursor_status
     }
 
+    /// Cursor image to draw on bare metal, substituting the default arrow when
+    /// XWayland's 1x1 transparent fallback cursor leaks onto a non-fullscreen
+    /// window (such as Steam after Alt-Tabbing out of a game).
+    #[must_use]
+    pub fn render_cursor_status(&self) -> std::borrow::Cow<'_, CursorImageStatus> {
+        if let CursorImageStatus::Surface(surface) = &self.cursor_status {
+            let focused_fullscreen = self
+                .focused
+                .is_some_and(|id| self.window_is_fullscreen(id));
+            if !focused_fullscreen {
+                let is_tiny = smithay::backend::renderer::utils::with_renderer_surface_state(
+                    surface,
+                    |state| state.buffer_size() == Some(Size::from((1, 1))),
+                )
+                .unwrap_or(false);
+                if is_tiny {
+                    return std::borrow::Cow::Owned(CursorImageStatus::Named(CursorIcon::Default));
+                }
+            }
+        }
+        std::borrow::Cow::Borrowed(&self.cursor_status)
+    }
+
     /// Recomputes the effective cursor status after a client status or
     /// compositor override changed.
     fn refresh_effective_cursor(&mut self) -> bool {
@@ -4793,7 +4860,7 @@ impl State {
                 && id >= launch.first_window
                 && (launch_entry_matches_app(launch, &entry.app_id)
                     || (!entry.title.is_empty()
-                        && (entry.title.eq_ignore_ascii_case(&launch.name)
+                        && (launch_title_matches(&launch.name, &entry.title)
                             || entry.title.eq_ignore_ascii_case(&launch.app_id))))
         }) else {
             return;
@@ -6422,10 +6489,26 @@ impl State {
         x11: &X11Surface,
         geometry: Rectangle<i32, Logical>,
     ) -> bool {
+        // Smithay's `X11Surface::is_decorated()` is true when
+        // `_MOTIF_WM_HINTS` sets `decorations = 0` (borderless/CSD). Absent
+        // Motif hints return `false` (same as explicitly decorated windows),
+        // so treat `is_decorated()` as borderless — and normalize a stale
+        // non-zero origin (e.g. after a transient `1x1` resize) when an
+        // explicit borderless window asks for the full output size.
+        let output = self.fullscreen_rect();
+        let client_borderless = x11.is_decorated();
+        let normalized_geometry = if client_borderless
+            && geometry.size.w >= output.width
+            && geometry.size.h >= output.height
+        {
+            Rectangle::new(Point::from((0, 0)), geometry.size)
+        } else {
+            geometry
+        };
         x11_borderless_fullscreen(
-            x11.is_decorated(),
-            geometry,
-            self.fullscreen_rect(),
+            false,
+            normalized_geometry,
+            output,
             x11.window_type(),
             x11.is_transient_for().is_some(),
             x11.is_popup(),
@@ -6693,15 +6776,25 @@ impl State {
         let max_y = (self.work_area.bottom() - size.1).max(min_y);
         local_x = local_x.clamp(self.work_area.x, max_x);
         world_y = world_y.clamp(min_y, max_y);
+        let is_resize = width.is_some() || height.is_some();
         if let Some(entry) = self.windows.get_mut(&id) {
             entry.world_x = crate::workspaces::normalize_x(ws_origin + f64::from(local_x), strip_w);
             entry.world_y = world_y;
-            // An explicit client ConfigureRequest supersedes an in-flight
-            // unmaximize target with its own geometry.
-            entry.pending_restore_size = Some(size);
-            entry.restore_size = Some(size);
+            if is_resize {
+                // An explicit client ConfigureRequest resize supersedes an
+                // in-flight unmaximize target with its own geometry.
+                entry.pending_restore_size = Some(size);
+                entry.restore_size = Some(size);
+            }
         }
-        self.configure_window(id);
+        if is_resize {
+            self.configure_window(id);
+        } else {
+            let _ = x11.configure(Some(Rectangle::new(
+                Point::from((local_x, world_y)),
+                Size::from((size.0.max(1), size.1.max(1))),
+            )));
+        }
         self.sync_space_to_camera();
     }
 
@@ -6965,13 +7058,123 @@ impl State {
         }
     }
 
+    /// Mirrors DELIMA's keyboard focus into XWayland so `WM_TAKE_FOCUS` and
+    /// passive X11 clients (Wine/Proton/Rockstar/Steam) receive keys.
+    pub(crate) fn sync_x11_input_focus(&mut self) {
+        let Some((window, policy, owned_popups, owned_pids)) = self.x11_focus_target() else {
+            return;
+        };
+        let Some(xfocus) = self.xfocus.as_mut() else {
+            return;
+        };
+        xfocus.apply(window, policy, &owned_popups, &owned_pids);
+    }
+
+    /// Re-checks XWayland's actual input focus against DELIMA's target when
+    /// clicking an already-focused window.
+    pub(crate) fn revalidate_x11_input_focus(&mut self) {
+        let Some((window, policy, owned_popups, owned_pids)) = self.x11_focus_target() else {
+            return;
+        };
+        let Some(xfocus) = self.xfocus.as_mut() else {
+            return;
+        };
+        xfocus.revalidate(window, policy, &owned_popups, &owned_pids);
+    }
+
+    fn x11_focus_target(
+        &self,
+    ) -> Option<(Option<u32>, crate::xfocus::XFocusPolicy, Vec<u32>, Vec<u32>)> {
+        if self.xfocus.is_none() {
+            return None;
+        }
+        let target = self.keyboard_focus.as_ref().and_then(|focused| {
+            let id = self.window_id_for_surface(focused)?;
+            let entry = self.windows.get(&id)?;
+            if self.focused != Some(id) || self.session_lock.active {
+                return None;
+            }
+            let x11 = entry.managed.x11()?;
+            let policy = crate::xfocus::XFocusPolicy::from_input_hint(
+                x11.hints().and_then(|hints| hints.input),
+            );
+            let mut owned_pids = Vec::new();
+            if let Some(pid) = x11.pid() {
+                owned_pids.push(pid);
+            }
+            let owned_xids: Vec<u32> = self
+                .override_redirect_windows
+                .values()
+                .filter(|or| or.surface.pid().is_some_and(|p| owned_pids.contains(&p)))
+                .map(|or| or.surface.window_id())
+                .collect();
+            Some((x11.window_id(), policy, owned_xids, owned_pids))
+        });
+        Some(match target {
+            Some((window, policy, xids, pids)) => (Some(window), policy, xids, pids),
+            None => (
+                None,
+                crate::xfocus::XFocusPolicy::Passive,
+                Vec::new(),
+                Vec::new(),
+            ),
+        })
+    }
+
+    /// Propagates a mapped X11 window's `SHAPE` bounding mask onto Smithay's
+    /// opaque reparent frame window so rounded ARGB windows do not show white
+    /// corner triangles.
+    pub(crate) fn sync_x11_window_shape(&mut self, window: &X11Surface) {
+        let Some(frame) = window.mapped_window_id() else {
+            return;
+        };
+        if let Some(xfocus) = self.xfocus.as_mut() {
+            xfocus.sync_window_shape(window.window_id(), frame);
+        }
+    }
+
+    /// Drops `SHAPE` tracking for an unmapped or destroyed X11 window.
+    pub(crate) fn forget_x11_window_shape(&mut self, x11_id: u32) {
+        if let Some(xfocus) = self.xfocus.as_mut() {
+            xfocus.forget_window_shape(x11_id);
+        }
+    }
+
+    /// Rounded corner radius reported by an X11 window's `SHAPE` bounding mask.
+    #[must_use]
+    pub fn x11_shape_corner_radius(&self, id: usize) -> Option<f32> {
+        let x11_id = self.windows.get(&id)?.managed.x11_window_id()?;
+        self.xfocus.as_ref()?.shape_corner_radius(x11_id)
+    }
+
     /// Installs the X11 window manager and publishes `DISPLAY`.
     pub(crate) fn install_xwm(&mut self, wm: X11Wm, display: u32) {
         self.xwm = Some(wm);
         self.xwayland_display = Some(display);
+        let xfocus = crate::xfocus::XFocus::connect(display);
+        if let (Some(xfocus), Some(handle)) = (xfocus.as_ref(), self.loop_handle.clone())
+            && let Some(fd) = xfocus.event_fd()
+            && let Err(error) = handle.insert_source(
+                smithay::reexports::calloop::generic::Generic::new(
+                    fd,
+                    smithay::reexports::calloop::Interest::READ,
+                    smithay::reexports::calloop::Mode::Level,
+                ),
+                |_, _, state: &mut State| {
+                    if let Some(xfocus) = state.xfocus.as_mut() {
+                        xfocus.service_events();
+                    }
+                    Ok(smithay::reexports::calloop::PostAction::Continue)
+                },
+            )
+        {
+            warn!(%error, "xfocus: cannot register X11 watcher");
+        }
+        self.xfocus = xfocus;
         crate::process::set_x11_display(Some(display));
         self.install_x11_taskbar_watcher(display);
         self.sync_xwayland_outputs();
+        self.sync_x11_input_focus();
     }
 
     /// Connects the private X11 watcher and registers its readiness source.
@@ -10111,6 +10314,7 @@ impl State {
                 self.raise_in_z_order(root);
                 self.sync_space_to_camera();
             }
+            self.sync_pointer_focus();
         }
         self.broadcast(&crate::ipc::Command::AltTabCommit);
     }
@@ -13858,6 +14062,7 @@ impl SeatHandler for State {
                 .cloned();
             self.sync_data_device_focus(None);
             self.sync_text_input_focus(None);
+            self.sync_x11_input_focus();
             return;
         }
         self.keyboard_focus = focused.cloned();
@@ -13866,6 +14071,7 @@ impl SeatHandler for State {
         // only when a new non-`None` focus is installed; focus loss still
         // syncs explicitly from `apply_focus`.
         self.sync_data_device_focus(focused);
+        self.sync_x11_input_focus();
         self.revalidate_keymapper();
     }
 
@@ -14307,6 +14513,7 @@ impl State {
         }
         self.sync_gamepad_registrations(Some(fd));
         self.schedule_gamepad_starvation_timer();
+        self.schedule_gamepad_tick_timer();
         if self.gamepads.fds().contains(&fd) {
             smithay::reexports::calloop::PostAction::Continue
         } else {
@@ -14390,6 +14597,37 @@ impl State {
         );
         if let Ok(token) = inserted {
             self.gamepad_starvation_timer = Some(token);
+        }
+    }
+
+    /// Arms or removes the periodic timer needed for chord holds, armed
+    /// timeouts, and continuous control-mode stick/repeat output.
+    fn schedule_gamepad_tick_timer(&mut self) {
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        if let Some(token) = self.gamepad_tick_timer.take() {
+            handle.remove(token);
+        }
+        let Some(interval) = self.gamepads.next_tick_interval() else {
+            return;
+        };
+        let inserted = handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(interval),
+            |_, _, state: &mut State| {
+                state.gamepad_tick_timer = None;
+                let now = state.gamepad_now();
+                let suspend = state.fullscreen_active();
+                let outputs = state.gamepads.tick(now, suspend, &state.gamepad_config);
+                for output in outputs {
+                    state.apply_gamepad_output(output);
+                }
+                state.schedule_gamepad_tick_timer();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if let Ok(token) = inserted {
+            self.gamepad_tick_timer = Some(token);
         }
     }
 
@@ -20472,6 +20710,7 @@ mod tests {
             natural_scroll: config.natural_scroll,
             tap_to_click: config.tap_to_click,
             tablet_left_handed: config.tablet_left_handed,
+            alt_drag: config.alt_drag,
         };
         // The wire form itself must survive the round trip.
         let encoded = crate::ipc::Command::ApplyInputConfig(record.clone()).encode();
@@ -21152,6 +21391,30 @@ mod tests {
             &CursorImageStatus::Named(CursorIcon::Text)
         );
         assert_eq!(state.desired_cursor(), Some(CursorIcon::Text));
+    }
+
+    /// Switching focus to another non-Waydroid window must restore a cursor
+    /// hidden by the previously focused client (e.g. Alt-Tabbing from a game
+    /// to Steam).
+    #[test]
+    fn switching_focus_resets_hidden_client_cursor() {
+        let mut session = harness::Session::spawn(2);
+        let first = session.ids[0];
+        let second = session.ids[1];
+        let state = &mut session.state;
+        state.focus_window(first);
+        state.update_cursor_image_status(CursorImageStatus::Hidden);
+        assert_eq!(state.cursor_status(), &CursorImageStatus::Hidden);
+        state.focus_window(second);
+        assert_eq!(
+            state.cursor_status(),
+            &CursorImageStatus::Named(CursorIcon::Default),
+            "focusing another window must restore a visible default cursor"
+        );
+        assert_eq!(
+            state.client_cursor_status,
+            CursorImageStatus::default_named()
+        );
     }
 
     /// Entering session lock resets a desktop client's hidden cursor so the
@@ -24232,6 +24495,14 @@ mod tests {
         // Only an intrinsic size larger than the work area is clamped.
         let oversized = centered_x11_initial_rect(Rect::new(0, 0, 1280, 720), (2000, 1000), false);
         assert_eq!(oversized, Rect::new(0, 0, 1280, 720));
+    }
+
+    #[test]
+    fn launch_title_matches_proton_normalized_titles() {
+        assert!(launch_title_matches("Silver Palace", "SilverPalace_1"));
+        assert!(launch_title_matches("Genshin Impact", "GenshinImpact"));
+        assert!(!launch_title_matches("Silver Palace", "Steam"));
+        assert!(!launch_title_matches("App", "Application"));
     }
 
     #[test]
@@ -27336,8 +27607,8 @@ mod tests {
             keyboard
                 .pressed_keys()
                 .iter()
-                .any(|key| key.raw() == crate::gamepad::KEY_UP),
-            "an injected press must remain held"
+                .any(|key| key.raw() == crate::gamepad::KEY_UP + 8),
+            "an injected press must remain held as XKB keycode (evdev + 8)"
         );
         state.apply_gamepad_output(crate::gamepad::PadOutput {
             key_events: vec![(crate::gamepad::KEY_UP, false)],
@@ -27348,7 +27619,7 @@ mod tests {
             keyboard
                 .pressed_keys()
                 .iter()
-                .all(|key| key.raw() != crate::gamepad::KEY_UP),
+                .all(|key| key.raw() != crate::gamepad::KEY_UP + 8),
             "the explicit release must release the key"
         );
     }
@@ -27542,7 +27813,7 @@ mod tests {
             if state
                 .seat()
                 .get_keyboard()
-                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 30))
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 38))
             {
                 break;
             }
@@ -27552,8 +27823,8 @@ mod tests {
             state
                 .seat()
                 .get_keyboard()
-                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 30)),
-            "InjectKey press must leave keycode 30 pressed"
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().any(|key| key.raw() == 38)),
+            "InjectKey press for evdev 30 ('a') must leave XKB keycode 38 pressed"
         );
 
         shell.send(&crate::ipc::Command::InjectKey {
@@ -27565,7 +27836,7 @@ mod tests {
             if state
                 .seat()
                 .get_keyboard()
-                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 30))
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 38))
             {
                 break;
             }
@@ -27575,8 +27846,8 @@ mod tests {
             state
                 .seat()
                 .get_keyboard()
-                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 30)),
-            "InjectKey release must clear keycode 30"
+                .is_some_and(|keyboard| keyboard.pressed_keys().iter().all(|key| key.raw() != 38)),
+            "InjectKey release must clear XKB keycode 38"
         );
     }
 

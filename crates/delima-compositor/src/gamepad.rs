@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Time the four-button activation/exit chord must be held.
-pub const CHORD_HOLD: Duration = Duration::from_millis(3000);
+pub const CHORD_HOLD: Duration = Duration::from_millis(1500);
 /// Time [`ControlMode::Armed`] waits for Start before returning to normal.
 pub const ARMED_TIMEOUT: Duration = Duration::from_millis(5000);
 
@@ -690,6 +690,12 @@ impl GamepadState {
         self.mode
     }
 
+    /// Whether the activation/exit chord is currently held and awaiting `CHORD_HOLD`.
+    #[must_use]
+    pub const fn chord_pending(&self) -> bool {
+        self.chord_start.is_some() && !self.chord_latched
+    }
+
     fn enter_control(&mut self) {
         self.pointer_remainder = (0.0, 0.0);
         self.actions = [ActionState::default(); ACTION_COUNT];
@@ -1017,7 +1023,7 @@ mod tests {
     fn armed_state(config: &GamepadConfig) -> GamepadState {
         let mut state = GamepadState::default();
         let _ = step_ms(&mut state, sample(CHORD), 0, false, config);
-        let out = step_ms(&mut state, sample(CHORD), 3000, false, config);
+        let out = step(&mut state, sample(CHORD), CHORD_HOLD, false, config);
         assert_eq!(out.mode, ControlMode::Armed);
         assert_eq!(out.prompt, Some(Prompt::PressStartToActivate));
         state
@@ -1025,15 +1031,16 @@ mod tests {
 
     fn control_state(config: &GamepadConfig) -> GamepadState {
         let mut state = armed_state(config);
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
         let out = step_ms(
             &mut state,
             sample(PadButton::Start.bit()),
-            3100,
+            hold_ms + 100,
             false,
             config,
         );
         assert_eq!(out.mode, ControlMode::Control);
-        let out = step_ms(&mut state, sample(0), 3200, false, config);
+        let out = step_ms(&mut state, sample(0), hold_ms + 200, false, config);
         assert_eq!(out.mode, ControlMode::Control);
         state
     }
@@ -1042,13 +1049,14 @@ mod tests {
     fn chord_four_buttons_three_seconds_arms() {
         let config = GamepadConfig::default();
         let mut state = GamepadState::default();
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
         let out = step_ms(&mut state, sample(CHORD), 0, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
         assert_eq!(out.prompt, None);
-        let out = step_ms(&mut state, sample(CHORD), 2999, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms - 1, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
         assert_eq!(out.prompt, None);
-        let out = step_ms(&mut state, sample(CHORD), 3000, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms, false, &config);
         assert_eq!(out.mode, ControlMode::Armed);
         assert_eq!(out.prompt, Some(Prompt::PressStartToActivate));
     }
@@ -1071,22 +1079,23 @@ mod tests {
     fn chord_released_before_threshold_cancels() {
         let config = GamepadConfig::default();
         let mut state = GamepadState::default();
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
         let _ = step_ms(&mut state, sample(CHORD), 0, false, &config);
-        let out = step_ms(&mut state, sample(CHORD), 2900, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms - 100, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
         let out = step_ms(
             &mut state,
             sample(CHORD & !PadButton::RB.bit()),
-            2950,
+            hold_ms - 50,
             false,
             &config,
         );
         assert_eq!(out.mode, ControlMode::Normal);
-        let out = step_ms(&mut state, sample(CHORD), 3000, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
-        let out = step_ms(&mut state, sample(CHORD), 5999, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms * 2 - 1, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
-        let out = step_ms(&mut state, sample(CHORD), 6000, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), hold_ms * 2, false, &config);
         assert_eq!(out.mode, ControlMode::Armed);
         assert_eq!(out.prompt, Some(Prompt::PressStartToActivate));
     }
@@ -1110,11 +1119,19 @@ mod tests {
     fn armed_times_out_after_five_seconds() {
         let config = GamepadConfig::default();
         let mut state = armed_state(&config);
-        let out = step_ms(&mut state, sample(0), 3100, false, &config);
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
+        let timeout_ms = ARMED_TIMEOUT.as_millis() as u64;
+        let out = step_ms(&mut state, sample(0), hold_ms + 100, false, &config);
         assert_eq!(out.mode, ControlMode::Armed);
-        let out = step_ms(&mut state, sample(0), 7999, false, &config);
+        let out = step_ms(
+            &mut state,
+            sample(0),
+            hold_ms + timeout_ms - 1,
+            false,
+            &config,
+        );
         assert_eq!(out.mode, ControlMode::Armed);
-        let out = step_ms(&mut state, sample(0), 8000, false, &config);
+        let out = step_ms(&mut state, sample(0), hold_ms + timeout_ms, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
         assert_eq!(out.prompt, None);
     }
@@ -1123,12 +1140,13 @@ mod tests {
     fn other_button_in_armed_returns_to_normal() {
         let config = GamepadConfig::default();
         let mut state = armed_state(&config);
-        let out = step_ms(&mut state, sample(0), 3100, false, &config);
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
+        let out = step_ms(&mut state, sample(0), hold_ms + 100, false, &config);
         assert_eq!(out.mode, ControlMode::Armed);
         let out = step_ms(
             &mut state,
             sample(PadButton::East.bit()),
-            3200,
+            hold_ms + 200,
             false,
             &config,
         );
@@ -1140,11 +1158,12 @@ mod tests {
     fn chord_in_control_exits_without_prompt() {
         let config = GamepadConfig::default();
         let mut state = control_state(&config);
+        let hold_ms = CHORD_HOLD.as_millis() as u64;
         let out = step_ms(&mut state, sample(CHORD), 10_000, false, &config);
         assert_eq!(out.mode, ControlMode::Control);
-        let out = step_ms(&mut state, sample(CHORD), 12_999, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), 10_000 + hold_ms - 1, false, &config);
         assert_eq!(out.mode, ControlMode::Control);
-        let out = step_ms(&mut state, sample(CHORD), 13_000, false, &config);
+        let out = step_ms(&mut state, sample(CHORD), 10_000 + hold_ms, false, &config);
         assert_eq!(out.mode, ControlMode::Normal);
         assert_eq!(out.prompt, None);
     }
@@ -1228,8 +1247,9 @@ mod tests {
             right: (0.3, 0.0),
         };
         let mut emitted = Vec::new();
+        let base_ms = CHORD_HOLD.as_millis() as u64 + 200;
         for step_index in 1..=4_u64 {
-            let out = step_ms(&mut state, input, 3200 + step_index * 1000, false, &config);
+            let out = step_ms(&mut state, input, base_ms + step_index * 1000, false, &config);
             emitted.push(out.pointer_delta.0);
         }
         assert_eq!(emitted[..3], [0.0, 0.0, 0.0]);

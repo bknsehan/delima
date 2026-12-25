@@ -42,6 +42,7 @@ mod window_shape;
 mod winit;
 mod workspaces;
 mod x11_taskbar;
+mod xfocus;
 mod xwayland;
 
 /// The compositor ⇄ shell protocol, shared with `delima-shell`.
