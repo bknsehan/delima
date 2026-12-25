@@ -81,7 +81,36 @@ impl std::fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
-/// Paths to the Poppler command-line tools found on `PATH`.
+/// Per-page size and built-in rotation parsed from `pdfinfo -f 1 -l <N>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageGeometry {
+    /// Displayed page width in PostScript points.
+    pub width_pt: f64,
+    /// Displayed page height in PostScript points.
+    pub height_pt: f64,
+    /// Built-in PDF page rotation in degrees.
+    pub rotation: i32,
+}
+
+/// One extracted word bounding box in normalized document-display coordinates
+/// (`0.0..=1.0`, top-left origin).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordBox {
+    /// Decoded word text.
+    pub text: String,
+    /// Left edge (`0.0..=1.0`).
+    pub x_min: f64,
+    /// Top edge (`0.0..=1.0`).
+    pub y_min: f64,
+    /// Right edge (`0.0..=1.0`).
+    pub x_max: f64,
+    /// Bottom edge (`0.0..=1.0`).
+    pub y_max: f64,
+    /// Zero-based line index within the page, used to preserve line breaks.
+    pub line_index: usize,
+}
+
+/// Paths to the Poppler and optional PDF export command-line tools on `PATH`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
     /// `pdfinfo` executable.
@@ -90,16 +119,19 @@ pub struct Tools {
     pub pdftoppm: Option<PathBuf>,
     /// `pdftotext` executable.
     pub pdftotext: Option<PathBuf>,
+    /// `qpdf` executable (used for non-destructive annotated PDF export).
+    pub qpdf: Option<PathBuf>,
 }
 
 impl Tools {
-    /// Locates each Poppler tool on `PATH`.
+    /// Locates each tool on `PATH`.
     #[must_use]
     pub fn detect() -> Self {
         Self {
             pdfinfo: find_in_path("pdfinfo"),
             pdftoppm: find_in_path("pdftoppm"),
             pdftotext: find_in_path("pdftotext"),
+            qpdf: find_in_path("qpdf"),
         }
     }
 
@@ -128,6 +160,13 @@ impl Tools {
         self.pdftotext
             .as_deref()
             .ok_or_else(|| missing_tool_message(&["pdftotext"]))
+    }
+
+    /// Returns the `qpdf` executable or a clear user-facing message.
+    pub fn require_qpdf(&self) -> Result<&Path, String> {
+        self.qpdf.as_deref().ok_or_else(|| {
+            "Exporting annotated PDFs needs qpdf. Install qpdf and try again.".to_string()
+        })
     }
 }
 
@@ -261,6 +300,41 @@ pub fn document_text_spec(tool: &Path, path: &Path) -> CommandSpec {
             OsString::from("UTF-8"),
             path.as_os_str().to_os_string(),
             OsString::from("-"),
+        ],
+    }
+}
+
+/// Command for extracting per-word bounding boxes for one page via
+/// `pdftotext -bbox-layout -f <page> -l <page> -enc UTF-8 <path> -`.
+#[must_use]
+pub fn page_bbox_spec(tool: &Path, path: &Path, page: u32) -> CommandSpec {
+    CommandSpec {
+        program: tool.to_path_buf(),
+        args: vec![
+            OsString::from("-bbox-layout"),
+            OsString::from("-f"),
+            OsString::from(page.to_string()),
+            OsString::from("-l"),
+            OsString::from(page.to_string()),
+            OsString::from("-enc"),
+            OsString::from("UTF-8"),
+            path.as_os_str().to_os_string(),
+            OsString::from("-"),
+        ],
+    }
+}
+
+/// Command for querying per-page sizes/rotations via `pdfinfo -f 1 -l <last>`.
+#[must_use]
+pub fn pdfinfo_pages_spec(tool: &Path, path: &Path, last_page: u32) -> CommandSpec {
+    CommandSpec {
+        program: tool.to_path_buf(),
+        args: vec![
+            OsString::from("-f"),
+            OsString::from("1"),
+            OsString::from("-l"),
+            OsString::from(last_page.to_string()),
+            path.as_os_str().to_os_string(),
         ],
     }
 }
@@ -583,6 +657,304 @@ pub fn split_text_pages(text: &str) -> Vec<String> {
         pages.push(String::new());
     }
     pages
+}
+
+/// Parses per-page size and rotation entries from `pdfinfo -f 1 -l <N>`.
+#[must_use]
+pub fn parse_pdfinfo_page_geometry(
+    output: &str,
+    total_pages: u32,
+    fallback_width_pt: f64,
+    fallback_height_pt: f64,
+    fallback_rotation: i32,
+) -> Vec<PageGeometry> {
+    let mut pages = vec![
+        PageGeometry {
+            width_pt: fallback_width_pt,
+            height_pt: fallback_height_pt,
+            rotation: fallback_rotation,
+        };
+        total_pages.max(1) as usize
+    ];
+    for raw in output.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("Page") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let Some(index_str) = parts.next() else {
+            continue;
+        };
+        let Ok(page_num) = index_str.parse::<usize>() else {
+            continue;
+        };
+        if page_num == 0 || page_num > pages.len() {
+            continue;
+        }
+        let Some(tail) = parts.next().map(str::trim_start) else {
+            continue;
+        };
+        if let Some(value) = tail.strip_prefix("size:") {
+            if let Some((w, h)) = parse_page_size(value.trim()) {
+                pages[page_num - 1].width_pt = w;
+                pages[page_num - 1].height_pt = h;
+            }
+        } else if let Some(value) = tail.strip_prefix("rot:")
+            && let Some(token) = value.split_whitespace().next()
+            && let Ok(rot) = token.parse::<i32>()
+        {
+            pages[page_num - 1].rotation = rot;
+        }
+    }
+    pages
+}
+
+/// Queries per-page geometry using `pdfinfo -f 1 -l <N>` (capped at 300 pages
+/// for snappy open times), falling back to the first page's geometry.
+#[must_use]
+pub fn run_pdfinfo_pages(tool: &Path, path: &Path, info: &PdfInfo) -> Vec<PageGeometry> {
+    let fallback = vec![
+        PageGeometry {
+            width_pt: info.page_width_pt,
+            height_pt: info.page_height_pt,
+            rotation: info.page_rotation,
+        };
+        info.pages.max(1) as usize
+    ];
+    if info.pages <= 1 || info.pages > 300 {
+        return fallback;
+    }
+    let Ok(output) = pdfinfo_pages_spec(tool, path, info.pages).command().output() else {
+        return fallback;
+    };
+    if !output.status.success() {
+        return fallback;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_pdfinfo_page_geometry(
+        &stdout,
+        info.pages,
+        info.page_width_pt,
+        info.page_height_pt,
+        info.page_rotation,
+    )
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn unescape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&entity[2..], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Ok(code) = entity[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses `pdftotext -bbox-layout` XML into normalized [`WordBox`] entries.
+#[must_use]
+pub fn parse_bbox_words(xml: &str) -> Vec<WordBox> {
+    let mut words = Vec::new();
+    let mut page_w = 0.0_f64;
+    let mut page_h = 0.0_f64;
+    let mut line_index = 0usize;
+    let mut saw_line = false;
+    let mut rest = xml;
+
+    while let Some(open) = rest.find('<') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            break;
+        };
+        let tag = &after_open[..close];
+        rest = &after_open[close + 1..];
+
+        if tag.starts_with("page ") {
+            if let (Some(w), Some(h)) = (
+                xml_attr(tag, "width").and_then(|s| s.parse::<f64>().ok()),
+                xml_attr(tag, "height").and_then(|s| s.parse::<f64>().ok()),
+            ) && w > 0.0
+                && h > 0.0
+            {
+                page_w = w;
+                page_h = h;
+            }
+        } else if tag.starts_with("line ") || tag == "line" {
+            if saw_line {
+                line_index += 1;
+            }
+            saw_line = true;
+        } else if tag.starts_with("word ") {
+            let Some(end_word) = rest.find("</word>") else {
+                break;
+            };
+            let raw_text = &rest[..end_word];
+            rest = &rest[end_word + "</word>".len()..];
+            if page_w <= 0.0 || page_h <= 0.0 {
+                continue;
+            }
+            let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) = (
+                xml_attr(tag, "xMin").and_then(|s| s.parse::<f64>().ok()),
+                xml_attr(tag, "yMin").and_then(|s| s.parse::<f64>().ok()),
+                xml_attr(tag, "xMax").and_then(|s| s.parse::<f64>().ok()),
+                xml_attr(tag, "yMax").and_then(|s| s.parse::<f64>().ok()),
+            ) else {
+                continue;
+            };
+            let text = unescape_xml(raw_text);
+            if text.is_empty() {
+                continue;
+            }
+            words.push(WordBox {
+                text,
+                x_min: (x_min / page_w).clamp(0.0, 1.0),
+                y_min: (y_min / page_h).clamp(0.0, 1.0),
+                x_max: (x_max / page_w).clamp(0.0, 1.0),
+                y_max: (y_max / page_h).clamp(0.0, 1.0),
+                line_index,
+            });
+        }
+    }
+    words
+}
+
+/// Extracts word bounding boxes for one page via `pdftotext -bbox-layout`.
+pub fn extract_page_words(tool: &Path, path: &Path, page: u32) -> Result<Vec<WordBox>, String> {
+    if page == 0 {
+        return Err("Invalid page number 0.".to_string());
+    }
+    let output = page_bbox_spec(tool, path, page)
+        .command()
+        .output()
+        .map_err(|error| format!("Could not run pdftotext ({error})."))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(command_failure("pdftotext", &stderr, &stdout));
+    }
+    Ok(parse_bbox_words(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn nearest_word_index(words: &[WordBox], x: f64, y: f64) -> Option<usize> {
+    if words.is_empty() {
+        return None;
+    }
+    // Prefer exact hit first.
+    if let Some((idx, _)) = words
+        .iter()
+        .enumerate()
+        .find(|(_, w)| x >= w.x_min && x <= w.x_max && y >= w.y_min && y <= w.y_max)
+    {
+        return Some(idx);
+    }
+    // Otherwise pick closest word, weighting vertical distance higher so
+    // selecting along a line stays accurate.
+    words
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let dist = |w: &WordBox| {
+                let dx = if x < w.x_min {
+                    w.x_min - x
+                } else if x > w.x_max {
+                    x - w.x_max
+                } else {
+                    0.0
+                };
+                let dy = if y < w.y_min {
+                    w.y_min - y
+                } else if y > w.y_max {
+                    y - w.y_max
+                } else {
+                    0.0
+                };
+                dx * dx + (dy * 4.0) * (dy * 4.0)
+            };
+            dist(a).total_cmp(&dist(b))
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Returns the inclusive reading-order range of word indices between normalized
+/// drag endpoints `start` and `end`.
+#[must_use]
+pub fn selected_word_indices(
+    words: &[WordBox],
+    start: (f64, f64),
+    end: (f64, f64),
+) -> Vec<usize> {
+    let (Some(a), Some(b)) = (
+        nearest_word_index(words, start.0, start.1),
+        nearest_word_index(words, end.0, end.1),
+    ) else {
+        return Vec::new();
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (lo..=hi).collect()
+}
+
+/// Joins selected words into plain text, preserving line breaks between lines.
+#[must_use]
+pub fn selected_text(words: &[WordBox], indices: &[usize]) -> String {
+    let mut out = String::new();
+    let mut prev_line: Option<usize> = None;
+    for &idx in indices {
+        let Some(word) = words.get(idx) else {
+            continue;
+        };
+        if let Some(prev) = prev_line {
+            if word.line_index != prev {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(&word.text);
+        prev_line = Some(word.line_index);
+    }
+    out
 }
 
 /// Result of searching a document's per-page text index.
@@ -962,9 +1334,56 @@ PDF version: 1.4
             pdfinfo: Some(PathBuf::from("/usr/bin/pdfinfo")),
             pdftoppm: Some(PathBuf::from("/usr/bin/pdftoppm")),
             pdftotext: None,
+            qpdf: None,
         };
         assert!(tools.require_pdf().is_ok());
         assert!(tools.require_text_tool().is_err());
+        assert!(tools.require_qpdf().is_err());
+    }
+
+    #[test]
+    fn parses_bbox_xml_and_extracts_selected_range() {
+        let xml = r#"
+<doc>
+  <page width="600.0" height="800.0">
+    <flow><block><line>
+      <word xMin="60" yMin="80" xMax="120" yMax="100">Hello</word>
+      <word xMin="130" yMin="80" xMax="210" yMax="100">Reader</word>
+    </line><line>
+      <word xMin="60" yMin="120" xMax="180" yMax="140">A&amp;B</word>
+      <word xMin="190" yMin="120" xMax="260" yMax="140">&lt;tag&gt;</word>
+    </line></block></flow>
+  </page>
+</doc>"#;
+        let words = parse_bbox_words(xml);
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].text, "Hello");
+        assert!((words[0].x_min - 0.1).abs() < 1e-6);
+        assert!((words[0].y_min - 0.1).abs() < 1e-6);
+        assert_eq!(words[2].text, "A&B");
+        assert_eq!(words[3].text, "<tag>");
+        let indices = selected_word_indices(&words, (0.25, 0.11), (0.2, 0.16));
+        assert_eq!(indices, vec![1, 2]);
+        assert_eq!(selected_text(&words, &indices), "Reader\nA&B");
+    }
+
+    #[test]
+    fn parses_multipage_pdfinfo_geometry() {
+        let output = "\
+Pages: 2
+Page    1 size:  612 x 792 pts (letter)
+Page    1 rot:   0
+Page    2 size:  842 x 595 pts (A4)
+Page    2 rot:   90
+";
+        let geom = parse_pdfinfo_page_geometry(output, 2, 595.28, 841.89, 0);
+        assert_eq!(geom.len(), 2);
+        assert_eq!(geom[0].width_pt, 612.0);
+        assert_eq!(geom[0].height_pt, 792.0);
+        assert_eq!(geom[0].rotation, 0);
+        assert_eq!(geom[1].width_pt, 842.0);
+        assert_eq!(geom[1].height_pt, 595.0);
+        assert_eq!(geom[1].rotation, 90);
     }
 
     #[test]

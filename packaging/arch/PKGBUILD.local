@@ -7,7 +7,7 @@
 #
 pkgname=delima-desktop
 pkgver=1.2.2
-pkgrel=8
+pkgrel=1
 pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
 arch=('x86_64')
 # GCC LTO objects from libspa-sys cannot be linked by rust-lld.
@@ -70,6 +70,7 @@ optdepends=(
   '7zip: archive inspection, creation, and extraction in delima-archive / delima-files'
   'ffmpegthumbnailer: video thumbnails in delima-files'
   'flatpak: Flatpak applications and sources in Library'
+  'qpdf: export annotated PDFs in delima-reader'
   'libpulse: PulseAudio fallback and recording stream controls via pactl'
   'pipewire: live microphone filters via pw-cli'
   'noise-suppression-for-voice: RNNoise microphone noise suppression'

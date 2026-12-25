@@ -1,21 +1,19 @@
 //! Tupai GTK4 interface for `delima-reader`.
 //!
 //! The window hosts an empty state with recent documents, a compact header
-//! toolbar, a toggleable page/info sidebar, a searchable page viewport with an
-//! in-memory LRU render cache and background Poppler jobs, and a lightweight
-//! text view for `.txt`/`.md` files.
+//! toolbar, a slim annotation/export bar (Select / Highlight / Pen / Export PDF),
+//! a toggleable page/info sidebar, a continuous vertical PDF viewport (like
+//! Okular) with lazy visible-page rendering, word-level text selection, and a
+//! lightweight text view for `.txt`/`.md` files.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-use tupai::{
-    ThemeManager, TupaiCard, TupaiDialog, TupaiFileFilter, TupaiFilePicker, TupaiFilePickerMode,
-    TupaiSidebar, TupaiWindow, style,
-};
 use gtk::cairo;
 use gtk::gdk;
 use gtk::gdk_pixbuf::prelude::*;
@@ -24,13 +22,22 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, CssProvider, DrawingArea, Entry, Image, Label, ListBox,
-    ListBoxRow, Orientation, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
+    Align, Box as GtkBox, Button, CssProvider, DrawingArea, Entry, GestureDrag, Image, Label,
+    ListBox, ListBoxRow, Orientation, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
     SearchEntry, SelectionMode, Spinner, Stack, StackTransitionType, TextView,
 };
+use tupai::{
+    ThemeManager, TupaiCard, TupaiDialog, TupaiFileFilter, TupaiFilePicker, TupaiFilePickerMode,
+    TupaiSidebar, TupaiWindow, style,
+};
 
+use crate::annotate::{
+    self, AnnotationStore, AnnotationStroke, DEFAULT_HIGHLIGHT_WIDTH_NORM, DEFAULT_PEN_WIDTH_NORM,
+    HIGHLIGHT_ALPHA, HIGHLIGHT_COLORS, PEN_COLORS, StrokeKind, ToolMode,
+};
 use crate::backend::{
-    self, GenerationToken, PageCache, PageKey, PdfInfo, Tools, missing_tool_message,
+    self, GenerationToken, PageCache, PageGeometry, PageKey, PdfInfo, Tools, WordBox,
+    missing_tool_message,
 };
 use crate::state::{self, FitMode, ReaderSettings};
 use crate::{APP_NAME, DocumentKind, document_kind, is_pdf_path};
@@ -38,12 +45,16 @@ use crate::{APP_NAME, DocumentKind, document_kind, is_pdf_path};
 /// Bundled Reader stylesheet using Tupai `@cr_*` tokens.
 pub const APP_CSS: &str = include_str!("style.css");
 
-/// Space reserved around the page inside the scrolled viewport, in CSS px.
+/// Space reserved around the page stack inside the scrolled viewport, in CSS px.
 const PAGE_MARGIN: f64 = 24.0;
+/// Vertical gap between stacked pages in continuous reading mode, in CSS px.
+const PAGE_GAP: i32 = 16;
 /// Number of rendered pages kept in the in-memory LRU cache.
-const PAGE_CACHE_CAPACITY: usize = 10;
-/// Poll interval while background Poppler jobs are in flight.
+const PAGE_CACHE_CAPACITY: usize = 32;
+/// Poll interval while background Poppler/qpdf jobs are in flight.
 const JOB_POLL_MS: u64 = 16;
+/// Number of off-screen pages to prefetch above and below the viewport.
+const PREFETCH_PAGES: usize = 1;
 
 thread_local! {
     static STYLE_INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -75,6 +86,7 @@ enum Document {
         path: PathBuf,
         file_name: String,
         info: PdfInfo,
+        geometries: Vec<PageGeometry>,
     },
     Text {
         path: PathBuf,
@@ -103,11 +115,34 @@ impl Document {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TextSelection {
+    page: u32,
+    start: (f64, f64),
+    end: (f64, f64),
+}
+
+struct PageSlot {
+    page: u32,
+    width_pt: f64,
+    height_pt: f64,
+    base_rotation: i32,
+    drawing: DrawingArea,
+    surface: Rc<RefCell<Option<cairo::ImageSurface>>>,
+    rendered_key: Cell<Option<PageKey>>,
+    rendered_rotation: Cell<u16>,
+    words: Rc<RefCell<Option<Vec<WordBox>>>>,
+    words_requested: Cell<bool>,
+    layout_y: Cell<f64>,
+    layout_h: Cell<f64>,
+}
+
 enum JobResult {
     Page {
         token: u64,
         page: u32,
         dpi: u32,
+        rotation: u16,
         result: Result<Vec<u8>, String>,
     },
     TextIndex {
@@ -118,6 +153,16 @@ enum JobResult {
         token: u64,
         page: u32,
         result: Result<String, String>,
+    },
+    PageWords {
+        token: u64,
+        page: u32,
+        result: Result<Vec<WordBox>, String>,
+    },
+    ExportPdf {
+        token: u64,
+        output: PathBuf,
+        result: Result<(), String>,
     },
 }
 
@@ -148,6 +193,17 @@ pub struct ReaderWindow {
     find_button: Button,
     copy_button: Button,
 
+    // Annotation & export bar
+    annotate_bar: GtkBox,
+    select_tool_button: Button,
+    highlight_tool_button: Button,
+    pen_tool_button: Button,
+    swatch_buttons: Vec<Button>,
+    undo_button: Button,
+    clear_page_button: Button,
+    annotation_count_label: Label,
+    export_button: Button,
+
     // Search bar
     search_revealer: Revealer,
     search_entry: SearchEntry,
@@ -170,10 +226,10 @@ pub struct ReaderWindow {
     sidebar_copy_button: Button,
     rendered_page_list_token: Cell<u64>,
 
-    // PDF viewport
+    // Continuous PDF viewport
     scrolled: ScrolledWindow,
-    page_drawing: DrawingArea,
-    page_surface: Rc<RefCell<Option<cairo::ImageSurface>>>,
+    pages_box: GtkBox,
+    page_slots: RefCell<Vec<Rc<PageSlot>>>,
     status_label: Label,
     loading_spinner: Spinner,
 
@@ -187,11 +243,20 @@ pub struct ReaderWindow {
     zoom: Cell<f64>,
     fit_mode: Cell<FitMode>,
     rotation: Cell<u16>,
-    current_render_key: Cell<Option<PageKey>>,
-    displayed_page: Cell<u32>,
     last_viewport: Cell<(f64, f64)>,
     reflowing: Cell<bool>,
+    syncing_scroll: Cell<bool>,
     page_cache: RefCell<PageCache>,
+    in_flight: RefCell<HashSet<PageKey>>,
+
+    // Selection & annotation state
+    tool_mode: Cell<ToolMode>,
+    highlight_color_idx: Cell<usize>,
+    pen_color_idx: Cell<usize>,
+    annotations: Rc<RefCell<AnnotationStore>>,
+    active_stroke: Rc<RefCell<Option<AnnotationStroke>>>,
+    selection: Rc<RefCell<Option<TextSelection>>>,
+    drag_start_px: Cell<(f64, f64)>,
 
     // Search state
     page_texts: RefCell<Option<Vec<String>>>,
@@ -276,7 +341,8 @@ impl ReaderWindow {
         let rotate_button =
             header_icon_button("object-rotate-right-symbolic", "Rotate 90° clockwise");
         let find_button = header_icon_button("edit-find-symbolic", "Find in document (Ctrl+F)");
-        let copy_button = header_icon_button("edit-copy-symbolic", "Copy page text");
+        let copy_button =
+            header_icon_button("edit-copy-symbolic", "Copy selected or page text (Ctrl+C)");
 
         let start_group = GtkBox::new(Orientation::Horizontal, 4);
         start_group.set_valign(Align::Center);
@@ -359,7 +425,7 @@ impl ReaderWindow {
         empty_center.append(empty_card.widget());
         empty_page.append(&empty_center);
 
-        // --- Search bar + PDF viewport --------------------------------------
+        // --- Search bar ------------------------------------------------------
         let search_revealer = Revealer::new();
         search_revealer.set_transition_type(RevealerTransitionType::SlideDown);
         search_revealer.set_reveal_child(false);
@@ -387,47 +453,65 @@ impl ReaderWindow {
         search_bar.append(&search_close_button);
         search_revealer.set_child(Some(&search_bar));
 
-        let page_surface: Rc<RefCell<Option<cairo::ImageSurface>>> =
-            Rc::new(RefCell::new(None));
-        let page_drawing = DrawingArea::new();
-        page_drawing.add_css_class("reader-page-canvas");
-        page_drawing.set_hexpand(false);
-        page_drawing.set_vexpand(false);
-        page_drawing.set_halign(Align::Center);
-        page_drawing.set_size_request(794, 1123);
-        {
-            let surface = Rc::clone(&page_surface);
-            page_drawing.set_draw_func(move |_area, cr, width, height| {
-                let borrowed = surface.borrow();
-                let Some(surface) = borrowed.as_ref() else {
-                    return;
-                };
-                let surface_width = f64::from(surface.width());
-                let surface_height = f64::from(surface.height());
-                if surface_width <= 0.0
-                    || surface_height <= 0.0
-                    || width <= 0
-                    || height <= 0
-                {
-                    return;
-                }
-                cr.save().ok();
-                cr.scale(
-                    f64::from(width) / surface_width,
-                    f64::from(height) / surface_height,
-                );
-                let _ = cr.set_source_surface(surface, 0.0, 0.0);
-                cr.paint().ok();
-                cr.restore().ok();
-            });
+        // --- Annotation & Export toolbar -------------------------------------
+        let annotate_bar = GtkBox::new(Orientation::Horizontal, 6);
+        annotate_bar.add_css_class("reader-annotate-bar");
+        let select_tool_button = tool_button("Select", "Select text (drag, then Ctrl+C)");
+        let highlight_tool_button = tool_button("Highlight", "Highlighter tool (stabilo)");
+        let pen_tool_button = tool_button("Pen", "Freehand pen tool (pulpen)");
+        annotate_bar.append(&select_tool_button);
+        annotate_bar.append(&highlight_tool_button);
+        annotate_bar.append(&pen_tool_button);
+        annotate_bar.append(&toolbar_separator());
+
+        let mut swatch_buttons = Vec::with_capacity(4);
+        for idx in 0..4 {
+            let btn = Button::new();
+            btn.add_css_class("reader-swatch");
+            btn.add_css_class(style::FLAT);
+            btn.set_valign(Align::Center);
+            let dot = DrawingArea::new();
+            dot.set_content_width(14);
+            dot.set_content_height(14);
+            btn.set_child(Some(&dot));
+            annotate_bar.append(&btn);
+            swatch_buttons.push(btn);
+            let _ = idx;
         }
 
+        annotate_bar.append(&toolbar_separator());
+        let undo_button = header_icon_button("edit-undo-symbolic", "Undo last mark (Ctrl+Z)");
+        let clear_page_button =
+            header_icon_button("edit-clear-symbolic", "Clear marks on current page");
+        annotate_bar.append(&undo_button);
+        annotate_bar.append(&clear_page_button);
+
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        annotate_bar.append(&spacer);
+
+        let annotation_count_label = Label::new(Some(""));
+        annotation_count_label.add_css_class("reader-annotation-count");
+        annotation_count_label.set_valign(Align::Center);
+        annotate_bar.append(&annotation_count_label);
+
+        let export_button = Button::with_label("Export PDF…");
+        export_button.add_css_class(style::SECONDARY);
+        export_button.add_css_class("reader-tool-button");
+        export_button.set_valign(Align::Center);
+        export_button.set_tooltip_text(Some(
+            "Export a new PDF copy with your highlights and pen marks (Ctrl+E)",
+        ));
+        annotate_bar.append(&export_button);
+
+        // --- Continuous PDF viewport -----------------------------------------
         let scrolled = ScrolledWindow::new();
         scrolled.add_css_class("reader-scroll");
         scrolled.set_policy(PolicyType::Automatic, PolicyType::Automatic);
         scrolled.set_vexpand(true);
         scrolled.set_hexpand(true);
         scrolled.set_overlay_scrolling(true);
+
         let page_center = GtkBox::new(Orientation::Vertical, 0);
         page_center.add_css_class("reader-page-wrap");
         page_center.set_halign(Align::Fill);
@@ -437,7 +521,13 @@ impl ReaderWindow {
         page_center.set_margin_bottom(PAGE_MARGIN as i32);
         page_center.set_margin_start(PAGE_MARGIN as i32);
         page_center.set_margin_end(PAGE_MARGIN as i32);
-        page_center.append(&page_drawing);
+
+        let pages_box = GtkBox::new(Orientation::Vertical, PAGE_GAP);
+        pages_box.add_css_class("reader-pages-stack");
+        pages_box.set_halign(Align::Center);
+        pages_box.set_valign(Align::Start);
+        pages_box.set_hexpand(false);
+        page_center.append(&pages_box);
         scrolled.set_child(Some(&page_center));
 
         let status_bar = GtkBox::new(Orientation::Horizontal, 8);
@@ -459,10 +549,11 @@ impl ReaderWindow {
         viewer_page.set_vexpand(true);
         viewer_page.set_hexpand(true);
         viewer_page.append(&search_revealer);
+        viewer_page.append(&annotate_bar);
         viewer_page.append(&scrolled);
         viewer_page.append(&status_bar);
 
-        // --- Lightweight text view ------------------------------------------
+        // --- Lightweight text view -------------------------------------------
         let text_page = GtkBox::new(Orientation::Vertical, 0);
         text_page.add_css_class("tupai-surface");
         text_page.add_css_class("reader-text-page");
@@ -550,7 +641,7 @@ impl ReaderWindow {
         sidebar_body.append(&info_box);
         sidebar.set_body(&sidebar_body);
 
-        // --- Persistence loads ----------------------------------------------
+        // --- Persistence loads -----------------------------------------------
         let recent = state::load_recent_from(&recent_file);
         let settings = state::load_settings(&settings_file);
         let (job_tx, job_rx) = mpsc::channel();
@@ -576,6 +667,15 @@ impl ReaderWindow {
             rotate_button,
             find_button,
             copy_button,
+            annotate_bar,
+            select_tool_button,
+            highlight_tool_button,
+            pen_tool_button,
+            swatch_buttons,
+            undo_button,
+            clear_page_button,
+            annotation_count_label,
+            export_button,
             search_revealer,
             search_entry,
             search_status,
@@ -595,8 +695,8 @@ impl ReaderWindow {
             sidebar_copy_button,
             rendered_page_list_token: Cell::new(0),
             scrolled,
-            page_drawing,
-            page_surface,
+            pages_box,
+            page_slots: RefCell::new(Vec::new()),
             status_label,
             loading_spinner,
             text_view,
@@ -606,11 +706,18 @@ impl ReaderWindow {
             zoom: Cell::new(1.0),
             fit_mode: Cell::new(FitMode::Free),
             rotation: Cell::new(0),
-            current_render_key: Cell::new(None),
-            displayed_page: Cell::new(0),
             last_viewport: Cell::new((0.0, 0.0)),
             reflowing: Cell::new(false),
+            syncing_scroll: Cell::new(false),
             page_cache: RefCell::new(PageCache::new(PAGE_CACHE_CAPACITY)),
+            in_flight: RefCell::new(HashSet::new()),
+            tool_mode: Cell::new(ToolMode::Select),
+            highlight_color_idx: Cell::new(0),
+            pen_color_idx: Cell::new(0),
+            annotations: Rc::new(RefCell::new(AnnotationStore::new())),
+            active_stroke: Rc::new(RefCell::new(None)),
+            selection: Rc::new(RefCell::new(None)),
+            drag_start_px: Cell::new((0.0, 0.0)),
             page_texts: RefCell::new(None),
             text_index_error: RefCell::new(None),
             search_pages: RefCell::new(Vec::new()),
@@ -625,7 +732,18 @@ impl ReaderWindow {
             settings_file,
         });
 
+        // Empty-state open button.
+        {
+            let weak = Rc::downgrade(&window);
+            empty_open_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.choose_open_document();
+                }
+            });
+        }
+
         window.set_controls_enabled(false);
+        window.refresh_tool_ui();
         window.wire_events();
         window.refresh_recent_view();
 
@@ -644,17 +762,11 @@ impl ReaderWindow {
     pub fn open_path(self: &Rc<Self>, path: PathBuf) {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         if !path.exists() {
-            self.report_open_error(&format!(
-                "The file does not exist: {}",
-                path.display()
-            ));
+            self.report_open_error(&format!("The file does not exist: {}", path.display()));
             return;
         }
         if !path.is_file() {
-            self.report_open_error(&format!(
-                "{} is not a regular file.",
-                path.display()
-            ));
+            self.report_open_error(&format!("{} is not a regular file.", path.display()));
             return;
         }
         let result = match document_kind(&path) {
@@ -686,11 +798,15 @@ impl ReaderWindow {
         if info.encrypted {
             return Err(backend::PdfError::Encrypted.to_string());
         }
+        let geometries = backend::run_pdfinfo_pages(&pdfinfo_tool, path, &info);
         let file_name = file_name_of(path);
         let token = self.generation.next();
+
         self.page_cache.borrow_mut().clear();
-        self.current_render_key.set(None);
-        self.clear_page_surface();
+        self.in_flight.borrow_mut().clear();
+        self.annotations.borrow_mut().clear_all();
+        *self.active_stroke.borrow_mut() = None;
+        *self.selection.borrow_mut() = None;
         *self.page_texts.borrow_mut() = None;
         self.text_index_error.borrow_mut().take();
         self.search_pages.borrow_mut().clear();
@@ -705,21 +821,28 @@ impl ReaderWindow {
         self.fit_mode.set(FitMode::FitWidth);
         self.zoom.set(1.0);
         self.last_viewport.set((0.0, 0.0));
+        self.tool_mode.set(ToolMode::Select);
+
+        self.rebuild_page_slots(&geometries);
         *self.document.borrow_mut() = Some(Document::Pdf {
             path: path.to_path_buf(),
             file_name: file_name.clone(),
             info: info.clone(),
+            geometries,
         });
 
         self.window.set_title(&format!("{APP_NAME} — {file_name}"));
         self.stack.set_visible_child_name("viewer");
         self.update_document_ui();
+        self.refresh_tool_ui();
         self.remember_recent(path);
+        self.scrolled.vadjustment().set_value(0.0);
+        self.scrolled.hadjustment().set_value(0.0);
+
         if let Some(tool) = self.tools.pdftotext.clone() {
             self.start_text_index(path.to_path_buf(), tool, token);
         } else {
-            *self.text_index_error.borrow_mut() =
-                Some(missing_tool_message(&["pdftotext"]));
+            *self.text_index_error.borrow_mut() = Some(missing_tool_message(&["pdftotext"]));
         }
         self.apply_view();
         Ok(())
@@ -732,9 +855,12 @@ impl ReaderWindow {
         let lines = text.lines().count();
         let file_name = file_name_of(path);
         self.generation.next();
+        self.clear_page_slots();
         self.page_cache.borrow_mut().clear();
-        self.current_render_key.set(None);
-        self.clear_page_surface();
+        self.in_flight.borrow_mut().clear();
+        self.annotations.borrow_mut().clear_all();
+        *self.active_stroke.borrow_mut() = None;
+        *self.selection.borrow_mut() = None;
         *self.page_texts.borrow_mut() = Some(vec![text.clone()]);
         self.text_index_error.borrow_mut().take();
         self.search_pages.borrow_mut().clear();
@@ -762,6 +888,356 @@ impl ReaderWindow {
         self.update_document_ui();
         self.remember_recent(path);
         Ok(())
+    }
+
+    fn clear_page_slots(&self) {
+        while let Some(child) = self.pages_box.first_child() {
+            self.pages_box.remove(&child);
+        }
+        self.page_slots.borrow_mut().clear();
+    }
+
+    fn rebuild_page_slots(self: &Rc<Self>, geometries: &[PageGeometry]) {
+        self.clear_page_slots();
+        let mut slots = Vec::with_capacity(geometries.len());
+        for (idx, geom) in geometries.iter().enumerate() {
+            let page = (idx + 1) as u32;
+            let surface: Rc<RefCell<Option<cairo::ImageSurface>>> = Rc::new(RefCell::new(None));
+            let words: Rc<RefCell<Option<Vec<WordBox>>>> = Rc::new(RefCell::new(None));
+            let drawing = DrawingArea::new();
+            drawing.add_css_class("reader-page-canvas");
+            drawing.set_hexpand(false);
+            drawing.set_vexpand(false);
+            drawing.set_halign(Align::Center);
+            drawing.set_valign(Align::Start);
+
+            // Render callback: page image + text selection + committed & active strokes.
+            {
+                let surface = Rc::clone(&surface);
+                let words = Rc::clone(&words);
+                let annotations = Rc::clone(&self.annotations);
+                let active_stroke = Rc::clone(&self.active_stroke);
+                let selection = Rc::clone(&self.selection);
+                let base_rot = geom.rotation;
+                let weak = Rc::downgrade(self);
+                drawing.set_draw_func(move |_area, cr, width, height| {
+                    if width <= 0 || height <= 0 {
+                        return;
+                    }
+                    let wf = f64::from(width);
+                    let hf = f64::from(height);
+                    cr.set_source_rgb(1.0, 1.0, 1.0);
+                    let _ = cr.paint();
+
+                    if let Some(surf) = surface.borrow().as_ref() {
+                        let sw = f64::from(surf.width());
+                        let sh = f64::from(surf.height());
+                        if sw > 0.0 && sh > 0.0 {
+                            cr.save().ok();
+                            cr.scale(wf / sw, hf / sh);
+                            let _ = cr.set_source_surface(surf, 0.0, 0.0);
+                            let _ = cr.paint();
+                            cr.restore().ok();
+                        }
+                    }
+
+                    let view_rot = weak
+                        .upgrade()
+                        .map(|w| w.rotation.get())
+                        .unwrap_or_else(|| state::normalize_rotation(base_rot));
+                    let rel_rot = annotate::relative_rotation(view_rot, base_rot);
+
+                    // Draw text selection highlight rectangles.
+                    if let Some(sel) = *selection.borrow()
+                        && sel.page == page
+                        && let Some(word_list) = words.borrow().as_ref()
+                    {
+                        let indices = backend::selected_word_indices(word_list, sel.start, sel.end);
+                        if !indices.is_empty() {
+                            cr.save().ok();
+                            cr.set_source_rgba(0.18, 0.50, 0.92, 0.28);
+                            for idx in indices {
+                                let Some(wb) = word_list.get(idx) else {
+                                    continue;
+                                };
+                                let (sx1, sy1) =
+                                    annotate::doc_to_screen_norm(wb.x_min, wb.y_min, rel_rot);
+                                let (sx2, sy2) =
+                                    annotate::doc_to_screen_norm(wb.x_max, wb.y_max, rel_rot);
+                                let rx = sx1.min(sx2) * wf;
+                                let ry = sy1.min(sy2) * hf;
+                                let rw = (sx1 - sx2).abs() * wf;
+                                let rh = (sy1 - sy2).abs() * hf;
+                                cr.rectangle(rx, ry, rw, rh);
+                            }
+                            let _ = cr.fill();
+                            cr.restore().ok();
+                        }
+                    }
+
+                    let disp_w_px = if rel_rot % 180 == 90 { hf } else { wf };
+                    // Draw committed annotations on this page.
+                    for stroke in annotations.borrow().strokes_for_page(page) {
+                        draw_stroke(cr, stroke, wf, hf, disp_w_px, rel_rot);
+                    }
+                    // Draw active in-progress stroke.
+                    if let Some(stroke) = active_stroke.borrow().as_ref()
+                        && stroke.page == page
+                    {
+                        draw_stroke(cr, stroke, wf, hf, disp_w_px, rel_rot);
+                    }
+                });
+            }
+
+            // Drag gesture for text selection, highlighter, and pen.
+            let drag = GestureDrag::new();
+            drag.set_button(gdk::BUTTON_PRIMARY);
+            {
+                let weak = Rc::downgrade(self);
+                let area = drawing.clone();
+                drag.connect_drag_begin(move |_, start_x, start_y| {
+                    if let Some(window) = weak.upgrade() {
+                        window.on_page_drag_begin(page, &area, start_x, start_y);
+                    }
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                let area = drawing.clone();
+                drag.connect_drag_update(move |_, offset_x, offset_y| {
+                    if let Some(window) = weak.upgrade() {
+                        window.on_page_drag_update(page, &area, offset_x, offset_y);
+                    }
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                let area = drawing.clone();
+                drag.connect_drag_end(move |_, offset_x, offset_y| {
+                    if let Some(window) = weak.upgrade() {
+                        window.on_page_drag_end(page, &area, offset_x, offset_y);
+                    }
+                });
+            }
+            drawing.add_controller(drag);
+
+            self.pages_box.append(&drawing);
+            slots.push(Rc::new(PageSlot {
+                page,
+                width_pt: geom.width_pt,
+                height_pt: geom.height_pt,
+                base_rotation: geom.rotation,
+                drawing,
+                surface,
+                rendered_key: Cell::new(None),
+                rendered_rotation: Cell::new(0),
+                words,
+                words_requested: Cell::new(false),
+                layout_y: Cell::new(0.0),
+                layout_h: Cell::new(0.0),
+            }));
+        }
+        *self.page_slots.borrow_mut() = slots;
+    }
+
+    fn pointer_to_doc_norm(
+        &self,
+        page: u32,
+        area: &DrawingArea,
+        x: f64,
+        y: f64,
+    ) -> (f64, f64) {
+        let w = f64::from(area.width()).max(1.0);
+        let h = f64::from(area.height()).max(1.0);
+        let sx = (x / w).clamp(0.0, 1.0);
+        let sy = (y / h).clamp(0.0, 1.0);
+        let base_rot = self
+            .page_slots
+            .borrow()
+            .get(page.saturating_sub(1) as usize)
+            .map(|slot| slot.base_rotation)
+            .unwrap_or(0);
+        let rel_rot = annotate::relative_rotation(self.rotation.get(), base_rot);
+        annotate::screen_to_doc_norm(sx, sy, rel_rot)
+    }
+
+    fn on_page_drag_begin(
+        self: &Rc<Self>,
+        page: u32,
+        area: &DrawingArea,
+        start_x: f64,
+        start_y: f64,
+    ) {
+        self.drag_start_px.set((start_x, start_y));
+        if self.page.get() != page {
+            self.page.set(page);
+            self.update_page_ui();
+        }
+        let doc_pt = self.pointer_to_doc_norm(page, area, start_x, start_y);
+        match self.tool_mode.get() {
+            ToolMode::Select => {
+                self.ensure_page_words(page);
+                let prev_page = self.selection.borrow().map(|s| s.page);
+                *self.selection.borrow_mut() = Some(TextSelection {
+                    page,
+                    start: doc_pt,
+                    end: doc_pt,
+                });
+                if let Some(prev) = prev_page
+                    && prev != page
+                {
+                    self.queue_draw_page(prev);
+                }
+                area.queue_draw();
+            }
+            ToolMode::Highlight => {
+                let color = HIGHLIGHT_COLORS[self.highlight_color_idx.get()].1;
+                *self.active_stroke.borrow_mut() = Some(AnnotationStroke {
+                    page,
+                    kind: StrokeKind::Highlight,
+                    color,
+                    width_norm: DEFAULT_HIGHLIGHT_WIDTH_NORM,
+                    points: vec![doc_pt],
+                });
+                area.queue_draw();
+            }
+            ToolMode::Pen => {
+                let color = PEN_COLORS[self.pen_color_idx.get()].1;
+                *self.active_stroke.borrow_mut() = Some(AnnotationStroke {
+                    page,
+                    kind: StrokeKind::Pen,
+                    color,
+                    width_norm: DEFAULT_PEN_WIDTH_NORM,
+                    points: vec![doc_pt],
+                });
+                area.queue_draw();
+            }
+        }
+    }
+
+    fn on_page_drag_update(
+        self: &Rc<Self>,
+        page: u32,
+        area: &DrawingArea,
+        offset_x: f64,
+        offset_y: f64,
+    ) {
+        let (sx, sy) = self.drag_start_px.get();
+        let doc_pt = self.pointer_to_doc_norm(page, area, sx + offset_x, sy + offset_y);
+        match self.tool_mode.get() {
+            ToolMode::Select => {
+                if let Some(sel) = self.selection.borrow_mut().as_mut()
+                    && sel.page == page
+                {
+                    sel.end = doc_pt;
+                    area.queue_draw();
+                }
+            }
+            ToolMode::Highlight | ToolMode::Pen => {
+                if let Some(stroke) = self.active_stroke.borrow_mut().as_mut()
+                    && stroke.page == page
+                {
+                    let append = stroke
+                        .points
+                        .last()
+                        .is_none_or(|&(lx, ly)| (lx - doc_pt.0).hypot(ly - doc_pt.1) >= 0.002);
+                    if append {
+                        stroke.points.push(doc_pt);
+                        area.queue_draw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_page_drag_end(
+        self: &Rc<Self>,
+        page: u32,
+        area: &DrawingArea,
+        offset_x: f64,
+        offset_y: f64,
+    ) {
+        match self.tool_mode.get() {
+            ToolMode::Select => {
+                if offset_x.hypot(offset_y) < 3.0 {
+                    *self.selection.borrow_mut() = None;
+                    area.queue_draw();
+                    self.refresh_status();
+                    return;
+                }
+                let (sx, sy) = self.drag_start_px.get();
+                let doc_pt = self.pointer_to_doc_norm(page, area, sx + offset_x, sy + offset_y);
+                if let Some(sel) = self.selection.borrow_mut().as_mut()
+                    && sel.page == page
+                {
+                    sel.end = doc_pt;
+                }
+                area.queue_draw();
+                if let Some(text) = self.selected_text_string()
+                    && !text.is_empty()
+                {
+                    self.show_status_message("Text selected — press Ctrl+C to copy");
+                }
+            }
+            ToolMode::Highlight | ToolMode::Pen => {
+                let finished = self.active_stroke.borrow_mut().take();
+                if let Some(stroke) = finished {
+                    self.annotations.borrow_mut().push(stroke);
+                    self.refresh_annotation_ui();
+                    area.queue_draw();
+                }
+            }
+        }
+    }
+
+    fn queue_draw_page(&self, page: u32) {
+        if let Some(slot) = self.page_slots.borrow().get(page.saturating_sub(1) as usize) {
+            slot.drawing.queue_draw();
+        }
+    }
+
+    fn ensure_page_words(self: &Rc<Self>, page: u32) {
+        let Some(Document::Pdf { path, .. }) = self.document.borrow().clone() else {
+            return;
+        };
+        let Some(tool) = self.tools.pdftotext.clone() else {
+            return;
+        };
+        let slots = self.page_slots.borrow();
+        let Some(slot) = slots.get(page.saturating_sub(1) as usize) else {
+            return;
+        };
+        if slot.words_requested.get() || slot.words.borrow().is_some() {
+            return;
+        }
+        slot.words_requested.set(true);
+        drop(slots);
+
+        let token = self.generation.current();
+        self.begin_job();
+        let tx = self.job_tx.clone();
+        std::thread::spawn(move || {
+            let result = backend::extract_page_words(&tool, &path, page);
+            let _ = tx.send(JobResult::PageWords {
+                token,
+                page,
+                result,
+            });
+        });
+    }
+
+    fn selected_text_string(&self) -> Option<String> {
+        let sel = (*self.selection.borrow())?;
+        let slots = self.page_slots.borrow();
+        let slot = slots.get(sel.page.saturating_sub(1) as usize)?;
+        let words_ref = slot.words.borrow();
+        let words = words_ref.as_ref()?;
+        let indices = backend::selected_word_indices(words, sel.start, sel.end);
+        if indices.is_empty() {
+            None
+        } else {
+            Some(backend::selected_text(words, &indices))
+        }
     }
 
     fn remember_recent(self: &Rc<Self>, path: &Path) {
@@ -847,6 +1323,7 @@ impl ReaderWindow {
             });
         }
         self.wire_header_controls();
+        self.wire_annotation_controls();
         self.wire_search_controls();
         self.wire_sidebar_controls();
         self.wire_viewport_events();
@@ -946,7 +1423,78 @@ impl ReaderWindow {
             let weak = Rc::downgrade(self);
             self.copy_button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
-                    window.copy_page_text();
+                    window.copy_selection_or_page();
+                }
+            });
+        }
+    }
+
+    fn wire_annotation_controls(self: &Rc<Self>) {
+        {
+            let weak = Rc::downgrade(self);
+            self.select_tool_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.set_tool_mode(ToolMode::Select);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.highlight_tool_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.set_tool_mode(ToolMode::Highlight);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.pen_tool_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.set_tool_mode(ToolMode::Pen);
+                }
+            });
+        }
+        for (idx, button) in self.swatch_buttons.iter().enumerate() {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    match window.tool_mode.get() {
+                        ToolMode::Pen => {
+                            window.pen_color_idx.set(idx);
+                        }
+                        ToolMode::Highlight => {
+                            window.highlight_color_idx.set(idx);
+                        }
+                        ToolMode::Select => {
+                            window.highlight_color_idx.set(idx);
+                            window.tool_mode.set(ToolMode::Highlight);
+                        }
+                    }
+                    window.refresh_tool_ui();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.undo_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.undo_annotation();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.clear_page_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.clear_current_page_annotations();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.export_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.choose_export_pdf();
                 }
             });
         }
@@ -1028,15 +1576,31 @@ impl ReaderWindow {
 
     fn wire_viewport_events(self: &Rc<Self>) {
         for adjustment in [self.scrolled.hadjustment(), self.scrolled.vadjustment()] {
+            {
+                let weak = Rc::downgrade(self);
+                adjustment.connect_changed(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.on_viewport_changed();
+                    }
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                adjustment.connect_page_size_notify(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.on_viewport_changed();
+                    }
+                });
+            }
+        }
+        {
             let weak = Rc::downgrade(self);
-            adjustment.connect_changed(move |_| {
+            self.scrolled.vadjustment().connect_value_changed(move |_| {
                 if let Some(window) = weak.upgrade() {
-                    window.on_viewport_changed();
+                    window.on_scroll_changed();
                 }
             });
         }
-        // Moving to a display with a different scale factor re-renders the
-        // current page at the matching HiDPI resolution.
         let weak = Rc::downgrade(self);
         self.window
             .window()
@@ -1072,15 +1636,15 @@ impl ReaderWindow {
                             window.open_search();
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::plus
-                        | gdk::Key::equal
-                        | gdk::Key::KP_Add => {
+                        gdk::Key::e | gdk::Key::E => {
+                            window.choose_export_pdf();
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
                             window.zoom_in();
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::minus
-                        | gdk::Key::underscore
-                        | gdk::Key::KP_Subtract => {
+                        gdk::Key::minus | gdk::Key::underscore | gdk::Key::KP_Subtract => {
                             window.zoom_out();
                             return glib::Propagation::Stop;
                         }
@@ -1091,16 +1655,41 @@ impl ReaderWindow {
                         _ => {}
                     }
                 }
-                if keyval == gdk::Key::Escape && window.search_revealer.reveals_child() {
-                    window.close_search();
-                    return glib::Propagation::Stop;
-                }
                 let focus = gtk::prelude::GtkWindowExt::focus(window.window.window());
                 let editing = focus.as_ref().is_some_and(|widget| {
                     widget.is::<gtk::Entry>()
                         || widget.is::<gtk::SearchEntry>()
                         || widget.is::<gtk::Text>()
                 });
+                if ctrl && !alt && !editing {
+                    match keyval {
+                        gdk::Key::c | gdk::Key::C => {
+                            if window.selected_text_string().is_some() {
+                                window.copy_selection_or_page();
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                        gdk::Key::z | gdk::Key::Z => {
+                            if window.undo_annotation() {
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if keyval == gdk::Key::Escape {
+                    if window.search_revealer.reveals_child() {
+                        window.close_search();
+                        return glib::Propagation::Stop;
+                    }
+                    if window.selection.borrow().is_some() {
+                        if let Some(sel) = window.selection.borrow_mut().take() {
+                            window.queue_draw_page(sel.page);
+                        }
+                        window.refresh_status();
+                        return glib::Propagation::Stop;
+                    }
+                }
                 if editing {
                     return glib::Propagation::Proceed;
                 }
@@ -1154,9 +1743,109 @@ impl ReaderWindow {
             &self.find_button,
             &self.copy_button,
             &self.sidebar_copy_button,
+            &self.select_tool_button,
+            &self.highlight_tool_button,
+            &self.pen_tool_button,
+            &self.undo_button,
+            &self.clear_page_button,
+            &self.export_button,
         ] {
             widget.set_sensitive(enabled);
         }
+        for button in &self.swatch_buttons {
+            button.set_sensitive(enabled);
+        }
+    }
+
+    fn set_tool_mode(&self, mode: ToolMode) {
+        self.tool_mode.set(mode);
+        if mode != ToolMode::Select
+            && let Some(sel) = self.selection.borrow_mut().take()
+        {
+            self.queue_draw_page(sel.page);
+        }
+        self.refresh_tool_ui();
+    }
+
+    fn refresh_tool_ui(&self) {
+        let mode = self.tool_mode.get();
+        set_active(&self.select_tool_button, mode == ToolMode::Select);
+        set_active(&self.highlight_tool_button, mode == ToolMode::Highlight);
+        set_active(&self.pen_tool_button, mode == ToolMode::Pen);
+
+        let cursor_name = match mode {
+            ToolMode::Select => "text",
+            ToolMode::Highlight | ToolMode::Pen => "crosshair",
+        };
+        for slot in self.page_slots.borrow().iter() {
+            slot.drawing.set_cursor_from_name(Some(cursor_name));
+        }
+
+        let (palette, active_idx) = match mode {
+            ToolMode::Pen => (&PEN_COLORS, self.pen_color_idx.get()),
+            ToolMode::Select | ToolMode::Highlight => {
+                (&HIGHLIGHT_COLORS, self.highlight_color_idx.get())
+            }
+        };
+        for (idx, button) in self.swatch_buttons.iter().enumerate() {
+            let (name, rgb) = palette[idx];
+            button.set_tooltip_text(Some(name));
+            if idx == active_idx && mode != ToolMode::Select {
+                button.add_css_class("reader-swatch-active");
+            } else {
+                button.remove_css_class("reader-swatch-active");
+            }
+            if let Some(dot) = button.child().and_then(|c| c.downcast::<DrawingArea>().ok()) {
+                dot.set_draw_func(move |_area, cr, w, h| {
+                    let cx = f64::from(w) / 2.0;
+                    let cy = f64::from(h) / 2.0;
+                    let r = cx.min(cy) - 1.0;
+                    cr.arc(cx, cy, r.max(1.0), 0.0, std::f64::consts::TAU);
+                    cr.set_source_rgb(rgb[0], rgb[1], rgb[2]);
+                    let _ = cr.fill();
+                });
+                dot.queue_draw();
+            }
+        }
+        self.refresh_annotation_ui();
+    }
+
+    fn refresh_annotation_ui(&self) {
+        let is_pdf = self.document.borrow().as_ref().is_some_and(Document::is_pdf);
+        let store = self.annotations.borrow();
+        let total = store.len();
+        let on_page = store.count_on_page(self.page.get());
+        self.undo_button.set_sensitive(is_pdf && total > 0);
+        self.clear_page_button.set_sensitive(is_pdf && on_page > 0);
+        self.export_button.set_sensitive(is_pdf);
+        if total == 0 {
+            self.annotation_count_label.set_label("");
+        } else if total == 1 {
+            self.annotation_count_label.set_label("1 mark");
+        } else {
+            self.annotation_count_label.set_label(&format!("{total} marks"));
+        }
+    }
+
+    fn undo_annotation(&self) -> bool {
+        let Some(stroke) = self.annotations.borrow_mut().undo() else {
+            return false;
+        };
+        self.queue_draw_page(stroke.page);
+        self.refresh_annotation_ui();
+        self.show_status_message("Undid last mark");
+        true
+    }
+
+    fn clear_current_page_annotations(&self) {
+        let page = self.page.get();
+        let removed = self.annotations.borrow_mut().clear_page(page);
+        if removed == 0 {
+            return;
+        }
+        self.queue_draw_page(page);
+        self.refresh_annotation_ui();
+        self.show_status_message(&format!("Cleared marks on page {page}"));
     }
 
     fn choose_open_document(self: &Rc<Self>) {
@@ -1217,7 +1906,77 @@ impl ReaderWindow {
         picker.present();
     }
 
-    fn toggle_sidebar(&self) {
+    fn choose_export_pdf(self: &Rc<Self>) {
+        let Some(Document::Pdf { path, geometries, .. }) = self.document.borrow().clone() else {
+            return;
+        };
+        let qpdf = match self.tools.require_qpdf() {
+            Ok(tool) => tool.to_path_buf(),
+            Err(message) => {
+                show_error_dialog(self.window.window(), "Export PDF Unavailable", &message);
+                return;
+            }
+        };
+        let picker = TupaiFilePicker::new(Some(self.window.window()), TupaiFilePickerMode::SaveFile);
+        picker.set_title("Export Annotated PDF");
+        picker.set_accept_label("Export");
+        picker.set_filters(&[TupaiFileFilter {
+            label: "PDF documents".to_string(),
+            patterns: vec!["*.pdf".to_string()],
+        }]);
+        if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
+            picker.set_initial_folder(parent);
+        }
+        picker.set_initial_name(&annotate::suggested_export_name(&path));
+
+        let weak = Rc::downgrade(self);
+        let input_path = path;
+        let sizes: Vec<(f64, f64)> = geometries.iter().map(|g| (g.width_pt, g.height_pt)).collect();
+        let rots: Vec<i32> = geometries.iter().map(|g| g.rotation).collect();
+        picker.connect_accept(move |paths| {
+            let Some(mut output_path) = paths.into_iter().next() else {
+                return;
+            };
+            if output_path.extension().is_none() {
+                output_path.set_extension("pdf");
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if annotate::paths_match(&input_path, &output_path) {
+                show_error_dialog(
+                    window.window.window(),
+                    "Choose a Different File",
+                    "Reader will not overwrite the original PDF. Choose a new file name to export your annotated copy.",
+                );
+                return;
+            }
+            let overlay = annotate::build_overlay_pdf(&sizes, &rots, &window.annotations.borrow());
+            let token = window.generation.current();
+            window.start_loading("Exporting annotated PDF…");
+            window.begin_job();
+            let tx = window.job_tx.clone();
+            let input_clone = input_path.clone();
+            let qpdf_clone = qpdf.clone();
+            let output_clone = output_path.clone();
+            std::thread::spawn(move || {
+                let result = annotate::export_annotated_pdf(
+                    &qpdf_clone,
+                    &input_clone,
+                    &output_clone,
+                    &overlay,
+                );
+                let _ = tx.send(JobResult::ExportPdf {
+                    token,
+                    output: output_clone,
+                    result,
+                });
+            });
+        });
+        picker.present();
+    }
+
+    fn toggle_sidebar(self: &Rc<Self>) {
         if self.document.borrow().is_none() {
             return;
         }
@@ -1229,6 +1988,31 @@ impl ReaderWindow {
         } else {
             self.window.clear_sidebar();
             self.sidebar_button.remove_css_class("reader-tool-active");
+        }
+        // Re-center and re-fit on the next idle tick even for short,
+        // non-scrollable PDFs where GTK may not emit a scroll adjustment change.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.last_viewport.set((0.0, 0.0));
+            window.scrolled.queue_resize();
+            window.pages_box.queue_resize();
+            window.on_viewport_changed();
+            window.clamp_horizontal_scroll();
+        });
+    }
+
+    fn clamp_horizontal_scroll(&self) {
+        let hadj = self.scrolled.hadjustment();
+        let max_scroll = (hadj.upper() - hadj.page_size()).max(0.0);
+        if max_scroll <= 0.5 {
+            if hadj.value() != 0.0 {
+                hadj.set_value(0.0);
+            }
+        } else if hadj.value() > max_scroll {
+            hadj.set_value(max_scroll);
         }
     }
 
@@ -1254,15 +2038,23 @@ impl ReaderWindow {
             &self.fit_width_button,
             &self.fit_page_button,
             &self.rotate_button,
+            &self.select_tool_button,
+            &self.highlight_tool_button,
+            &self.pen_tool_button,
         ] {
             widget.set_sensitive(is_pdf);
         }
+        for button in &self.swatch_buttons {
+            button.set_sensitive(is_pdf);
+        }
+        self.annotate_bar.set_visible(is_pdf);
         self.find_button.set_sensitive(true);
         self.copy_button.set_sensitive(true);
         self.sidebar_copy_button.set_sensitive(true);
         self.sidebar_button.set_sensitive(true);
         self.update_page_ui();
         self.update_zoom_ui();
+        self.refresh_annotation_ui();
         self.refresh_status();
     }
 
@@ -1312,7 +2104,8 @@ impl ReaderWindow {
                 self.info_size
                     .set_label(&format!("Size: {size} bytes · {lines} lines"));
                 self.info_version.set_visible(false);
-                self.info_file.set_label(&format!("File: {}", path.display()));
+                self.info_file
+                    .set_label(&format!("File: {}", path.display()));
                 self.info_file
                     .set_tooltip_text(Some(&path.display().to_string()));
             }
@@ -1345,11 +2138,7 @@ impl ReaderWindow {
         if rows.is_empty() {
             return;
         }
-        let index = if page == 0 {
-            0
-        } else {
-            (page - 1) as usize
-        };
+        let index = if page == 0 { 0 } else { (page - 1) as usize };
         if let Some(row) = rows.get(index) {
             self.page_list.select_row(Some(row));
         }
@@ -1367,6 +2156,7 @@ impl ReaderWindow {
         self.prev_button.set_sensitive(is_pdf && page > 1);
         self.next_button.set_sensitive(is_pdf && page < total);
         self.select_sidebar_page(page);
+        self.refresh_annotation_ui();
     }
 
     fn update_zoom_ui(&self) {
@@ -1416,8 +2206,10 @@ impl ReaderWindow {
     }
 
     fn stop_loading(&self) {
-        self.loading_spinner.stop();
-        self.loading_spinner.set_visible(false);
+        if self.in_flight.borrow().is_empty() {
+            self.loading_spinner.stop();
+            self.loading_spinner.set_visible(false);
+        }
     }
 
     fn show_status_error(&self, message: &str) {
@@ -1432,21 +2224,6 @@ impl ReaderWindow {
         self.status_label.set_label(message);
     }
 
-    fn clear_page_surface(&self) {
-        *self.page_surface.borrow_mut() = None;
-        self.displayed_page.set(0);
-        self.page_drawing.queue_draw();
-    }
-
-    fn display_png(&self, page: u32, bytes: &[u8], rotation: u16) -> Result<(), String> {
-        let pixbuf = decode_and_rotate(bytes, rotation)?;
-        let surface = pixbuf_to_surface(&pixbuf)?;
-        *self.page_surface.borrow_mut() = Some(surface);
-        self.displayed_page.set(page);
-        self.page_drawing.queue_draw();
-        Ok(())
-    }
-
     fn viewport_size(&self) -> (f64, f64) {
         (
             self.scrolled.hadjustment().page_size(),
@@ -1454,7 +2231,11 @@ impl ReaderWindow {
         )
     }
 
-    fn compute_fit_zoom(&self, info: &PdfInfo, rotation_deg: i32) -> f64 {
+    fn compute_fit_zoom(&self, info: &PdfInfo, view_rotation_deg: i32) -> f64 {
+        let rel_rot = i32::from(annotate::relative_rotation(
+            state::normalize_rotation(view_rotation_deg),
+            info.page_rotation,
+        ));
         match self.fit_mode.get() {
             FitMode::Free => self.zoom.get(),
             FitMode::FitWidth => {
@@ -1462,13 +2243,8 @@ impl ReaderWindow {
                 if viewport_width <= 1.0 {
                     1.0
                 } else {
-                    let available = (viewport_width - 2.0 * PAGE_MARGIN).max(1.0);
-                    state::fit_width_zoom(
-                        available,
-                        info.page_width_pt,
-                        info.page_height_pt,
-                        rotation_deg,
-                    )
+                    let available = (viewport_width - 2.0 * PAGE_MARGIN - 8.0).max(1.0);
+                    state::fit_width_zoom(available, info.page_width_pt, info.page_height_pt, rel_rot)
                 }
             }
             FitMode::FitPage => {
@@ -1476,14 +2252,14 @@ impl ReaderWindow {
                 if viewport_width <= 1.0 || viewport_height <= 1.0 {
                     1.0
                 } else {
-                    let available_width = (viewport_width - 2.0 * PAGE_MARGIN).max(1.0);
-                    let available_height = (viewport_height - 2.0 * PAGE_MARGIN).max(1.0);
+                    let available_width = (viewport_width - 2.0 * PAGE_MARGIN - 8.0).max(1.0);
+                    let available_height = (viewport_height - 2.0 * PAGE_MARGIN - 8.0).max(1.0);
                     state::fit_page_zoom(
                         available_width,
                         available_height,
                         info.page_width_pt,
                         info.page_height_pt,
-                        rotation_deg,
+                        rel_rot,
                     )
                 }
             }
@@ -1502,72 +2278,191 @@ impl ReaderWindow {
             return;
         }
         self.last_viewport.set((width, height));
-        if matches!(*self.document.borrow(), Some(Document::Pdf { .. }))
-            && self.fit_mode.get() != FitMode::Free
-        {
+        if matches!(*self.document.borrow(), Some(Document::Pdf { .. })) {
             self.reflowing.set(true);
-            self.apply_view();
+            if self.fit_mode.get() != FitMode::Free {
+                self.apply_view();
+            } else {
+                self.render_visible_pages();
+            }
+            self.clamp_horizontal_scroll();
             self.reflowing.set(false);
         }
     }
 
+    fn on_scroll_changed(self: &Rc<Self>) {
+        if self.syncing_scroll.get() {
+            return;
+        }
+        if !matches!(*self.document.borrow(), Some(Document::Pdf { .. })) {
+            return;
+        }
+        self.sync_page_from_scroll();
+        self.render_visible_pages();
+    }
+
+    fn sync_page_from_scroll(&self) {
+        let vadj = self.scrolled.vadjustment();
+        let center_y = vadj.value() + vadj.page_size() * 0.45 - PAGE_MARGIN;
+        let slots = self.page_slots.borrow();
+        if slots.is_empty() {
+            return;
+        }
+        let mut current = slots[0].page;
+        for slot in slots.iter() {
+            let top = slot.layout_y.get();
+            let bottom = top + slot.layout_h.get();
+            if center_y >= top - f64::from(PAGE_GAP) * 0.5 && center_y <= bottom + f64::from(PAGE_GAP) * 0.5
+            {
+                current = slot.page;
+                break;
+            }
+            if center_y > bottom {
+                current = slot.page;
+            }
+        }
+        drop(slots);
+        if current != self.page.get() {
+            self.page.set(current);
+            self.update_page_ui();
+            self.refresh_status();
+        }
+    }
+
+    fn visible_page_range(&self) -> (usize, usize) {
+        let slots = self.page_slots.borrow();
+        if slots.is_empty() {
+            return (0, 0);
+        }
+        let vadj = self.scrolled.vadjustment();
+        let view_top = (vadj.value() - PAGE_MARGIN).max(0.0);
+        let view_bottom = view_top + vadj.page_size().max(900.0);
+        let mut first: Option<usize> = None;
+        let mut last = 0usize;
+        for (idx, slot) in slots.iter().enumerate() {
+            let top = slot.layout_y.get();
+            let bottom = top + slot.layout_h.get();
+            if bottom >= view_top && top <= view_bottom {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = idx;
+            }
+        }
+        let start = first.unwrap_or_else(|| self.page.get().saturating_sub(1) as usize);
+        let end = if first.is_some() { last } else { start };
+        let buffered_start = start.saturating_sub(PREFETCH_PAGES);
+        let buffered_end = (end + PREFETCH_PAGES).min(slots.len() - 1);
+        (buffered_start, buffered_end)
+    }
+
     fn apply_view(self: &Rc<Self>) {
-        let Some(doc) = self.document.borrow().clone() else {
+        let Some(Document::Pdf { info, .. }) = self.document.borrow().clone() else {
             return;
         };
-        let Document::Pdf { path, info, .. } = doc else {
-            return;
-        };
-        let rotation_deg = i32::from(self.rotation.get());
+        let view_rot = self.rotation.get();
         if self.fit_mode.get() != FitMode::Free {
-            let zoom = self.compute_fit_zoom(&info, rotation_deg);
+            let zoom = self.compute_fit_zoom(&info, i32::from(view_rot));
             self.zoom.set(zoom);
         }
         let zoom = self.zoom.get();
         self.update_zoom_ui();
-        let (css_width, css_height) = state::page_css_size(
-            info.page_width_pt,
-            info.page_height_pt,
-            rotation_deg,
-            zoom,
-        );
-        let width = css_width.round().max(1.0) as i32;
-        let height = css_height.round().max(1.0) as i32;
-        self.page_drawing.set_size_request(width, height);
-        let scale = self.window.window().scale_factor().max(1);
-        let dpi = state::render_dpi(zoom, scale);
-        let page = self.page.get();
-        let key = PageKey { page, dpi };
-        self.current_render_key.set(Some(key));
-        self.status_label.remove_css_class("reader-status-error");
-        if let Some(bytes) = self.page_cache.borrow_mut().get(&key) {
-            self.stop_loading();
-            match self.display_png(page, &bytes, self.rotation.get()) {
-                Ok(()) => self.refresh_status(),
-                Err(error) => self.show_status_error(&error),
-            }
+
+        // Update each stacked page widget's exact CSS dimensions and track Y offsets.
+        let mut y_cursor = 0.0_f64;
+        for slot in self.page_slots.borrow().iter() {
+            let rel_rot = i32::from(annotate::relative_rotation(view_rot, slot.base_rotation));
+            let (css_w, css_h) = state::page_css_size(slot.width_pt, slot.height_pt, rel_rot, zoom);
+            let w = css_w.round().max(1.0) as i32;
+            let h = css_h.round().max(1.0) as i32;
+            slot.drawing.set_content_width(w);
+            slot.drawing.set_content_height(h);
+            slot.drawing.set_size_request(w, h);
+            slot.layout_y.set(y_cursor);
+            slot.layout_h.set(f64::from(h));
+            slot.drawing.queue_draw();
+            y_cursor += f64::from(h) + f64::from(PAGE_GAP);
+        }
+        self.pages_box.queue_resize();
+        self.clamp_horizontal_scroll();
+        self.render_visible_pages();
+        self.refresh_status();
+    }
+
+    fn render_visible_pages(self: &Rc<Self>) {
+        let Some(Document::Pdf { path, .. }) = self.document.borrow().clone() else {
             return;
-        }
-        if self.displayed_page.get() != page {
-            self.clear_page_surface();
-        }
+        };
         let Some(pdftoppm) = self.tools.pdftoppm.clone() else {
             self.show_status_error(&missing_tool_message(&["pdftoppm"]));
             return;
         };
-        self.start_loading(&format!("Rendering page {page}…"));
+        let zoom = self.zoom.get();
+        let scale = self.window.window().scale_factor().max(1);
+        let dpi = state::render_dpi(zoom, scale);
+        let view_rot = self.rotation.get();
+        let (start, end) = self.visible_page_range();
+        let slots_len = self.page_slots.borrow().len();
+        if slots_len == 0 {
+            return;
+        }
         let token = self.generation.current();
-        self.begin_job();
-        let tx = self.job_tx.clone();
-        std::thread::spawn(move || {
-            let result = backend::render_page_png(&pdftoppm, &path, page, dpi);
-            let _ = tx.send(JobResult::Page {
-                token,
-                page,
-                dpi,
-                result,
+        for idx in start..=end.min(slots_len - 1) {
+            let (page, rel_rot, already_ready) = {
+                let slots = self.page_slots.borrow();
+                let slot = &slots[idx];
+                let key = PageKey {
+                    page: slot.page,
+                    dpi,
+                };
+                let rel_rot = annotate::relative_rotation(view_rot, slot.base_rotation);
+                let ready = slot.rendered_key.get() == Some(key)
+                    && slot.rendered_rotation.get() == rel_rot
+                    && slot.surface.borrow().is_some();
+                (slot.page, rel_rot, ready)
+            };
+            if already_ready {
+                continue;
+            }
+            let key = PageKey { page, dpi };
+            if let Some(bytes) = self.page_cache.borrow_mut().get(&key) {
+                self.display_page_png(page, key, &bytes, rel_rot);
+                continue;
+            }
+            if !self.in_flight.borrow_mut().insert(key) {
+                continue;
+            }
+            self.start_loading(&format!("Rendering page {page}…"));
+            self.begin_job();
+            let tx = self.job_tx.clone();
+            let tool = pdftoppm.clone();
+            let pdf_path = path.clone();
+            std::thread::spawn(move || {
+                let result = backend::render_page_png(&tool, &pdf_path, page, dpi);
+                let _ = tx.send(JobResult::Page {
+                    token,
+                    page,
+                    dpi,
+                    rotation: rel_rot,
+                    result,
+                });
             });
-        });
+        }
+    }
+
+    fn display_page_png(&self, page: u32, key: PageKey, bytes: &[u8], rel_rot: u16) {
+        let Ok(pixbuf) = decode_and_rotate(bytes, rel_rot) else {
+            return;
+        };
+        let Ok(surface) = pixbuf_to_surface(&pixbuf) else {
+            return;
+        };
+        if let Some(slot) = self.page_slots.borrow().get(page.saturating_sub(1) as usize) {
+            *slot.surface.borrow_mut() = Some(surface);
+            slot.rendered_key.set(Some(key));
+            slot.rendered_rotation.set(rel_rot);
+            slot.drawing.queue_draw();
+        }
     }
 
     fn begin_job(self: &Rc<Self>) {
@@ -1615,31 +2510,35 @@ impl ReaderWindow {
                 token,
                 page,
                 dpi,
+                rotation,
                 result,
             } => {
+                let key = PageKey { page, dpi };
+                self.in_flight.borrow_mut().remove(&key);
                 if !self.generation.is_current(token) {
                     return;
                 }
-                let key = PageKey { page, dpi };
                 match result {
                     Ok(bytes) => {
                         let bytes = Arc::new(bytes);
-                        self.page_cache
-                            .borrow_mut()
-                            .insert(key, Arc::clone(&bytes));
-                        if self.current_render_key.get() == Some(key) {
+                        self.page_cache.borrow_mut().insert(key, Arc::clone(&bytes));
+                        let expected_rel_rot = self
+                            .page_slots
+                            .borrow()
+                            .get(page.saturating_sub(1) as usize)
+                            .map(|slot| {
+                                annotate::relative_rotation(self.rotation.get(), slot.base_rotation)
+                            })
+                            .unwrap_or(rotation);
+                        self.display_page_png(page, key, &bytes, expected_rel_rot);
+                        if self.in_flight.borrow().is_empty() {
                             self.stop_loading();
-                            match self.display_png(page, &bytes, self.rotation.get()) {
-                                Ok(()) => self.refresh_status(),
-                                Err(error) => self.show_status_error(&error),
-                            }
+                            self.refresh_status();
                         }
                     }
                     Err(error) => {
-                        if self.current_render_key.get() == Some(key) {
-                            self.show_status_error(&format!(
-                                "Could not render page {page}: {error}"
-                            ));
+                        if self.in_flight.borrow().is_empty() {
+                            self.show_status_error(&format!("Could not render page {page}: {error}"));
                         }
                     }
                 }
@@ -1684,6 +2583,41 @@ impl ReaderWindow {
                     }
                 }
             }
+            JobResult::PageWords {
+                token,
+                page,
+                result,
+            } => {
+                if !self.generation.is_current(token) {
+                    return;
+                }
+                if let Ok(words) = result
+                    && let Some(slot) = self.page_slots.borrow().get(page.saturating_sub(1) as usize)
+                {
+                    *slot.words.borrow_mut() = Some(words);
+                    slot.drawing.queue_draw();
+                }
+            }
+            JobResult::ExportPdf {
+                token,
+                output,
+                result,
+            } => {
+                if !self.generation.is_current(token) {
+                    return;
+                }
+                self.stop_loading();
+                match result {
+                    Ok(()) => {
+                        let name = file_name_of(&output);
+                        self.show_status_message(&format!("Exported annotated PDF to {name}"));
+                    }
+                    Err(error) => {
+                        self.show_status_error(&error);
+                        show_error_dialog(self.window.window(), "Export PDF Failed", &error);
+                    }
+                }
+            }
         }
     }
 
@@ -1694,6 +2628,17 @@ impl ReaderWindow {
             let result = backend::extract_document_pages(&tool, &path);
             let _ = tx.send(JobResult::TextIndex { token, result });
         });
+    }
+
+    fn copy_selection_or_page(self: &Rc<Self>) {
+        if let Some(selected) = self.selected_text_string()
+            && !selected.is_empty()
+        {
+            self.copy_to_clipboard(&selected);
+            self.show_status_message("Copied selected text");
+            return;
+        }
+        self.copy_page_text();
     }
 
     fn copy_page_text(self: &Rc<Self>) {
@@ -1750,26 +2695,26 @@ impl ReaderWindow {
             return;
         }
         let target = state::clamp_page(page, total);
-        let changed = target != self.page.get();
         self.page.set(target);
         self.update_page_ui();
         if !doc.is_pdf() {
             self.refresh_status();
             return;
         }
-        if changed {
-            self.apply_view();
-            let vadj = self.scrolled.vadjustment();
-            vadj.set_value(0.0);
-            let weak = Rc::downgrade(self);
-            glib::idle_add_local_once(move || {
-                if let Some(window) = weak.upgrade() {
-                    window.scrolled.vadjustment().set_value(0.0);
-                }
-            });
-        } else {
-            self.refresh_status();
-        }
+        let target_y = self
+            .page_slots
+            .borrow()
+            .get(target.saturating_sub(1) as usize)
+            .map(|slot| slot.layout_y.get() + PAGE_MARGIN - 8.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        self.syncing_scroll.set(true);
+        let vadj = self.scrolled.vadjustment();
+        let max_scroll = (vadj.upper() - vadj.page_size()).max(0.0);
+        vadj.set_value(target_y.min(max_scroll));
+        self.syncing_scroll.set(false);
+        self.render_visible_pages();
+        self.refresh_status();
     }
 
     fn step_page(self: &Rc<Self>, delta: i32) {
@@ -1999,6 +2944,46 @@ impl ReaderWindow {
     }
 }
 
+fn draw_stroke(
+    cr: &cairo::Context,
+    stroke: &AnnotationStroke,
+    width: f64,
+    height: f64,
+    disp_w_px: f64,
+    rel_rot: u16,
+) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    cr.save().ok();
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_width((stroke.width_norm * disp_w_px).max(1.0));
+    let [r, g, b] = stroke.color;
+    match stroke.kind {
+        StrokeKind::Highlight => {
+            cr.set_operator(cairo::Operator::Multiply);
+            cr.set_source_rgba(r, g, b, HIGHLIGHT_ALPHA);
+        }
+        StrokeKind::Pen => {
+            cr.set_operator(cairo::Operator::Over);
+            cr.set_source_rgba(r, g, b, 1.0);
+        }
+    }
+    let (x0, y0) = annotate::doc_to_screen_norm(stroke.points[0].0, stroke.points[0].1, rel_rot);
+    cr.move_to(x0 * width, y0 * height);
+    if stroke.points.len() == 1 {
+        cr.line_to(x0 * width, y0 * height);
+    } else {
+        for &(dx, dy) in &stroke.points[1..] {
+            let (sx, sy) = annotate::doc_to_screen_norm(dx, dy, rel_rot);
+            cr.line_to(sx * width, sy * height);
+        }
+    }
+    let _ = cr.stroke();
+    cr.restore().ok();
+}
+
 fn header_icon_button(icon_name: &str, tooltip: &str) -> Button {
     let button = Button::from_icon_name(icon_name);
     button.set_tooltip_text(Some(tooltip));
@@ -2014,6 +2999,16 @@ fn header_text_button(label: &str, tooltip: &str) -> Button {
     button.set_tooltip_text(Some(tooltip));
     button.set_valign(Align::Center);
     button.add_css_class("reader-header-button");
+    button.add_css_class(style::FLAT);
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
+}
+
+fn tool_button(label: &str, tooltip: &str) -> Button {
+    let button = Button::with_label(label);
+    button.set_tooltip_text(Some(tooltip));
+    button.set_valign(Align::Center);
+    button.add_css_class("reader-tool-button");
     button.add_css_class(style::FLAT);
     button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
     button
@@ -2083,7 +3078,7 @@ fn decode_and_rotate(bytes: &[u8], rotation_deg: u16) -> Result<Pixbuf, String> 
     let stream = gio::MemoryInputStream::from_bytes(&glib_bytes);
     let pixbuf = Pixbuf::from_stream(&stream, None::<&gio::Cancellable>)
         .map_err(|error| format!("Could not decode rendered page image: {error}"))?;
-    let rotated = match (rotation_deg % 360) as u16 {
+    let rotated = match rotation_deg % 360 {
         0 => Some(pixbuf),
         90 => pixbuf.rotate_simple(PixbufRotation::Clockwise),
         180 => pixbuf.rotate_simple(PixbufRotation::Upsidedown),
@@ -2138,14 +3133,8 @@ fn pixbuf_to_surface(pixbuf: &Pixbuf) -> Result<cairo::ImageSurface, String> {
     }
     let stride = i32::try_from(width_usize * 4)
         .map_err(|_| "Rendered page image is too wide".to_string())?;
-    cairo::ImageSurface::create_for_data(
-        pixels,
-        cairo::Format::ARgb32,
-        width,
-        height,
-        stride,
-    )
-    .map_err(|error| format!("Could not prepare rendered page image: {error}"))
+    cairo::ImageSurface::create_for_data(pixels, cairo::Format::ARgb32, width, height, stride)
+        .map_err(|error| format!("Could not prepare rendered page image: {error}"))
 }
 
 #[cfg(test)]
@@ -2190,10 +3179,7 @@ mod tests {
         }
     }
 
-    fn build_window(
-        tag: &str,
-        initial: Option<&Path>,
-    ) -> (Rc<ReaderWindow>, Fixture) {
+    fn build_window(tag: &str, initial: Option<&Path>) -> (Rc<ReaderWindow>, Fixture) {
         let fixture = Fixture::new(tag);
         let theme = ThemeManager::install_with_path(fixture.config.clone());
         let count = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2237,19 +3223,18 @@ mod tests {
 
     fn minimal_pdf() -> Vec<u8> {
         let content = b"BT /F1 18 Tf 72 720 Td (Hello Reader) Tj ET";
-        let mut objects: Vec<Vec<u8>> = Vec::new();
-        objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-        objects.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
-        objects.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec());
-        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-        objects.push(
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
             [
                 format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(),
                 content,
                 b"\nendstream",
             ]
             .concat(),
-        );
+        ];
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::with_capacity(objects.len());
         for (index, object) in objects.iter().enumerate() {
@@ -2304,10 +3289,7 @@ mod tests {
             return;
         }
         let (window, _fixture) = build_window("empty", None);
-        assert_eq!(
-            window.stack.visible_child_name().as_deref(),
-            Some("empty")
-        );
+        assert_eq!(window.stack.visible_child_name().as_deref(), Some("empty"));
         assert_eq!(window.empty_title.text(), "Open a Document");
         assert_eq!(window.page_total_label.text(), "/ 0");
         assert!(!window.prev_button.is_sensitive());
@@ -2316,6 +3298,7 @@ mod tests {
         assert!(!window.sidebar_button.is_sensitive());
         assert!(!window.find_button.is_sensitive());
         assert!(!window.copy_button.is_sensitive());
+        assert!(!window.export_button.is_sensitive());
         assert_eq!(button_text(&window.zoom_label), "100%");
         assert_eq!(window.window.window().title().as_deref(), Some("Reader"));
         assert_eq!(APP_NAME, "Reader");
@@ -2360,16 +3343,15 @@ mod tests {
         assert!(!window.rotate_button.is_sensitive());
         assert!(!window.prev_button.is_sensitive());
         assert!(!window.next_button.is_sensitive());
+        assert!(!window.export_button.is_sensitive());
         assert!(window.window.window().title().unwrap().starts_with("Reader — "));
 
-        // Recent list and settings were persisted to the explicit test paths.
         assert_eq!(state::load_recent_from(&fixture.recent), vec![text_path.clone()]);
         assert_eq!(
             state::load_settings(&fixture.settings).last_dir,
             Some(fixture.dir.clone())
         );
 
-        // Find across the fallback text view.
         window.open_search();
         assert!(window.search_revealer.reveals_child());
         window.search_entry.set_text("hello");
@@ -2401,10 +3383,7 @@ mod tests {
         }
         let (window, fixture) = build_window("missing", None);
         window.open_path(fixture.dir.join("does-not-exist.pdf"));
-        assert_eq!(
-            window.stack.visible_child_name().as_deref(),
-            Some("empty")
-        );
+        assert_eq!(window.stack.visible_child_name().as_deref(), Some("empty"));
         assert_eq!(window.empty_title.text(), "Could Not Open Document");
         assert!(window.empty_subtitle.text().contains("does not exist"));
 
@@ -2412,11 +3391,11 @@ mod tests {
         std::fs::write(&unsupported, b"not supported").expect("fixture");
         window.open_path(unsupported);
         assert!(window.empty_subtitle.text().contains("not a supported document"));
-        assert_eq!(window.document.borrow().is_none(), true);
+        assert!(window.document.borrow().is_none());
     }
 
     #[gtk::test]
-    fn opens_pdf_renders_page_supports_navigation_zoom_rotate_and_search() {
+    fn opens_pdf_renders_page_supports_navigation_zoom_rotate_annotate_and_search() {
         if gtk::init().is_err() || gdk::Display::default().is_none() {
             return;
         }
@@ -2451,13 +3430,18 @@ mod tests {
         assert!(window.rotate_button.is_sensitive());
         assert!(window.find_button.is_sensitive());
         assert!(window.copy_button.is_sensitive());
+        assert!(window.export_button.is_sensitive());
         assert!(!window.prev_button.is_sensitive());
         assert!(!window.next_button.is_sensitive());
 
-        // Background render fills the cached surface.
+        // Background render fills the first page slot.
         assert!(
             pump_until(
-                || window.page_surface.borrow().is_some()
+                || window
+                    .page_slots
+                    .borrow()
+                    .first()
+                    .is_some_and(|slot| slot.surface.borrow().is_some())
                     && window.status_label.text().contains("Page 1 of 1"),
                 Duration::from_secs(5)
             ),
@@ -2489,6 +3473,44 @@ mod tests {
         window.rotate_cw();
         assert_eq!(window.rotation.get(), 0);
 
+        // Annotation tools and undo update toolbar state.
+        window.set_tool_mode(ToolMode::Highlight);
+        assert_eq!(window.tool_mode.get(), ToolMode::Highlight);
+        window.annotations.borrow_mut().push(AnnotationStroke {
+            page: 1,
+            kind: StrokeKind::Highlight,
+            color: HIGHLIGHT_COLORS[0].1,
+            width_norm: DEFAULT_HIGHLIGHT_WIDTH_NORM,
+            points: vec![(0.1, 0.1), (0.4, 0.1)],
+        });
+        window.refresh_annotation_ui();
+        assert!(window.undo_button.is_sensitive());
+        assert!(window.clear_page_button.is_sensitive());
+        assert_eq!(window.annotation_count_label.text(), "1 mark");
+        assert!(window.undo_annotation());
+        assert!(!window.undo_button.is_sensitive());
+
+        // Word-level text selection resolves from pdftotext -bbox-layout.
+        window.ensure_page_words(1);
+        assert!(
+            pump_until(
+                || window
+                    .page_slots
+                    .borrow()
+                    .first()
+                    .is_some_and(|slot| slot.words.borrow().is_some()),
+                Duration::from_secs(5)
+            ),
+            "bbox words did not load"
+        );
+        *window.selection.borrow_mut() = Some(TextSelection {
+            page: 1,
+            start: (0.05, 0.05),
+            end: (0.5, 0.15),
+        });
+        let selected = window.selected_text_string().unwrap_or_default();
+        assert!(selected.contains("Hello"), "selected: {selected}");
+
         // Page entry accepts valid input and rejects junk.
         window.page_entry.set_text("5");
         window.jump_from_entry();
@@ -2517,11 +3539,12 @@ mod tests {
         ));
         window.close_search();
 
-        // Sidebar toggles and lists the page.
+        // Sidebar toggles and lists the page without losing horizontal centering.
         window.toggle_sidebar();
         assert_eq!(window.page_rows.borrow().len(), 1);
         assert!(window.sidebar_visible.get());
         window.toggle_sidebar();
+        assert!(!window.sidebar_visible.get());
 
         // Copy-page-text runs through pdftotext.
         window.copy_page_text();
@@ -2533,5 +3556,4 @@ mod tests {
             "copy text did not complete"
         );
     }
-
 }

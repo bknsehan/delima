@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotate;
 pub mod backend;
 pub mod state;
 pub mod ui;
