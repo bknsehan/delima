@@ -175,6 +175,120 @@ fn glass_tokens(
     (token(0.0), token(FLOAT_DELTA), token(CARD_DELTA))
 }
 
+/// Resolved opaque surface palette matching the active Tupai stylesheet.
+///
+/// Consumed by embedded surfaces that cannot read GTK CSS `@define-color`
+/// tokens directly (such as `GtkSourceView` style schemes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceTokens {
+    pub bg: String,
+    pub content: String,
+    pub chrome: String,
+    pub surface: String,
+    pub text: String,
+    pub text_muted: String,
+    pub border: String,
+    pub accent: String,
+}
+
+/// Computes the exact opaque [`SurfaceTokens`] matching [`theme_css_with_tone`].
+pub(crate) fn resolve_surface_tokens(
+    dark: bool,
+    accent: AccentColor,
+    tinted: bool,
+    wallpaper_tone: Option<WallpaperTone>,
+) -> SurfaceTokens {
+    let text = if dark { "#f0f0f3" } else { "#1c1c1e" }.to_string();
+    let text_muted = if dark { "#a2a2ac" } else { "#6e6e76" }.to_string();
+    if tinted {
+        let tone = |saturation: f64, lightness: f64| accent.tinted_tone(saturation, lightness).to_hex();
+        return if dark {
+            SurfaceTokens {
+                bg: tone(0.16, 0.105),
+                content: tone(0.17, 0.125),
+                chrome: tone(0.18, 0.145),
+                surface: tone(0.17, 0.13),
+                text,
+                text_muted,
+                border: tone(0.16, 0.215),
+                accent: accent.to_hex(),
+            }
+        } else {
+            SurfaceTokens {
+                bg: tone(0.32, 0.935),
+                content: tone(0.36, 0.96),
+                chrome: tone(0.34, 0.905),
+                surface: tone(0.38, 0.975),
+                text,
+                text_muted,
+                border: tone(0.26, 0.81),
+                accent: accent.to_hex(),
+            }
+        };
+    }
+    if let Some(tone) = wallpaper_tone
+        && wallpaper_palette(dark, tone).is_some()
+    {
+        let hue = tone.hue_degrees();
+        let base_saturation = tone.saturation_fraction();
+        let ambient_scale = 0.85 + 0.15 * tone.luminance_fraction();
+        let tone_at = |strength: f64, lightness: f64| {
+            AccentColor::from_hsl(
+                hue,
+                (base_saturation * strength * ambient_scale).min(1.0),
+                lightness,
+            )
+            .to_hex()
+        };
+        return if dark {
+            SurfaceTokens {
+                bg: tone_at(0.45, 0.105),
+                content: tone_at(0.25, 0.125),
+                chrome: tone_at(1.0, 0.145),
+                surface: tone_at(0.75, 0.13),
+                text,
+                text_muted,
+                border: tone_at(0.70, 0.215),
+                accent: accent.to_hex(),
+            }
+        } else {
+            SurfaceTokens {
+                bg: tone_at(0.45, 0.96),
+                content: tone_at(0.25, 0.98),
+                chrome: tone_at(1.0, 0.96),
+                surface: tone_at(0.75, 0.985),
+                text,
+                text_muted,
+                border: tone_at(0.70, 0.81),
+                accent: accent.to_hex(),
+            }
+        };
+    }
+    if dark {
+        SurfaceTokens {
+            bg: "#19191c".to_string(),
+            content: "#1d1d21".to_string(),
+            chrome: "#232327".to_string(),
+            surface: "#202024".to_string(),
+            text,
+            text_muted,
+            border: "#33333a".to_string(),
+            accent: accent.to_hex(),
+        }
+    } else {
+        SurfaceTokens {
+            bg: "#f6f6f7".to_string(),
+            content: "#ffffff".to_string(),
+            chrome: "#f1f1f3".to_string(),
+            surface: "#ffffff".to_string(),
+            text,
+            text_muted,
+            border: "#d8d8de".to_string(),
+            accent: accent.to_hex(),
+        }
+    }
+}
+
 /// Neutral surface tokens, emitted verbatim when tinting is off.
 fn neutral_tokens(dark: bool) -> &'static str {
     if dark {

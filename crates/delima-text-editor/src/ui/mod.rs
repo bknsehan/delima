@@ -1401,11 +1401,15 @@ impl EditorWindow {
     }
 
     fn apply_theme_scheme(&self) {
-        let accent = self.theme.accent().to_hex();
-        let palette = if self.theme.is_dark() {
-            SchemePalette::dark_default(&accent)
-        } else {
-            SchemePalette::light_default(&accent)
+        let tokens = self.theme.surface_tokens();
+        let palette = SchemePalette {
+            dark: self.theme.is_dark(),
+            accent: tokens.accent,
+            background: tokens.content,
+            surface: tokens.surface,
+            text: tokens.text,
+            text_muted: tokens.text_muted,
+            border: tokens.border,
         };
         let _ = scheme::write_style_scheme(&self.scheme_dir, &palette);
         self.scheme_manager.force_rescan();

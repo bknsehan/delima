@@ -905,37 +905,59 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     let icon = theme
         .panel_icon_size()
         .clamp(1, i32::from(Appearance::max_panel_icon_for_height(height))) as u8;
-    let (height_section, height_hint, height_slider) = slider_section(
+    let numeric_row = |title: &str, description: &str, min: u8, max: u8, value: u8, unit: &str| {
+        let section = GtkBox::new(Orientation::Vertical, 4);
+        let line = row(10);
+        line.set_halign(Align::Fill);
+        let copy = GtkBox::new(Orientation::Vertical, 2);
+        copy.set_hexpand(true);
+        copy.append(&label(title, None));
+        copy.append(&label(description, Some("tupai-caption")));
+        line.append(&copy);
+
+        let spin = gtk::SpinButton::with_range(f64::from(min), f64::from(max), 1.0);
+        spin.set_numeric(true);
+        spin.set_digits(0);
+        spin.set_value(f64::from(value));
+        spin.set_valign(Align::Center);
+        spin.update_property(&[gtk::accessible::Property::Label(title)]);
+        line.append(&spin);
+        let unit_label = label(unit, Some("tupai-caption"));
+        unit_label.set_valign(Align::Center);
+        line.append(&unit_label);
+        section.append(&line);
+        (section, spin)
+    };
+
+    let (height_section, height_spin) = numeric_row(
         "Panel Height",
-        "Logical pixels reserved at the bottom of every display.",
+        "Logical pixels reserved at the bottom of every display (34–128 px).",
         Appearance::PANEL_HEIGHT_MIN,
         Appearance::PANEL_HEIGHT_MAX,
         height,
+        "px",
     );
     card.add(&height_section);
-    height_hint.set_label(&px_hint(height));
 
-    let (icon_section, icon_hint, icon_slider) = slider_section(
+    let (icon_section, icon_spin) = numeric_row(
         "Panel Icon Size",
-        "Taskbar icon size in logical pixels; at least 8px of bar stays above \
-         and below it.",
+        "Taskbar icon size in logical pixels (14–64 px); at least 8 px of bar stays above and below it.",
         Appearance::PANEL_ICON_SIZE_MIN,
         Appearance::max_panel_icon_for_height(height),
         icon,
+        "px",
     );
     card.add(&icon_section);
-    icon_hint.set_label(&px_hint(icon));
 
-    let (scale_section, scale_hint, scale_slider) = slider_section(
+    let (scale_section, scale_spin) = numeric_row(
         "Launcher Scale",
-        "Start Sheet tiles and icons. The sheet stays inside the active display's \
-         work area and scrolls when it cannot grow further.",
+        "Start Sheet tiles and icons (80–250%). Scrolls when it reaches the display's work area.",
         Appearance::LAUNCHER_SCALE_MIN,
         Appearance::LAUNCHER_SCALE_MAX,
         theme.launcher_scale(),
+        "%",
     );
     card.add(&scale_section);
-    scale_hint.set_label(&percent_hint(theme.launcher_scale()));
 
     let reset = Button::with_label("Reset Panel & Launcher");
     reset.add_css_class(style::FLAT);
@@ -948,22 +970,20 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     let syncing = Rc::new(Cell::new(false));
     {
         let theme = theme.clone();
-        let height_hint = height_hint.clone();
+        let icon_spin = icon_spin.clone();
         let syncing = syncing.clone();
-        height_slider.connect_value_changed(move |scale| {
-            let value = scale.value().round() as u8;
+        height_spin.connect_value_changed(move |spin| {
+            let value = spin.value().round() as u8;
             let value = value.clamp(
                 Appearance::PANEL_HEIGHT_MIN,
                 Appearance::PANEL_HEIGHT_MAX,
             );
-            height_hint.set_label(&px_hint(value));
             if syncing.get() {
                 return;
             }
             theme.set_panel_height(Some(value));
-            // The icon may not fit a shorter bar: move it to the new ceiling
-            // before persisting, so the stored pair is always drawable.
             let ceiling = Appearance::max_panel_icon_for_height(value);
+            icon_spin.adjustment().set_upper(f64::from(ceiling));
             let current = u8::try_from(theme.panel_icon_size()).unwrap_or(ceiling);
             if current > ceiling {
                 theme.set_panel_icon_size(Some(ceiling));
@@ -972,11 +992,9 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     }
     {
         let theme = theme.clone();
-        let icon_hint = icon_hint.clone();
         let syncing = syncing.clone();
-        icon_slider.connect_value_changed(move |scale| {
-            let value = scale.value().round() as u8;
-            icon_hint.set_label(&px_hint(value));
+        icon_spin.connect_value_changed(move |spin| {
+            let value = spin.value().round() as u8;
             if !syncing.get() {
                 theme.set_panel_icon_size(Some(value));
             }
@@ -984,11 +1002,9 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     }
     {
         let theme = theme.clone();
-        let scale_hint = scale_hint.clone();
         let syncing = syncing.clone();
-        scale_slider.connect_value_changed(move |scale| {
-            let value = scale.value().round() as u8;
-            scale_hint.set_label(&percent_hint(value));
+        scale_spin.connect_value_changed(move |spin| {
+            let value = spin.value().round() as u8;
             if !syncing.get() {
                 theme.set_launcher_scale(value);
             }
@@ -1015,26 +1031,19 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
         let height = u8::try_from(watched.panel_height())
             .unwrap_or(Appearance::PANEL_HEIGHT_MIN)
             .clamp(Appearance::PANEL_HEIGHT_MIN, Appearance::PANEL_HEIGHT_MAX);
-        if height_slider.value().round() as u8 != height {
-            height_slider.set_value(f64::from(height));
+        if height_spin.value().round() as u8 != height {
+            height_spin.set_value(f64::from(height));
         }
-        height_hint.set_label(&px_hint(height));
-        let icon = watched
-            .panel_icon_size()
-            .clamp(1, i32::from(Appearance::PANEL_ICON_SIZE_MAX))
-            as u8;
-        icon_slider
-            .adjustment()
-            .set_upper(f64::from(Appearance::max_panel_icon_for_height(height)));
-        if icon_slider.value().round() as u8 != icon {
-            icon_slider.set_value(f64::from(icon));
+        let ceiling = Appearance::max_panel_icon_for_height(height);
+        icon_spin.adjustment().set_upper(f64::from(ceiling));
+        let icon = watched.panel_icon_size().clamp(1, i32::from(ceiling)) as u8;
+        if icon_spin.value().round() as u8 != icon {
+            icon_spin.set_value(f64::from(icon));
         }
-        icon_hint.set_label(&px_hint(icon));
         let scale = watched.launcher_scale();
-        if scale_slider.value().round() as u8 != scale {
-            scale_slider.set_value(f64::from(scale));
+        if scale_spin.value().round() as u8 != scale {
+            scale_spin.set_value(f64::from(scale));
         }
-        scale_hint.set_label(&percent_hint(scale));
         syncing.set(false);
     });
     card
@@ -2546,6 +2555,23 @@ mod tests {
         assert!(wallpaper_row.is_visible());
     }
 
+    fn spinbuttons_in(card: &TupaiCard) -> Vec<gtk::SpinButton> {
+        let mut out = Vec::new();
+        fn visit(widget: &gtk::Widget, out: &mut Vec<gtk::SpinButton>) {
+            if let Ok(spin) = widget.clone().downcast::<gtk::SpinButton>() {
+                out.push(spin);
+                return;
+            }
+            let mut child = widget.first_child();
+            while let Some(node) = child {
+                visit(&node, out);
+                child = node.next_sibling();
+            }
+        }
+        visit(card.widget().upcast_ref(), &mut out);
+        out
+    }
+
     #[gtk::test]
     fn panel_sizing_card_previews_live_and_resets() {
         let isolated = IsolatedTheme::new("panel-sizing");
@@ -2554,29 +2580,28 @@ mod tests {
         };
         theme.set_panel_size(PanelSize::Large);
         let card = panel_size_card(&theme);
-        let sliders = scales_in(&card);
+        let spins = spinbuttons_in(&card);
         assert_eq!(
-            sliders.len(),
+            spins.len(),
             3,
-            "height, icon size and launcher scale are independent controls"
+            "height, icon size and launcher scale are independent numeric controls"
         );
-        let (height, icon, launcher) = (&sliders[0], &sliders[1], &sliders[2]);
+        let (height, icon, launcher) = (&spins[0], &spins[1], &spins[2]);
         assert_eq!(height.value().round() as u8, 46);
         assert_eq!(icon.value().round() as u8, 26);
         assert_eq!(launcher.value().round() as u8, 100);
 
-        // A slider is a live preview: the manager and the shared file update
-        // before the settings window is reopened.
-        height.set_value(52.0);
-        assert_eq!(theme.panel_height(), 52);
-        icon.set_value(30.0);
-        assert_eq!(theme.panel_icon_size(), 30);
-        launcher.set_value(125.0);
-        assert_eq!(theme.launcher_scale(), 125);
+        // Numeric inputs allow live preview including larger monitor values.
+        height.set_value(84.0);
+        assert_eq!(theme.panel_height(), 84);
+        icon.set_value(48.0);
+        assert_eq!(theme.panel_icon_size(), 48);
+        launcher.set_value(180.0);
+        assert_eq!(theme.launcher_scale(), 180);
         let saved = tupai::load_appearance(theme.appearance_path());
-        assert_eq!(saved.panel_height, Some(52));
-        assert_eq!(saved.panel_icon_size, Some(30));
-        assert_eq!(saved.launcher_scale, 125);
+        assert_eq!(saved.panel_height, Some(84));
+        assert_eq!(saved.panel_icon_size, Some(48));
+        assert_eq!(saved.launcher_scale, 180);
 
         // A preset stays authoritative and the controls follow it.
         theme.set_panel_size(PanelSize::Compact);

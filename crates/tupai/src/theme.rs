@@ -984,11 +984,11 @@ impl Appearance {
     /// fit that height.
     pub const PANEL_HEIGHT_MIN: u8 = 34;
     /// Highest accepted [`Self::panel_height`] override.
-    pub const PANEL_HEIGHT_MAX: u8 = 72;
+    pub const PANEL_HEIGHT_MAX: u8 = 128;
     /// Lowest accepted [`Self::panel_icon_size`] override.
     pub const PANEL_ICON_SIZE_MIN: u8 = 14;
     /// Highest accepted [`Self::panel_icon_size`] override.
-    pub const PANEL_ICON_SIZE_MAX: u8 = 32;
+    pub const PANEL_ICON_SIZE_MAX: u8 = 64;
     /// Chrome kept above and below a taskbar icon, in logical pixels.
     pub const PANEL_ICON_HEADROOM: u8 = 8;
     /// Shipped [`Self::launcher_scale`].
@@ -996,7 +996,7 @@ impl Appearance {
     /// Lowest accepted [`Self::launcher_scale`].
     pub const LAUNCHER_SCALE_MIN: u8 = 80;
     /// Highest accepted [`Self::launcher_scale`].
-    pub const LAUNCHER_SCALE_MAX: u8 = 150;
+    pub const LAUNCHER_SCALE_MAX: u8 = 250;
 
     /// Clamped glass opacity for `percent`.
     #[must_use]
@@ -1588,6 +1588,24 @@ impl ThemeManager {
     /// Whether surfaces derive a Material-style tint from the accent.
     pub fn tinted_surfaces(&self) -> bool {
         self.state.tinted.get()
+    }
+
+    /// Resolved opaque palette tokens matching the active Tupai stylesheet
+    /// (including accent tint and wallpaper tint modes).
+    #[must_use]
+    pub fn surface_tokens(&self) -> css::SurfaceTokens {
+        let wallpaper_tone = self
+            .state
+            .applied
+            .borrow()
+            .as_ref()
+            .and_then(|applied| applied.wallpaper_tone);
+        css::resolve_surface_tokens(
+            self.is_dark(),
+            self.accent(),
+            self.tinted_surfaces(),
+            wallpaper_tone,
+        )
     }
 
     /// Path of the shared appearance file.

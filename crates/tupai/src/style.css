@@ -773,6 +773,70 @@ entry:focus-within {
   outline-offset: 0;
   box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
 }
+
+spinbutton {
+  min-height: 28px;
+  border: 1px solid @cr_border;
+  border-radius: 5px;
+  background-color: @cr_surface;
+  background-image: none;
+  color: @cr_text;
+  box-shadow: none;
+}
+
+spinbutton:focus-within {
+  border-color: @cr_accent;
+  box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
+}
+
+spinbutton > text {
+  background-color: transparent;
+  background-image: none;
+  color: @cr_text;
+  border: none;
+  box-shadow: none;
+  padding: 2px 6px;
+}
+
+spinbutton > button {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-left: 1px solid @cr_border;
+  border-radius: 0;
+  color: @cr_text_muted;
+  box-shadow: none;
+}
+
+spinbutton > button:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+spinbutton > button:active {
+  background-color: @cr_active;
+  color: @cr_text;
+}
+
+spinbutton:disabled,
+spinbutton > text:disabled,
+spinbutton > button:disabled {
+  background-color: @cr_bg;
+  color: @cr_text_muted;
+}
+
+textview,
+textview > text {
+  background-color: @cr_content;
+  color: @cr_text;
+}
+
+scale > trough {
+  background-color: @cr_hover;
+  background-image: none;
+  border: 1px solid @cr_border;
+  border-radius: 999px;
+}
 searchentry:focus-within,
 .tupai-drawer-search:focus-within {
   border-color: @cr_accent;
