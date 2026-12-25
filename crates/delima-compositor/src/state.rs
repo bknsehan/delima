@@ -5004,6 +5004,20 @@ impl State {
                 crate::ipc::Command::MoveWindowToWorkspace { id, workspace } => {
                     self.move_window_to_workspace(id as usize, workspace);
                 }
+                crate::ipc::Command::BringOrFocusWindow(id) => {
+                    let ctrl_held = self
+                        .seat()
+                        .get_keyboard()
+                        .is_some_and(|kb| kb.modifier_state().ctrl);
+                    let id = id as usize;
+                    if ctrl_held {
+                        let active = self.workspaces.active();
+                        if self.workspaces.workspace_of(id as u64) != Some(active) {
+                            self.move_window_to_workspace(id, active);
+                        }
+                    }
+                    self.focus_window(id);
+                }
                 crate::ipc::Command::ForceKillWindow(id) => {
                     if self.force_kill_window(id as usize) {
                         info!(id, "shell force-killed window client");

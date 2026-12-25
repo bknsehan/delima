@@ -533,6 +533,10 @@ pub enum Command {
         /// Target workspace, `1..=count`.
         workspace: usize,
     },
+    /// Shell -> compositor: focus window `id`, or pull it to the active
+    /// workspace first when Ctrl is physically held (used by layer-shell
+    /// panels/islands that run with `KeyboardMode::None`).
+    BringOrFocusWindow(u32),
     /// Shell -> compositor: forcibly terminate the client owning window `id`.
     ForceKillWindow(u32),
     /// Shell -> compositor: cleanly end the compositor session.
@@ -817,6 +821,7 @@ impl Command {
             Self::MoveWindowToWorkspace { id, workspace } => {
                 format!("move-window-to-workspace {id} {workspace}")
             }
+            Self::BringOrFocusWindow(id) => format!("bring-or-focus-window {id}"),
             Self::ForceKillWindow(id) => format!("force-kill-window {id}"),
             Self::SessionLogout => "session-logout".into(),
             Self::AltTabOpen { windows, selected } => {
@@ -1164,6 +1169,7 @@ impl Command {
                 let workspace = parts.next()?.parse().ok()?;
                 Some(Self::MoveWindowToWorkspace { id, workspace })
             }
+            "bring-or-focus-window" => Some(Self::BringOrFocusWindow(parts.next()?.parse().ok()?)),
             "force-kill-window" => Some(Self::ForceKillWindow(parts.next()?.parse().ok()?)),
             "session-logout" => Some(Self::SessionLogout),
             "alt-tab-open" => {
@@ -2009,6 +2015,7 @@ mod tests {
             Command::CloseDrawer,
             Command::Workspace(3),
             Command::SwitchWorkspace(5),
+            Command::BringOrFocusWindow(42),
             Command::RequestState,
             Command::State { workspace: 2 },
             Command::WindowsBegin,

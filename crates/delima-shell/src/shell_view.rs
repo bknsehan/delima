@@ -2802,6 +2802,10 @@ impl ShellView {
                         TaskbarAction::Focus(id) => {
                             view.bridge.send(delima_ipc::Command::FocusWindow(*id));
                         }
+                        TaskbarAction::BringOrFocus(id) => {
+                            view.bridge
+                                .send(delima_ipc::Command::BringOrFocusWindow(*id));
+                        }
                         TaskbarAction::Minimize(id) => {
                             view.bridge.send(delima_ipc::Command::MinimizeWindow(*id));
                         }
@@ -2839,6 +2843,10 @@ impl ShellView {
                         TaskbarAction::Launch(app_id) => view.launch_app(app_id),
                         TaskbarAction::Focus(id) => {
                             view.bridge.send(delima_ipc::Command::FocusWindow(*id));
+                        }
+                        TaskbarAction::BringOrFocus(id) => {
+                            view.bridge
+                                .send(delima_ipc::Command::BringOrFocusWindow(*id));
                         }
                         TaskbarAction::Minimize(id) => {
                             view.bridge.send(delima_ipc::Command::MinimizeWindow(*id));

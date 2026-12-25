@@ -1203,7 +1203,7 @@ impl EditorWindow {
             }
 
             let label_btn = Button::new();
-            label_btn.add_css_class("delima-editor-tab-close");
+            label_btn.add_css_class("delima-editor-tab-title");
             let inner = gtk::Box::new(Orientation::Horizontal, 5);
             if dirty {
                 let dot = Label::new(Some("•"));

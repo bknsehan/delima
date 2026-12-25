@@ -618,6 +618,10 @@ pub enum TaskbarAction {
     Launch(String),
     /// Focus (restoring and switching workspace as needed).
     Focus(u32),
+    /// Focus window `id`, or pull it onto the active workspace first when the
+    /// compositor sees Ctrl held (layer-shell surfaces have `KeyboardMode::None`
+    /// and therefore never receive Wayland modifier events).
+    BringOrFocus(u32),
     /// Minimize the window that currently has focus.
     Minimize(u32),
     /// Move window `id` to the 1-based `workspace`.

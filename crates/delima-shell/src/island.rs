@@ -405,39 +405,14 @@ impl FullscreenIsland {
             btn.set_tooltip_text(Some(&tooltip));
             btn.update_property(&[gtk::accessible::Property::Label(&entry.name)]);
 
-            let focus_id = entry.primary_window().map(|w| w.id);
-            let ctrl_click = gtk::GestureClick::builder().button(1).build();
-            ctrl_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-            {
-                let on_activate = self.on_window_activate.clone();
-                ctrl_click.connect_pressed(move |gesture, _, _, _| {
-                    if !gesture
-                        .current_event_state()
-                        .contains(gtk::gdk::ModifierType::CONTROL_MASK)
-                    {
-                        return;
-                    }
-                    if let Some(id) = off_ws_target
-                        && let Some(cb) = on_activate.borrow().as_ref()
-                    {
-                        gesture.set_state(gtk::EventSequenceState::Claimed);
-                        cb(&TaskbarAction::MoveWindow {
-                            id,
-                            workspace: current_ws,
-                        });
-                        cb(&TaskbarAction::Focus(id));
-                    }
-                });
-            }
-            btn.add_controller(ctrl_click);
-
+            let target_id = off_ws_target.or_else(|| entry.primary_window().map(|w| w.id));
             {
                 let on_activate = self.on_window_activate.clone();
                 btn.connect_clicked(move |_| {
-                    if let Some(id) = focus_id
+                    if let Some(id) = target_id
                         && let Some(cb) = on_activate.borrow().as_ref()
                     {
-                        cb(&TaskbarAction::Focus(id));
+                        cb(&TaskbarAction::BringOrFocus(id));
                     }
                 });
             }

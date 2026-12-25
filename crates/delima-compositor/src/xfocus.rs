@@ -29,6 +29,7 @@ use smithay::reexports::x11rb::{
 };
 use tracing::{debug, warn};
 
+const FOCUS_OUT_EVENT: u8 = 10;
 const PROPERTY_NOTIFY_EVENT: u8 = 28;
 const SHAPE_COMBINE_REQUEST: u8 = 3;
 const SHAPE_MASK_REQUEST: u8 = 2;
@@ -134,7 +135,9 @@ pub struct XFocus {
     protocols: u32,
     take_focus: u32,
     net_active_window: u32,
+    net_wm_pid: Option<u32>,
     last_active_written: Option<Window>,
+    focus_dirty: bool,
     shape_opcode: Option<u8>,
     shape_event_base: Option<u8>,
     shaped_frames: HashMap<Window, Window>,
@@ -157,6 +160,7 @@ impl XFocus {
         let protocols = intern(&conn, b"WM_PROTOCOLS")?;
         let take_focus = intern(&conn, b"WM_TAKE_FOCUS")?;
         let net_active_window = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
+        let net_wm_pid = intern(&conn, b"_NET_WM_PID");
         let (shape_opcode, shape_event_base) = conn
             .query_extension(b"SHAPE")
             .ok()
@@ -187,7 +191,9 @@ impl XFocus {
             protocols,
             take_focus,
             net_active_window,
+            net_wm_pid,
             last_active_written: None,
+            focus_dirty: true,
             shape_opcode,
             shape_event_base,
             shaped_frames: HashMap::new(),
@@ -213,11 +219,17 @@ impl XFocus {
                 continue;
             };
             let code = raw_code & 0x7f;
-            if code == PROPERTY_NOTIFY_EVENT && buf.len() >= 12 {
+            if code == FOCUS_OUT_EVENT && buf.len() >= 8 {
+                let win = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                if self.current == Some(win) {
+                    self.focus_dirty = true;
+                }
+            } else if code == PROPERTY_NOTIFY_EVENT && buf.len() >= 12 {
                 let win = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
                 let atom = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 if win == self.root && atom == self.net_active_window {
                     saw_active_change = true;
+                    self.focus_dirty = true;
                 }
             } else if self.shape_event_base == Some(code) && buf.len() >= 21 {
                 let shape_kind = buf[1];
@@ -423,6 +435,7 @@ impl XFocus {
             }
         }
         self.current = window;
+        self.focus_dirty = true;
         let _ = self.conn.flush();
     }
 
@@ -449,11 +462,13 @@ impl XFocus {
         {
             self.watch(window);
             self.ensure_net_active_window(window.unwrap_or(0));
+            self.focus_dirty = false;
             return;
         }
         let switching_from_other = self.current.is_some() && self.current != window;
         self.watch(window);
         self.commit(window, policy, switching_from_other);
+        self.focus_dirty = false;
     }
 
     /// Re-checks the X server's actual focus and re-applies it if another X11
@@ -465,6 +480,13 @@ impl XFocus {
         owned_popups: &[Window],
         owned_pids: &[u32],
     ) {
+        // Fast path: while the compositor still owns focus on this window and
+        // XWayland has sent no FocusOut / _NET_ACTIVE_WINDOW change, skip all
+        // synchronous X11 round-trips so game clicks never stall the render loop.
+        if !self.focus_dirty && self.current == window {
+            self.ensure_net_active_window(window.unwrap_or(0));
+            return;
+        }
         let actual = self
             .conn
             .get_input_focus()
@@ -475,16 +497,19 @@ impl XFocus {
             let switching_from_other = self.current.is_some() && self.current != window;
             self.watch(window);
             self.commit(window, policy, switching_from_other);
+            self.focus_dirty = false;
             return;
         };
         if self.focus_matches(window, actual, owned_popups, owned_pids) {
             self.watch(window);
             self.ensure_net_active_window(window.unwrap_or(0));
+            self.focus_dirty = false;
             return;
         }
         let switching_from_other = self.current.is_some() && self.current != window;
         self.watch(window);
         self.commit(window, policy, switching_from_other);
+        self.focus_dirty = false;
     }
 
     fn focus_matches(
@@ -508,13 +533,7 @@ impl XFocus {
     }
 
     fn window_pid(&self, window: Window) -> Option<u32> {
-        let atom = self
-            .conn
-            .intern_atom(false, b"_NET_WM_PID")
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
+        let atom = self.net_wm_pid?;
         self.conn
             .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
             .ok()?
