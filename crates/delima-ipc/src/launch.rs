@@ -248,15 +248,61 @@ pub fn strip_field_codes(token: &str) -> String {
     out
 }
 
-/// Splits a desktop entry `Exec` into argv, dropping field codes.
+/// Splits a desktop entry `Exec` string into argv according to the freedesktop
+/// quoting rules (double/single quotes and backslash escapes), dropping field
+/// codes like `%u`, `%U`, `%f`, `%F`.
 #[must_use]
 pub fn exec_argv(exec: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for token in exec.split_whitespace() {
-        if is_field_code_token(token) {
-            continue;
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = exec.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        if !is_field_code_token(&current) {
+                            let cleaned = strip_field_codes(&current);
+                            if !cleaned.is_empty() {
+                                out.push(cleaned);
+                            }
+                        }
+                        current.clear();
+                        in_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
         }
-        let cleaned = strip_field_codes(token);
+    }
+    if in_token && !is_field_code_token(&current) {
+        let cleaned = strip_field_codes(&current);
         if !cleaned.is_empty() {
             out.push(cleaned);
         }
@@ -302,6 +348,27 @@ pub fn resolve_program(exec: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_argv_preserves_quoted_paths_with_spaces() {
+        assert_eq!(
+            exec_argv(
+                "delima-win --prefix silverpalaceclient --runner proton:dwproton-11.0-20-x86_64 \"/mnt/second/Nadare/Silver Palace/install/SilverPalaceClient.exe\" %f"
+            ),
+            vec![
+                "delima-win",
+                "--prefix",
+                "silverpalaceclient",
+                "--runner",
+                "proton:dwproton-11.0-20-x86_64",
+                "/mnt/second/Nadare/Silver Palace/install/SilverPalaceClient.exe",
+            ]
+        );
+        assert_eq!(
+            exec_argv("sh -c 'echo hello world' %U"),
+            vec!["sh", "-c", "echo hello world"]
+        );
+    }
 
     #[test]
     fn a_steered_child_never_inherits_the_host_display() {

@@ -65,6 +65,10 @@ struct RunnersWidgets {
     default_dropdown: DropDown,
     default_ids: RefCell<Vec<String>>,
     installed_box: GtkBox,
+    umu_status_label: Label,
+    umu_update_button: Button,
+    umu_import_button: Button,
+    umu_import_source: RefCell<Option<(&'static str, PathBuf)>>,
     source_dropdown: DropDown,
     fetch_button: Button,
     release_dropdown: DropDown,
@@ -216,6 +220,22 @@ fn build_runners_page() -> (GtkBox, RunnersWidgets) {
     installed_card.add(&installed_box);
     page.append(installed_card.widget());
 
+    let umu_card = TupaiCard::new();
+    umu_card.add(&card_title("UMU Runtime (Steam Linux Runtime 4)"));
+    let umu_status_label = caption_label("Checking umu-run and steamrt4 status…");
+    umu_status_label.set_wrap(true);
+    umu_card.add(&umu_status_label);
+    let umu_actions = GtkBox::new(Orientation::Horizontal, 8);
+    let umu_update_button = Button::with_label("Download / Update steamrt4");
+    umu_update_button.add_css_class(style::SECONDARY);
+    let umu_import_button = Button::with_label("Import steamrt4");
+    umu_import_button.add_css_class(style::SECONDARY);
+    umu_import_button.set_visible(false);
+    umu_actions.append(&umu_update_button);
+    umu_actions.append(&umu_import_button);
+    umu_card.add(&umu_actions);
+    page.append(umu_card.widget());
+
     let install_card = TupaiCard::new();
     install_card.add(&card_title("Install Proton from GitHub"));
     let source_labels: Vec<&str> = RunnerSource::ALL.iter().map(|s| s.label()).collect();
@@ -276,6 +296,10 @@ fn build_runners_page() -> (GtkBox, RunnersWidgets) {
             default_dropdown,
             default_ids: RefCell::new(Vec::new()),
             installed_box,
+            umu_status_label,
+            umu_update_button,
+            umu_import_button,
+            umu_import_source: RefCell::new(None),
             source_dropdown,
             fetch_button,
             release_dropdown,
@@ -888,6 +912,18 @@ impl WinWindow {
             let enabled = profile.toggles.enabled_keys();
             if !enabled.is_empty() {
                 meta.push_str(&format!("  •  Toggles: {}", enabled.join(", ")));
+            }
+            if profile.runner.starts_with(runner::RUNNER_PROTON_PREFIX) {
+                if profile.use_umu {
+                    let game_id = if profile.umu_game_id.trim().is_empty() {
+                        runner::infer_umu_game_id(&profile.app_path)
+                    } else {
+                        profile.umu_game_id.trim()
+                    };
+                    meta.push_str(&format!("  •  UMU: {game_id}"));
+                } else {
+                    meta.push_str("  •  UMU: off");
+                }
             }
             if !profile.custom_env.is_empty() {
                 meta.push_str(&format!("  •  Env: {}", profile.custom_env.len()));
@@ -1737,6 +1773,22 @@ impl WinWindow {
         }
         {
             let weak = Rc::downgrade(self);
+            self.runners.umu_update_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.start_umu_update();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.umu_import_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.start_umu_import();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
             self.runners.fetch_button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.fetch_proton_releases();
@@ -1810,6 +1862,7 @@ impl WinWindow {
         }
         *self.runners.default_ids.borrow_mut() = ids;
         self.runners.suppress_default_notify.set(false);
+        self.refresh_umu_status();
 
         clear_container(&self.runners.installed_box);
         if options.is_empty() {
@@ -1970,6 +2023,193 @@ impl WinWindow {
         }
     }
 
+    fn refresh_umu_status(self: &Rc<Self>) {
+        let probe = self.state.probe.borrow();
+        let umu_dir = runners_mgr::umu_data_dir(&self.state.home);
+        let steamrt4_dir = umu_dir.join("steamrt4");
+        let has_rt = runners_mgr::has_valid_steamrt4(&steamrt4_dir);
+        let rt_ver = runners_mgr::steamrt4_version(&steamrt4_dir);
+        let umu_line = match probe.umu_run.as_ref() {
+            Some(path) => format!("umu-run: installed ({})", path.display()),
+            None => "umu-run: not installed (install package `umu-launcher`)".to_string(),
+        };
+        let rt_line = if has_rt {
+            match rt_ver {
+                Some(ver) => format!("steamrt4: installed ({ver})"),
+                None => format!("steamrt4: installed ({})", steamrt4_dir.display()),
+            }
+        } else {
+            format!("steamrt4: not downloaded ({})", steamrt4_dir.display())
+        };
+        self.runners
+            .umu_status_label
+            .set_text(&format!("{umu_line}\n{rt_line}"));
+        let can_update = probe.umu_run.is_some() && !probe.proton_builds.is_empty();
+        self.runners
+            .umu_update_button
+            .set_sensitive(can_update && !self.runner_busy.get());
+
+        let external = runners_mgr::discover_external_steamrt4(&self.state.home);
+        if let Some((source_label, source_path)) = external {
+            self.runners
+                .umu_import_button
+                .set_label(&format!("Import steamrt4 from {source_label}"));
+            self.runners.umu_import_button.set_visible(true);
+            self.runners
+                .umu_import_button
+                .set_sensitive(!self.runner_busy.get());
+            *self.runners.umu_import_source.borrow_mut() = Some((source_label, source_path));
+        } else {
+            self.runners.umu_import_button.set_visible(false);
+            *self.runners.umu_import_source.borrow_mut() = None;
+        }
+    }
+
+    fn start_umu_update(self: &Rc<Self>) {
+        if self.runner_busy.get() {
+            return;
+        }
+        let (umu_run, proton_dir) = {
+            let probe = self.state.probe.borrow();
+            let Some(umu) = probe.umu_run.clone() else {
+                self.runners
+                    .status_label
+                    .set_text("Install `umu-launcher` first.");
+                return;
+            };
+            let Some(proton) = probe.proton_builds.first().map(|b| b.path.clone()) else {
+                self.runners
+                    .status_label
+                    .set_text("Install a Proton runner first.");
+                return;
+            };
+            (umu, proton)
+        };
+        let temp_prefix = self.state.paths.prefixes.join("_umu-runtime");
+        let _ = std::fs::create_dir_all(&temp_prefix);
+        let command = runners_mgr::umu_update_command(&umu_run, &proton_dir, &temp_prefix);
+        self.runners.log_buffer.set_text("");
+        self.set_runner_busy(true);
+        self.runners
+            .status_label
+            .set_text("Downloading / updating steamrt4 via umu-run…");
+        let weak_line = Rc::downgrade(self);
+        let weak_done = Rc::downgrade(self);
+        match tricks::start_streaming(
+            &command,
+            self.state.mocked,
+            move |line| {
+                if let Some(window) = weak_line.upgrade() {
+                    window.append_runner_log(&line);
+                }
+            },
+            move |outcome| {
+                let Some(window) = weak_done.upgrade() else {
+                    return;
+                };
+                window.runner_process.borrow_mut().take();
+                window.set_runner_busy(false);
+                window.refresh_umu_status();
+                match outcome {
+                    ProcessOutcome::Exited { success: true, .. } | ProcessOutcome::Mocked => {
+                        window.runners.status_label.set_text("steamrt4 is up to date.");
+                    }
+                    ProcessOutcome::Exited { status, .. } => {
+                        window
+                            .runners
+                            .status_label
+                            .set_text(&format!("steamrt4 update exited with status {status}."));
+                    }
+                    ProcessOutcome::Failed(error) => {
+                        window.runners.status_label.set_text(&error);
+                    }
+                    ProcessOutcome::Cancelled => {
+                        window.runners.status_label.set_text("steamrt4 update cancelled.");
+                    }
+                }
+            },
+        ) {
+            Ok(Some(process)) => {
+                *self.runner_process.borrow_mut() = Some(process);
+            }
+            Ok(None) => {
+                self.set_runner_busy(false);
+                self.refresh_umu_status();
+            }
+            Err(error) => {
+                self.set_runner_busy(false);
+                self.runners.status_label.set_text(&error);
+            }
+        }
+    }
+
+    fn start_umu_import(self: &Rc<Self>) {
+        if self.runner_busy.get() {
+            return;
+        }
+        let Some((label, source)) = self.runners.umu_import_source.borrow().clone() else {
+            return;
+        };
+        let dest = runners_mgr::umu_data_dir(&self.state.home).join("steamrt4");
+        let command = runners_mgr::import_steamrt4_command(&source, &dest);
+        self.runners.log_buffer.set_text("");
+        self.set_runner_busy(true);
+        self.runners
+            .status_label
+            .set_text(&format!("Importing steamrt4 from {label}…"));
+        let weak_line = Rc::downgrade(self);
+        let weak_done = Rc::downgrade(self);
+        match tricks::start_streaming(
+            &command,
+            self.state.mocked,
+            move |line| {
+                if let Some(window) = weak_line.upgrade() {
+                    window.append_runner_log(&line);
+                }
+            },
+            move |outcome| {
+                let Some(window) = weak_done.upgrade() else {
+                    return;
+                };
+                window.runner_process.borrow_mut().take();
+                window.set_runner_busy(false);
+                window.refresh_umu_status();
+                match outcome {
+                    ProcessOutcome::Exited { success: true, .. } | ProcessOutcome::Mocked => {
+                        window
+                            .runners
+                            .status_label
+                            .set_text(&format!("Imported steamrt4 from {label}."));
+                    }
+                    ProcessOutcome::Exited { status, .. } => {
+                        window
+                            .runners
+                            .status_label
+                            .set_text(&format!("steamrt4 import failed (status {status})."));
+                    }
+                    ProcessOutcome::Failed(error) => {
+                        window.runners.status_label.set_text(&error);
+                    }
+                    ProcessOutcome::Cancelled => {
+                        window.runners.status_label.set_text("Import cancelled.");
+                    }
+                }
+            },
+        ) {
+            Ok(Some(process)) => {
+                *self.runner_process.borrow_mut() = Some(process);
+            }
+            Ok(None) => {
+                self.set_runner_busy(false);
+                self.refresh_umu_status();
+            }
+            Err(error) => {
+                self.set_runner_busy(false);
+                self.runners.status_label.set_text(&error);
+            }
+        }
+    }
+
     fn install_selected_proton(self: &Rc<Self>) {
         if self.runner_busy.get() {
             return;
@@ -2066,6 +2306,10 @@ struct LaunchInner {
     runner_ids: Vec<String>,
     prefix_entry: Entry,
     toggles: Vec<(&'static str, CheckButton)>,
+    use_umu_check: CheckButton,
+    umu_game_id_entry: Entry,
+    umu_store_entry: Entry,
+    umu_runtime_update_check: CheckButton,
     args_entry: Entry,
     custom_env_entry: Entry,
     icon_path: RefCell<Option<PathBuf>>,
@@ -2203,6 +2447,40 @@ impl LaunchDialog {
         }
         page.append(toggles_card.widget());
 
+        let umu_card = TupaiCard::new();
+        umu_card.add(&card_title("UMU Runtime (Proton)"));
+        let use_umu_check = CheckButton::with_label("Use umu-run (Steam Linux Runtime 4)");
+        use_umu_check.set_halign(Align::Start);
+        use_umu_check.set_active(profile.map_or(true, |p| p.use_umu));
+        umu_card.add(&use_umu_check);
+
+        let umu_game_id_entry = Entry::new();
+        let auto_id = runner::infer_umu_game_id(&app_path);
+        umu_game_id_entry.set_placeholder_text(Some(&format!("Auto ({auto_id})")));
+        if let Some(profile) = profile {
+            umu_game_id_entry.set_text(&profile.umu_game_id);
+        }
+        umu_card.add(&form_row("UMU Game ID", &umu_game_id_entry));
+
+        let umu_store_entry = Entry::new();
+        umu_store_entry.set_placeholder_text(Some("Optional (e.g. none, egs, gog, battlenet)"));
+        if let Some(profile) = profile {
+            umu_store_entry.set_text(&profile.store);
+        }
+        umu_card.add(&form_row("Store", &umu_store_entry));
+
+        let umu_runtime_update_check =
+            CheckButton::with_label("Check for steamrt4 runtime updates on launch");
+        umu_runtime_update_check.set_halign(Align::Start);
+        umu_runtime_update_check.set_active(profile.is_some_and(|p| p.umu_runtime_update));
+        umu_card.add(&umu_runtime_update_check);
+        let umu_note = caption_label(
+            "Leave Game ID empty to auto-detect known titles (e.g. Genshin Impact → umu-genshin). Turn off update checks for instant startup.",
+        );
+        umu_note.set_wrap(true);
+        umu_card.add(&umu_note);
+        page.append(umu_card.widget());
+
         let options_card = TupaiCard::new();
         options_card.add(&card_title("Launch Options"));
         let args_entry = Entry::new();
@@ -2286,6 +2564,10 @@ impl LaunchDialog {
             runner_ids,
             prefix_entry,
             toggles,
+            use_umu_check,
+            umu_game_id_entry,
+            umu_store_entry,
+            umu_runtime_update_check,
             args_entry,
             custom_env_entry,
             icon_path: RefCell::new(initial_icon),
@@ -2470,6 +2752,10 @@ impl LaunchInner {
             custom_env,
             icon_path: self.icon_path.borrow().clone(),
             is_game: self.game_check.is_active(),
+            use_umu: self.use_umu_check.is_active(),
+            umu_game_id: self.umu_game_id_entry.text().trim().to_string(),
+            umu_runtime_update: self.umu_runtime_update_check.is_active(),
+            store: self.umu_store_entry.text().trim().to_string(),
         })
     }
 

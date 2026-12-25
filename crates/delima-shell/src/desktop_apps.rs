@@ -663,7 +663,7 @@ Exec=firefox %U
         );
         assert_eq!(
             exec_argv("sh -c \"echo 100%%\""),
-            vec!["sh", "-c", "\"echo", "100%\""]
+            vec!["sh", "-c", "echo 100%"]
         );
         assert!(exec_argv("%u %U").is_empty());
     }

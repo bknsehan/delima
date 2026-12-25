@@ -500,6 +500,122 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Data directory used by `umu-run` (`$XDG_DATA_HOME/umu` or `~/.local/share/umu`).
+#[must_use]
+pub fn umu_data_dir(home: &Path) -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return path.join("umu");
+        }
+    }
+    home.join(".local/share/umu")
+}
+
+/// Reads the `steamrt4` version string from `VERSIONS.txt` inside a runtime dir.
+#[must_use]
+pub fn steamrt4_version(runtime_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(runtime_dir.join("VERSIONS.txt")).ok()?;
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let name = cols.next()?;
+        let version = cols.next()?;
+        if name == "steamrt4" && !version.is_empty() {
+            return Some(version.to_string());
+        }
+    }
+    None
+}
+
+/// Detects whether a valid `steamrt4` runtime is installed in `runtime_dir`.
+#[must_use]
+pub fn has_valid_steamrt4(runtime_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("steamrt4_platform_"))
+                && entry.path().is_dir()
+        })
+}
+
+/// Looks for an already-downloaded `steamrt4` runtime in Nadare's Flatpak data
+/// or Steam's `SteamLinuxRuntime_4` directory so users can import it locally
+/// without re-downloading ~700 MB.
+#[must_use]
+pub fn discover_external_steamrt4(home: &Path) -> Option<(&'static str, PathBuf)> {
+    let candidates = [
+        (
+            "Nadare",
+            home.join(".var/app/io.github.frostlinuxdev.Nadare/data/nadare/umu-runtime/umu/steamrt4"),
+        ),
+        (
+            "Steam",
+            home.join(".local/share/Steam/steamapps/common/SteamLinuxRuntime_4"),
+        ),
+    ];
+    for (label, path) in candidates {
+        if has_valid_steamrt4(&path) {
+            return Some((label, path));
+        }
+    }
+    None
+}
+
+/// Builds a streaming command that downloads or updates `umu-run`'s `steamrt4`
+/// runtime into `$XDG_DATA_HOME/umu/steamrt4`.
+#[must_use]
+pub fn umu_update_command(umu_run: &Path, proton_dir: &Path, temp_prefix: &Path) -> Command {
+    Command::new(
+        "env",
+        vec![
+            OsString::from("UMU_RUNTIME_UPDATE=1"),
+            OsString::from("GAMEID=umu-default"),
+            OsString::from(format!("WINEPREFIX={}", temp_prefix.display())),
+            OsString::from(format!("PROTONPATH={}", proton_dir.display())),
+            OsString::from("PROTON_VERB=waitforexitandrun"),
+            umu_run.as_os_str().to_os_string(),
+            OsString::from("cmd.exe"),
+            OsString::from("/c"),
+            OsString::from("exit"),
+            OsString::from("0"),
+        ],
+    )
+}
+
+/// Builds a streaming command that copies an existing `steamrt4` directory into
+/// `umu`'s cache directory.
+#[must_use]
+pub fn import_steamrt4_command(source: &Path, dest: &Path) -> Command {
+    let parent = dest
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dest.to_path_buf());
+    Command::new(
+        "sh",
+        vec![
+            OsString::from("-c"),
+            OsString::from(
+                "set -e; src=\"$1\"; dst=\"$2\"; parent=\"$3\"; \
+                 echo \"Importing steamrt4 from $src ...\"; \
+                 mkdir -p \"$parent\"; \
+                 rm -rf \"$dst\"; \
+                 cp -a \"$src\" \"$dst\"; \
+                 echo \"Imported steamrt4 to $dst\"",
+            ),
+            OsString::from("delima-win-umu-import"),
+            source.as_os_str().to_os_string(),
+            dest.as_os_str().to_os_string(),
+            parent.into_os_string(),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

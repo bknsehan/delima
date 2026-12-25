@@ -407,6 +407,15 @@ pub struct LaunchProfile {
     pub icon_path: Option<PathBuf>,
     /// Whether this profile is categorized as a game (`Categories=Game;`).
     pub is_game: bool,
+    /// Use `umu-run` (Steam Linux Runtime container) when launching with Proton.
+    pub use_umu: bool,
+    /// Optional explicit `GAMEID` override for `umu-run` (empty = auto-detect).
+    pub umu_game_id: String,
+    /// When true, allow `umu-run` to check for runtime updates at launch; when
+    /// false, pass `UMU_RUNTIME_UPDATE=0` for faster offline/instant startup.
+    pub umu_runtime_update: bool,
+    /// Optional `STORE` value for `umu-run` (e.g. `none`, `egs`, `gog`).
+    pub store: String,
 }
 
 impl LaunchProfile {
@@ -424,6 +433,10 @@ impl LaunchProfile {
             custom_env: Vec::new(),
             icon_path: None,
             is_game: false,
+            use_umu: true,
+            umu_game_id: String::new(),
+            umu_runtime_update: false,
+            store: String::new(),
         }
     }
 }
@@ -633,6 +646,14 @@ pub fn serialize_config(config: &WinConfig) -> String {
         text.push_str(&encode_text(&icon));
         text.push('|');
         text.push(if profile.is_game { '1' } else { '0' });
+        text.push('|');
+        text.push(if profile.use_umu { '1' } else { '0' });
+        text.push('|');
+        text.push_str(&encode_text(profile.umu_game_id.trim()));
+        text.push('|');
+        text.push(if profile.umu_runtime_update { '1' } else { '0' });
+        text.push('|');
+        text.push_str(&encode_text(profile.store.trim()));
         text.push('\n');
     }
     text
@@ -708,6 +729,16 @@ pub fn parse_config(text: &str) -> WinConfig {
             .filter(|text| !text.is_empty())
             .map(PathBuf::from);
         let is_game = parts.get(8).is_some_and(|flag| *flag == "1");
+        let use_umu = parts.get(9).is_none_or(|flag| *flag != "0");
+        let umu_game_id = parts
+            .get(10)
+            .and_then(|encoded| decode_text(encoded))
+            .unwrap_or_default();
+        let umu_runtime_update = parts.get(11).is_some_and(|flag| *flag == "1");
+        let store = parts
+            .get(12)
+            .and_then(|encoded| decode_text(encoded))
+            .unwrap_or_default();
         let profile = LaunchProfile {
             app_path: path.clone(),
             name,
@@ -718,6 +749,10 @@ pub fn parse_config(text: &str) -> WinConfig {
             custom_env,
             icon_path,
             is_game,
+            use_umu,
+            umu_game_id,
+            umu_runtime_update,
+            store,
         };
         config.profiles.insert(path, profile);
     }
@@ -1144,7 +1179,7 @@ pub fn build_launch_command(
             if !has_env_key(&profile.custom_env, "PROTON_VERB") {
                 args.push(OsString::from("PROTON_VERB=waitforexitandrun"));
             }
-            if let Some(umu_run) = probe.umu_run.as_ref() {
+            if let Some(umu_run) = probe.umu_run.as_ref().filter(|_| profile.use_umu) {
                 // `umu-run` treats `WINEPREFIX` directly as `STEAM_COMPAT_DATA_PATH`
                 // and manages the inner `pfx` directory itself.
                 args.push(env_assignment("WINEPREFIX", &prefix));
@@ -1152,10 +1187,18 @@ pub fn build_launch_command(
                     args.push(env_assignment("PROTONPATH", proton_dir));
                 }
                 if !has_env_key(&profile.custom_env, "GAMEID") {
-                    args.push(OsString::from(format!(
-                        "GAMEID={}",
+                    let game_id = if profile.umu_game_id.trim().is_empty() {
                         infer_umu_game_id(&profile.app_path)
-                    )));
+                    } else {
+                        profile.umu_game_id.trim()
+                    };
+                    args.push(OsString::from(format!("GAMEID={game_id}")));
+                }
+                if !profile.umu_runtime_update && !has_env_key(&profile.custom_env, "UMU_RUNTIME_UPDATE") {
+                    args.push(OsString::from("UMU_RUNTIME_UPDATE=0"));
+                }
+                if !profile.store.trim().is_empty() && !has_env_key(&profile.custom_env, "STORE") {
+                    args.push(OsString::from(format!("STORE={}", profile.store.trim())));
                 }
                 for (key, value) in profile.toggles.env_vars() {
                     args.push(OsString::from(format!("{key}={value}")));
@@ -1664,6 +1707,25 @@ mod tests {
         assert_eq!(infer_umu_game_id(Path::new("/x/Endfield.exe")), "umu-endfield");
         assert_eq!(infer_umu_game_id(Path::new("/x/GRYPHLINK/Launcher.exe")), "umu-endfield");
         assert_eq!(infer_umu_game_id(Path::new("/x/nikke_launcher.exe")), "umu-nikke");
+
+        // Disabling use_umu routes Proton directly without umu-run.
+        let mut no_umu = proton_profile.clone();
+        no_umu.use_umu = false;
+        let direct_cmd = build_launch_command(&no_umu, &umu_probe, &paths, Some(home)).unwrap();
+        assert!(!direct_cmd.display().contains("umu-run"));
+        assert!(direct_cmd.display().contains("waitforexitandrun"));
+
+        // Custom GAMEID, STORE, and UMU_RUNTIME_UPDATE=0 are emitted when configured.
+        let mut custom_umu = proton_profile.clone();
+        custom_umu.umu_game_id = "umu-12345".to_string();
+        custom_umu.store = "egs".to_string();
+        custom_umu.umu_runtime_update = false;
+        let custom_display = build_launch_command(&custom_umu, &umu_probe, &paths, Some(home))
+            .unwrap()
+            .display();
+        assert!(custom_display.contains("GAMEID=umu-12345"));
+        assert!(custom_display.contains("STORE=egs"));
+        assert!(custom_display.contains("UMU_RUNTIME_UPDATE=0"));
 
         let missing_runner = LaunchProfile::new(&app, "wine", "play");
         let mut missing_probe = probe_with_wine_and_proton();
