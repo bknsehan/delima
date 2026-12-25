@@ -3724,11 +3724,15 @@ impl ShellView {
         self.dispatch_osk_commands(commands);
         if pressed && self.osk.borrow().controller_pending() {
             let weak = self.self_weak.borrow().clone();
-            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1_000), move || {
-                if let Some(view) = weak.upgrade() {
-                    view.tick_osk_triggers();
-                }
-            });
+            // Slight slack so GLib firing 1-2ms early still crosses GAMEPAD_HOLD.
+            gtk::glib::timeout_add_local_once(
+                crate::osk::GAMEPAD_HOLD + std::time::Duration::from_millis(25),
+                move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.tick_osk_triggers();
+                    }
+                },
+            );
         }
     }
 
@@ -3763,9 +3767,20 @@ impl ShellView {
         self.surface_notification(&item);
     }
 
-    /// Updates the panel indicator with the compositor's gamepad mode.
+    /// Updates the panel indicator with the compositor's gamepad mode and
+    /// notifies the user when exiting control mode back to normal.
     pub fn handle_gamepad_mode(&self, mode: crate::ipc::ControlModeWire) {
+        let previous = self.panel.gamepad_mode();
         self.panel.set_gamepad_mode(mode);
+        if previous == crate::ipc::ControlModeWire::Control
+            && mode == crate::ipc::ControlModeWire::Normal
+        {
+            let title = tupai::i18n::tr("osk.gamepad.exited.title");
+            let body = tupai::i18n::tr("osk.gamepad.exited.body");
+            let app = tupai::i18n::tr("osk.gamepad.prompt.app");
+            let item = self.notifications.push(&title, &body, &app);
+            self.surface_notification(&item);
+        }
     }
 
     /// Adds a preview notification (HUD button).
@@ -5675,6 +5690,13 @@ mod tests {
                     .contains(&crate::osk::gamepad_mode_label(mode))
             );
         }
+
+        // Exiting Control back to Normal notifies the user once.
+        view.handle_gamepad_mode(crate::ipc::ControlModeWire::Normal);
+        assert_eq!(view.notifications.len(), before + 2);
+        let items = view.notifications.snapshot();
+        assert_eq!(items[0].title, tupai::i18n::tr("osk.gamepad.exited.title"));
+        assert_eq!(items[0].body, tupai::i18n::tr("osk.gamepad.exited.body"));
 
         view.shutdown();
         let _ = std::fs::remove_file(appearance_path);

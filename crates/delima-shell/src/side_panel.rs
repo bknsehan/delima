@@ -456,9 +456,6 @@ impl SidePanel {
         // 2. Middle — Compact Media & Display Quick Widget
         root.append(&build_media_and_display(&quick, &runtime));
 
-        // 2b. On-screen keyboard explicit triggers & bindings.
-        root.append(&build_osk_settings(&quick));
-
         // 3. Bottom — Background Tray Apps Slot
         let tray_apps = TrayAppRegistry::new();
         root.append(&build_background_tray_slot(&tray_apps, &runtime));
@@ -721,6 +718,7 @@ fn build_media_and_display(
 
 /// Builds one configurable trigger row: title + enable switch, hint, and the
 /// bound-button dropdown. All labels come from the shared i18n catalog.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn osk_trigger_row<T: Copy + PartialEq + 'static, const N: usize>(
     title: &str,
@@ -789,7 +787,10 @@ fn osk_trigger_row<T: Copy + PartialEq + 'static, const N: usize>(
     (container, switch, dropdown)
 }
 
-/// Side-panel settings card for the three explicit on-screen keyboard triggers.
+/// Legacy test-covered card for the three explicit on-screen keyboard triggers.
+/// Trigger configuration now lives in Settings → Gamepad & Controller so the
+/// right-edge Side Panel keeps full space for notifications.
+#[cfg(test)]
 fn build_osk_settings(quick: &QuickState) -> GtkBox {
     let container = GtkBox::new(Orientation::Vertical, 8);
     let title = label(

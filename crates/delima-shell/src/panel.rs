@@ -1321,6 +1321,31 @@ pub(crate) fn update_notification_badge(badge: &Label, trigger: &Button, count: 
 
 type ScrollSlot<T> = Rc<RefCell<Option<Rc<dyn Fn(T)>>>>;
 
+/// Reserves a stable width for the OSK panel label across every localized
+/// state/mode pair so toggling the keyboard never shifts neighboring items.
+fn lock_osk_indicator_width(label: &Label) {
+    let mut max_chars = 0_i32;
+    let mut max_px = 0_i32;
+    for visible in [false, true] {
+        for mode in [
+            ControlModeWire::Normal,
+            ControlModeWire::Armed,
+            ControlModeWire::Control,
+        ] {
+            let text = crate::osk::panel_indicator_text(visible, mode);
+            max_chars = max_chars.max(text.chars().count() as i32);
+            let layout = label.create_pango_layout(Some(&text));
+            let (width, _) = layout.pixel_size();
+            max_px = max_px.max(width);
+        }
+    }
+    if max_px > 0 {
+        label.set_size_request(max_px + 2, -1);
+    } else if max_chars > 0 {
+        label.set_width_chars(max_chars);
+    }
+}
+
 /// Dispatches a non-primary button from the keyboard indicator so the panel's
 /// always-primary click path cannot also toggle on the same press.
 fn dispatch_osk_pointer(slot: &ScrollSlot<u32>, button: u32) {
@@ -1471,6 +1496,8 @@ impl BottomPanel {
 
         let keyboard_label = Label::new(None);
         keyboard_label.add_css_class("tupai-osk-state");
+        keyboard_label.set_xalign(0.5);
+        keyboard_label.set_halign(Align::Center);
         let keyboard_button = Button::new();
         keyboard_button.add_css_class("tupai-indicator");
         keyboard_button.add_css_class("tupai-osk-indicator");
@@ -1483,6 +1510,7 @@ impl BottomPanel {
             false,
             ControlModeWire::Normal,
         ));
+        lock_osk_indicator_width(&keyboard_label);
 
         let on_osk_click: ScrollSlot<()> = Rc::new(RefCell::new(None));
         {
@@ -2007,6 +2035,13 @@ impl BottomPanel {
                 visible,
                 self.gamepad_mode.get(),
             ));
+        lock_osk_indicator_width(&self.keyboard_label);
+    }
+
+    /// Returns the last gamepad control mode displayed on the panel indicator.
+    #[must_use]
+    pub fn gamepad_mode(&self) -> ControlModeWire {
+        self.gamepad_mode.get()
     }
 
     /// Updates the gamepad control mode shown by the keyboard indicator.
@@ -2017,6 +2052,7 @@ impl BottomPanel {
                 self.osk_visible.get(),
                 mode,
             ));
+        lock_osk_indicator_width(&self.keyboard_label);
     }
 
     /// Registers the always-available primary click on the keyboard indicator.
@@ -2036,6 +2072,14 @@ impl BottomPanel {
     #[cfg(test)]
     pub(crate) fn osk_indicator_text(&self) -> String {
         self.keyboard_label.label().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn osk_indicator_width_request(&self) -> (i32, i32) {
+        (
+            self.keyboard_label.width_request(),
+            self.keyboard_label.width_chars(),
+        )
     }
 
     #[cfg(test)]
@@ -3519,7 +3563,81 @@ mod tests {
         let text = panel.osk_indicator_text();
         assert!(text.contains(&tupai::i18n::tr("osk.state.off")));
         assert!(text.contains(&tupai::i18n::tr("osk.gamepad.mode.armed")));
+        let locked_off = panel.osk_indicator_width_request();
+        panel.set_osk_visible(true);
+        panel.set_gamepad_mode(ControlModeWire::Control);
+        assert_eq!(
+            panel.osk_indicator_width_request(),
+            locked_off,
+            "OSK indicator width must stay fixed across state/mode changes"
+        );
+        assert!(
+            locked_off.0 > 0 || locked_off.1 > 0,
+            "OSK indicator must reserve a width so neighboring panel items do not shift"
+        );
         clock.stop();
+    }
+
+    #[gtk::test]
+    fn osk_on_css_overrides_panel_indicator_color_with_accent() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let Some(display) = gtk::gdk::Display::default() else {
+            return;
+        };
+        let provider = gtk::CssProvider::new();
+        let base = "
+@define-color cr_accent #2563eb;
+@define-color cr_on_accent #ffffff;
+@define-color cr_accent_soft alpha(#2563eb, 0.18);
+@define-color cr_accent_hover #3b82f6;
+@define-color cr_destructive #ef4444;
+@define-color cr_glass_float rgba(20,20,24,0.85);
+@define-color cr_glass_card rgba(24,24,28,0.92);
+@define-color cr_bg #111111;
+@define-color cr_content #222222;
+@define-color cr_surface #2a2a2e;
+@define-color cr_chrome #18181b;
+@define-color cr_border rgba(255,255,255,0.12);
+@define-color cr_border_strong rgba(255,255,255,0.22);
+@define-color cr_hover rgba(255,255,255,0.08);
+@define-color cr_active rgba(255,255,255,0.14);
+@define-color cr_text #f4f4f5;
+@define-color cr_text_muted #a1a1aa;
+";
+        provider.load_from_string(&format!("{base}{}", include_str!("shell.css")));
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 20,
+        );
+        let panel = GtkBox::new(Orientation::Horizontal, 0);
+        panel.add_css_class("tupai-panel");
+        let button = Button::new();
+        button.add_css_class("tupai-indicator");
+        button.add_css_class("tupai-osk-indicator");
+        button.add_css_class("tupai-osk-on");
+        let text = Label::new(Some("On · Normal"));
+        text.add_css_class("tupai-osk-state");
+        button.set_child(Some(&text));
+        panel.append(&button);
+        let color = text.color();
+        assert!(
+            (color.blue() - color.red()) > 0.5,
+            "expected accent color on active OSK label, got {color}"
+        );
+        button.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+        let hover = text.color();
+        assert!(
+            (hover.blue() - hover.red()) > 0.5,
+            "expected accent color on hovered active OSK label, got {hover}"
+        );
+        button.remove_css_class("tupai-osk-on");
+        let idle_hover = text.color();
+        assert!(
+            idle_hover.red() > 0.9 && idle_hover.green() > 0.9 && idle_hover.blue() > 0.9,
+            "expected light hover ink on dark glass, got {idle_hover}"
+        );
+        gtk::style_context_remove_provider_for_display(&display, &provider);
     }
 
     #[test]

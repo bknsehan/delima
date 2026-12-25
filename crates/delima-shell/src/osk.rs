@@ -17,6 +17,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -569,8 +570,23 @@ pub fn install_gamepad_watcher(sink: Rc<dyn Fn(OskGamepadButton, bool)>) {
         .spawn(watch_evdev);
 }
 
+/// Removes an evdev path from the active-reader set when its reader exits so
+/// hotplugged devices reusing the same `/dev/input/event*` node are re-opened.
+struct ActiveEvdevGuard {
+    active: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl Drop for ActiveEvdevGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active.lock() {
+            set.remove(&self.path);
+        }
+    }
+}
+
 fn watch_evdev() {
-    let mut known: HashSet<PathBuf> = HashSet::new();
+    let active: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
     loop {
         if let Ok(entries) = fs::read_dir("/dev/input") {
             for entry in entries.flatten() {
@@ -582,11 +598,26 @@ fn watch_evdev() {
                 if !name.starts_with("event") {
                     continue;
                 }
-                if known.insert(path.clone()) {
+                let inserted = active
+                    .lock()
+                    .is_ok_and(|mut set| set.insert(path.clone()));
+                if inserted {
+                    let thread_active = Arc::clone(&active);
                     let reader_path = path.clone();
-                    let _ = std::thread::Builder::new()
+                    let spawn = std::thread::Builder::new()
                         .name("delima-osk-evdev".into())
-                        .spawn(move || read_evdev(&reader_path));
+                        .spawn(move || {
+                            let _guard = ActiveEvdevGuard {
+                                active: thread_active,
+                                path: reader_path.clone(),
+                            };
+                            read_evdev(&reader_path);
+                        });
+                    if spawn.is_err()
+                        && let Ok(mut set) = active.lock()
+                    {
+                        set.remove(&path);
+                    }
                 }
             }
         }
@@ -659,6 +690,8 @@ pub const NEW_I18N_KEYS: &[&str] = &[
     "osk.gamepad.prompt.title",
     "osk.gamepad.prompt.body",
     "osk.gamepad.prompt.app",
+    "osk.gamepad.exited.title",
+    "osk.gamepad.exited.body",
     "osk.settings.title",
     "osk.settings.controller",
     "osk.settings.controller.hint",
@@ -978,6 +1011,24 @@ mod tests {
         assert_eq!(
             OskGamepadButton::from_evdev_code(0x13a),
             Some(OskGamepadButton::Select)
+        );
+    }
+
+    #[test]
+    fn active_evdev_guard_releases_path_for_reopen_after_unplug() {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let path = PathBuf::from("/dev/input/event10");
+        assert!(active.lock().unwrap().insert(path.clone()));
+        assert!(!active.lock().unwrap().insert(path.clone()));
+        {
+            let _guard = ActiveEvdevGuard {
+                active: Arc::clone(&active),
+                path: path.clone(),
+            };
+        }
+        assert!(
+            active.lock().unwrap().insert(path),
+            "exited reader must release its node so a replugged pad reusing event10 is watched"
         );
     }
 

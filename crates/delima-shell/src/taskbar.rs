@@ -718,7 +718,9 @@ impl Taskbar {
                 });
                 continue;
             }
-            let app = self.desktop_app(&owner);
+            let app = self
+                .desktop_app(&owner)
+                .or_else(|| self.desktop_app_by_win_title(&owner, &windows));
             let identity = window_app_identity(app.as_ref(), &owner);
             entries.push(TaskbarEntry {
                 app_id: identity.app_id,
@@ -829,6 +831,44 @@ impl Taskbar {
         desktop_apps::find_app(&self.pinned, app_id)
             .or_else(|| desktop_apps::find_app(&self.apps, app_id))
             .cloned()
+    }
+
+    /// Fallback for generic Wine/Proton `WM_CLASS` values (`steam_proton`,
+    /// `wine`, etc.) that hide the real app identity: matches the window title
+    /// against installed `delima-win-*` desktop shortcuts.
+    fn desktop_app_by_win_title(
+        &self,
+        owner: &str,
+        windows: &[RunningWindow],
+    ) -> Option<DesktopApp> {
+        let lower = owner.trim().to_ascii_lowercase();
+        let generic_wine = matches!(lower.as_str(), "steam_proton" | "wine" | "wine64" | "proton")
+            || lower.starts_with("steam_proton");
+        if !generic_wine {
+            return None;
+        }
+        let norm = |text: &str| -> String {
+            text.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect()
+        };
+        for window in windows {
+            let title = norm(&window.title);
+            if title.len() < 4 {
+                continue;
+            }
+            if let Some(app) = self.pinned.iter().chain(self.apps.iter()).find(|app| {
+                if !app.id.starts_with("delima-win-") {
+                    return false;
+                }
+                let name = norm(&app.name);
+                name.len() >= 4 && (title == name || title.starts_with(&name) || name.starts_with(&title))
+            }) {
+                return Some(app.clone());
+            }
+        }
+        None
     }
 }
 
@@ -1420,6 +1460,27 @@ mod tests {
         assert!(entry_matches("tupai-showcase", "io.delima.TupaiShowcase"));
         assert!(entry_matches("org.gnome.Nautilus", "org.gnome.Nautilus"));
         assert!(!entry_matches("firefox", "foot"));
+    }
+
+    #[test]
+    fn steam_proton_window_resolves_delima_win_icon_by_title() {
+        let apps = vec![DesktopApp {
+            id: "delima-win-silver-palace".into(),
+            name: "Silver Palace".into(),
+            icon: "/home/u/.local/share/delima-win/icons/silver-palace.png".into(),
+            exec: "delima-win /games/SilverPalace.exe".into(),
+            wm_class: None,
+        }];
+        let mut win = window(7, "steam_proton", 1);
+        win.title = "SilverPalace_1".into();
+        let taskbar = taskbar_with_apps(Vec::new(), apps, vec![win]);
+        let entries = taskbar.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Silver Palace");
+        assert_eq!(
+            entries[0].icon,
+            "/home/u/.local/share/delima-win/icons/silver-palace.png"
+        );
     }
 
     #[test]

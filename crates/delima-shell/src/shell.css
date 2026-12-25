@@ -254,7 +254,7 @@ popover.tupai-confirm > contents {
   padding: 2px;
 }
 
-.tupai-panel .tupai-indicator:hover {
+.tupai-light-glass .tupai-panel .tupai-indicator:hover {
   color: rgba(10, 12, 16, 1);
   background-color: alpha(#000000, 0.08);
 }
@@ -2116,7 +2116,10 @@ button.delima-km-edge:hover {
   font-size: 11px;
   font-weight: 600;
 }
-.tupai-osk-on {
+.tupai-panel .tupai-indicator.tupai-osk-on,
+.tupai-light-glass .tupai-panel .tupai-indicator.tupai-osk-on,
+.tupai-panel .tupai-indicator.tupai-osk-on:hover,
+.tupai-light-glass .tupai-panel .tupai-indicator.tupai-osk-on:hover {
   color: @cr_accent;
 }
 
