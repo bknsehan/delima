@@ -100,7 +100,6 @@ build() {
     --bin delima-settings \
     --bin delima-system-monitor \
     --bin delima-viewer \
-    --bin delima-notes \
     --bin delima-archive \
     --bin delima-terminal \
     --bin delima-reader \
@@ -156,7 +155,6 @@ package() {
     delima-files \
     delima-system-monitor \
     delima-viewer \
-    delima-notes \
     delima-archive \
     delima-terminal \
     delima-reader \
@@ -219,8 +217,6 @@ package() {
     "$pkgdir/usr/share/applications/delima-system-monitor.desktop"
   install -Dm644 "$root/crates/delima-viewer/delima-viewer.desktop" \
     "$pkgdir/usr/share/applications/delima-viewer.desktop"
-  install -Dm644 "$root/crates/delima-notes/delima-notes.desktop" \
-    "$pkgdir/usr/share/applications/delima-notes.desktop"
   install -Dm644 "$root/crates/delima-archive/delima-archive.desktop" \
     "$pkgdir/usr/share/applications/delima-archive.desktop"
   install -Dm644 "$root/crates/delima-shell/delima-capture.desktop" \

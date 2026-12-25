@@ -135,7 +135,7 @@ alias remain as legacy application-icon compatibility.
 
 | Path | Content |
 | --- | --- |
-| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,reader,calc,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
+| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,archive,terminal,reader,calc,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
 | `/usr/lib/delima/migrate-cherry` | CHERRY migration helper |
 | `/usr/lib/xdg-desktop-portal-delima` | Portal backend |
 | `/usr/lib/systemd/user/xdg-desktop-portal-delima.service` | User unit |

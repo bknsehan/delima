@@ -21,7 +21,6 @@ members = [
   "crates/delima-terminal",
   "crates/delima-gtk-unity",
   "crates/delima-greeter",
-  "crates/delima-notes",
   "crates/delima-polkit-agent",
   "crates/delima-keyring",
   "crates/delima-calc",
