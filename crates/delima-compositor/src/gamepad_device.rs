@@ -423,7 +423,20 @@ impl GamepadDevices {
     /// Drains pending events from every open device and runs [`step`] once for
     /// each device whose sample changed. Never blocks.
     pub fn poll(&mut self, now: Duration, suspend: bool, config: &GamepadConfig) -> Vec<PadOutput> {
+        self.poll_with_samples(now, suspend, config).0
+    }
+
+    /// Reads every pending evdev event from every open gamepad, returning both
+    /// desktop control-mode outputs and any changed raw [`PadSample`]s (used by
+    /// the Waydroid keymapper when a gamepad is bound to touch controls).
+    pub fn poll_with_samples(
+        &mut self,
+        now: Duration,
+        suspend: bool,
+        config: &GamepadConfig,
+    ) -> (Vec<PadOutput>, Vec<PadSample>) {
         let mut outputs = Vec::new();
+        let mut samples = Vec::new();
         let mut dead = Vec::new();
         for (path, pad) in &mut self.pads {
             let mut changed = false;
@@ -455,13 +468,14 @@ impl GamepadDevices {
                 }
             }
             if changed {
+                samples.push(pad.sample);
                 outputs.push(step(&mut pad.state, pad.sample, now, suspend, config));
             }
         }
         for path in dead {
             self.pads.remove(&path);
         }
-        outputs
+        (outputs, samples)
     }
 
     /// Advances time-based gamepad state (chord hold, armed timeout, and

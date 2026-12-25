@@ -1197,11 +1197,18 @@ impl ShellView {
     /// fullscreen mode and the normal desktop panel, clearing any transient
     /// popovers along the way.
     pub fn set_fullscreen(&self, fullscreen: bool) {
+        let was_fullscreen = self.state.borrow().in_fullscreen();
         self.apply(if fullscreen {
             ShellEvent::EnterFullscreen
         } else {
             ShellEvent::ExitFullscreen
         });
+        if fullscreen && !was_fullscreen {
+            self.show_toast(
+                "Panel Hidden",
+                "Press Super to show the panel, or Super again for the launcher.",
+            );
+        }
     }
 
     /// Reflects the compositor's active workspace (`1..=n`).
@@ -2990,14 +2997,10 @@ impl ShellView {
             self.apply(ShellEvent::CloseDrawer);
         }
         if was_locked != locked && self.state.borrow().in_fullscreen() {
-            if locked {
-                self.show_toast("Bottom Edge Locked", "Press Super to show the panel");
-            } else {
-                self.show_toast(
-                    "Bottom Edge Auto-Peek",
-                    "Move cursor to bottom edge to show panel",
-                );
-            }
+            self.show_toast(
+                "Panel Hidden",
+                "Press Super to show the panel, or Super again for the launcher.",
+            );
         }
     }
 

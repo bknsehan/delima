@@ -14541,9 +14541,29 @@ impl State {
         self.gamepad_last_event = Some(now);
         self.gamepad_starvation_hint = false;
         let suspend = self.fullscreen_active();
-        let outputs = self.gamepads.poll(now, suspend, &self.gamepad_config);
+        let (outputs, samples) = self
+            .gamepads
+            .poll_with_samples(now, suspend, &self.gamepad_config);
         for output in outputs {
             self.apply_gamepad_output(output);
+        }
+        if !samples.is_empty()
+            && self.is_true_waydroid_focused()
+            && self.keymapper_config.current().enabled
+            && !self.keymapper_editing
+        {
+            let time = now.as_millis() as u32;
+            let deadzone = self.gamepad_config.deadzone as f32;
+            for sample in samples {
+                let actions = {
+                    let profile = self.keymapper_config.current().active_profile_definition();
+                    self.keymapper_runtime
+                        .handle_gamepad_sample(profile, sample, deadzone)
+                };
+                if !actions.is_empty() {
+                    crate::keymapper::apply_touch_actions(self, &actions, time);
+                }
+            }
         }
         self.sync_gamepad_registrations(Some(fd));
         self.schedule_gamepad_starvation_timer();

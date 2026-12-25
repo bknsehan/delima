@@ -2671,6 +2671,10 @@ pub struct Keymapper {
     mouse_point: Option<NormPoint>,
     pen_active: bool,
     pen_point: Option<NormPoint>,
+    gamepad_buttons: u32,
+    gamepad_taps: HashMap<u32, u32>,
+    gamepad_joysticks: HashMap<usize, u32>,
+    gamepad_looks: HashMap<usize, (u32, NormPoint)>,
     auto_click_last_fired: HashMap<String, Instant>,
     auto_click_last_sample: HashMap<String, Instant>,
 }
@@ -2715,6 +2719,178 @@ impl Keymapper {
             || self.look_active()
             || self.mouse_active
             || self.pen_active
+            || !self.gamepad_taps.is_empty()
+            || !self.gamepad_joysticks.is_empty()
+            || !self.gamepad_looks.is_empty()
+    }
+
+    /// Maps one raw gamepad sample onto active keymapper controls.
+    ///
+    /// - Buttons fire `TapHold` controls matching `gamepad_binding` (or a
+    ///   `pad:`/`gamepad:` prefixed `binding`).
+    /// - The left stick drives the active `Joystick` control around its
+    ///   center within its radius, releasing inside `deadzone`.
+    /// - The right stick drives `MouseLook` when configured (or the sole
+    ///   `MouseLook` control in the profile), releasing inside `deadzone`.
+    pub fn handle_gamepad_sample(
+        &mut self,
+        profile: Option<&KeymapProfile>,
+        sample: crate::gamepad::PadSample,
+        deadzone: f32,
+    ) -> Vec<TouchAction> {
+        let Some(profile) = profile else {
+            return Vec::new();
+        };
+        let controls = effective_controls(profile);
+        let deadzone = deadzone.clamp(0.05, 0.8);
+        let mut actions = Vec::new();
+
+        // 1. Buttons -> TapHold controls.
+        let prev = self.gamepad_buttons;
+        let next = sample.buttons;
+        self.gamepad_buttons = next;
+        for button in crate::gamepad::PadButton::ALL {
+            let mask = 1u32 << (button as u8);
+            let was_down = (prev & mask) != 0;
+            let is_down = (next & mask) != 0;
+            if was_down == is_down {
+                continue;
+            }
+            if is_down {
+                let matched = controls.iter().enumerate().find_map(|(index, control)| {
+                    let KeymapControl::TapHold {
+                        gamepad_binding,
+                        binding,
+                        target,
+                        ..
+                    } = control
+                    else {
+                        return None;
+                    };
+                    let hit = gamepad_binding
+                        .as_deref()
+                        .is_some_and(|spec| gamepad_button_matches(spec, button))
+                        || ((binding.to_ascii_lowercase().starts_with("pad:")
+                            || binding.to_ascii_lowercase().starts_with("gamepad:"))
+                            && gamepad_button_matches(binding, button));
+                    if hit {
+                        Some((control_slot(&controls, index)?, *target))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((slot, target)) = matched {
+                    self.gamepad_taps.insert(mask, slot);
+                    actions.push(TouchAction::Down {
+                        slot,
+                        point: (target.0.clamp(0.0, 1.0), target.1.clamp(0.0, 1.0)),
+                    });
+                }
+            } else if let Some(slot) = self.gamepad_taps.remove(&mask) {
+                actions.push(TouchAction::Up { slot });
+            }
+        }
+
+        // 2. Left stick -> Joystick control.
+        let (lx, ly) = sample.left;
+        let lmag = (lx * lx + ly * ly).sqrt();
+        let joystick = controls.iter().enumerate().find_map(|(index, control)| {
+            let KeymapControl::Joystick {
+                center,
+                radius,
+                gamepad_binding,
+                ..
+            } = control
+            else {
+                return None;
+            };
+            let allowed = gamepad_binding.as_deref().is_none_or(|spec| {
+                let s = spec.trim().to_ascii_lowercase();
+                let s = s.strip_prefix("pad:").or_else(|| s.strip_prefix("gamepad:")).unwrap_or(&s);
+                matches!(s, "" | "left_stick" | "lstick" | "leftstick" | "ls")
+            });
+            if allowed {
+                Some((index, control_slot(&controls, index)?, *center, *radius))
+            } else {
+                None
+            }
+        });
+        if let Some((index, slot, center, radius)) = joystick {
+            if lmag >= deadzone {
+                let scale = radius * f64::from(lmag.min(1.0) / lmag.max(f32::EPSILON));
+                let point = (
+                    (center.0 + f64::from(lx) * scale).clamp(0.0, 1.0),
+                    (center.1 + f64::from(ly) * scale).clamp(0.0, 1.0),
+                );
+                if self.gamepad_joysticks.insert(index, slot).is_some() {
+                    actions.push(TouchAction::Motion { slot, point });
+                } else {
+                    actions.push(TouchAction::Down { slot, point });
+                }
+            } else if let Some(slot) = self.gamepad_joysticks.remove(&index) {
+                actions.push(TouchAction::Up { slot });
+            }
+        } else {
+            for (_, slot) in self.gamepad_joysticks.drain() {
+                actions.push(TouchAction::Up { slot });
+            }
+        }
+
+        // 3. Right stick -> MouseLook control.
+        let (rx, ry) = sample.right;
+        let rmag = (rx * rx + ry * ry).sqrt();
+        let look = controls.iter().enumerate().find_map(|(index, control)| {
+            let KeymapControl::MouseLook {
+                center,
+                sensitivity,
+                gamepad_binding,
+                ..
+            } = control
+            else {
+                return None;
+            };
+            let allowed = gamepad_binding.as_deref().is_none_or(|spec| {
+                let s = spec.trim().to_ascii_lowercase();
+                let s = s.strip_prefix("pad:").or_else(|| s.strip_prefix("gamepad:")).unwrap_or(&s);
+                matches!(s, "" | "right_stick" | "rstick" | "rightstick" | "rs")
+            });
+            if allowed {
+                Some((index, control_slot(&controls, index)?, *center, *sensitivity))
+            } else {
+                None
+            }
+        });
+        if let Some((index, slot, center, sensitivity)) = look {
+            if rmag >= deadzone {
+                let step = 0.018 * sensitivity.clamp(0.2, 4.0);
+                let prev = self
+                    .gamepad_looks
+                    .get(&index)
+                    .map_or(center, |(_, point)| *point);
+                let point = (
+                    (prev.0 + f64::from(rx) * step).clamp(0.0, 1.0),
+                    (prev.1 + f64::from(ry) * step).clamp(0.0, 1.0),
+                );
+                let existed = self.gamepad_looks.insert(index, (slot, point)).is_some();
+                if existed {
+                    actions.push(TouchAction::Motion { slot, point });
+                } else {
+                    actions.push(TouchAction::Down {
+                        slot,
+                        point: (center.0.clamp(0.0, 1.0), center.1.clamp(0.0, 1.0)),
+                    });
+                    actions.push(TouchAction::Motion { slot, point });
+                }
+            } else if let Some((slot, _)) = self.gamepad_looks.remove(&index) {
+                actions.push(TouchAction::Up { slot });
+            }
+        } else {
+            for (_, (slot, _)) in self.gamepad_looks.drain() {
+                actions.push(TouchAction::Up { slot });
+            }
+        }
+
+        actions
     }
 
     /// Handles one key event for the active global profile.
@@ -3218,6 +3394,9 @@ impl Keymapper {
         if self.pen_active {
             slots.insert(PEN_TOUCH_SLOT);
         }
+        slots.extend(self.gamepad_taps.values().copied());
+        slots.extend(self.gamepad_joysticks.values().copied());
+        slots.extend(self.gamepad_looks.values().map(|(slot, _)| *slot));
         let actions = slots
             .into_iter()
             .map(|slot| TouchAction::Up { slot })
@@ -3230,9 +3409,46 @@ impl Keymapper {
         self.mouse_point = None;
         self.pen_active = false;
         self.pen_point = None;
+        self.gamepad_buttons = 0;
+        self.gamepad_taps.clear();
+        self.gamepad_joysticks.clear();
+        self.gamepad_looks.clear();
         self.auto_click_last_fired.clear();
         self.auto_click_last_sample.clear();
         actions
+    }
+}
+
+/// Returns whether a configured `gamepad_binding` string matches `button`.
+///
+/// Accepts case-insensitive aliases with optional `pad:` or `gamepad:` prefix
+/// (for example `A`, `south`, `cross`, `pad:RB`, `gamepad:dpad_up`).
+#[must_use]
+pub fn gamepad_button_matches(binding: &str, button: crate::gamepad::PadButton) -> bool {
+    use crate::gamepad::PadButton;
+    let raw = binding.trim().to_ascii_lowercase();
+    let name = raw
+        .strip_prefix("gamepad:")
+        .or_else(|| raw.strip_prefix("pad:"))
+        .unwrap_or(&raw)
+        .trim();
+    match button {
+        PadButton::South => matches!(name, "south" | "a" | "cross" | "btn_south"),
+        PadButton::East => matches!(name, "east" | "b" | "circle" | "btn_east"),
+        PadButton::West => matches!(name, "west" | "x" | "square" | "btn_west"),
+        PadButton::North => matches!(name, "north" | "y" | "triangle" | "btn_north"),
+        PadButton::LB => matches!(name, "lb" | "l1" | "left_bumper" | "btn_tl"),
+        PadButton::RB => matches!(name, "rb" | "r1" | "right_bumper" | "btn_tr"),
+        PadButton::LT => matches!(name, "lt" | "l2" | "left_trigger" | "btn_tl2"),
+        PadButton::RT => matches!(name, "rt" | "r2" | "right_trigger" | "btn_tr2"),
+        PadButton::Start => matches!(name, "start" | "menu" | "options" | "btn_start"),
+        PadButton::Select => matches!(name, "select" | "back" | "share" | "view" | "btn_select"),
+        PadButton::DPadUp => matches!(name, "dpad_up" | "dpadup" | "up"),
+        PadButton::DPadDown => matches!(name, "dpad_down" | "dpaddown" | "down"),
+        PadButton::DPadLeft => matches!(name, "dpad_left" | "dpadleft" | "left"),
+        PadButton::DPadRight => matches!(name, "dpad_right" | "dpadright" | "right"),
+        PadButton::LeftStickClick => matches!(name, "l3" | "ls" | "left_stick_click" | "btn_thumbl"),
+        PadButton::RightStickClick => matches!(name, "r3" | "rs" | "right_stick_click" | "btn_thumbr"),
     }
 }
 
@@ -4246,5 +4462,65 @@ control.look.toggle_key = pen-eraser
         );
         assert!(WaydroidSettings::parse("auto_fullscreen_workspace = maybe\n").is_err());
         assert!(WaydroidSettings::parse("unknown = true\n").is_err());
+    }
+
+    #[test]
+    fn gamepad_button_aliases_match() {
+        use crate::gamepad::PadButton;
+        assert!(gamepad_button_matches("A", PadButton::South));
+        assert!(gamepad_button_matches("pad:cross", PadButton::South));
+        assert!(gamepad_button_matches("gamepad:RB", PadButton::RB));
+        assert!(gamepad_button_matches("l1", PadButton::LB));
+        assert!(gamepad_button_matches("dpad_up", PadButton::DPadUp));
+        assert!(!gamepad_button_matches("B", PadButton::South));
+    }
+
+    #[test]
+    fn gamepad_buttons_and_sticks_drive_keymapper_touches() {
+        use crate::gamepad::{PadButton, PadSample};
+        let mut profile = KeymapProfile::new("default");
+        profile.controls.push(KeymapControl::joystick(
+            "move",
+            (0.2, 0.7),
+            0.1,
+            "WASD",
+        ));
+        profile.controls.push(KeymapControl::mouse_look(
+            "cam",
+            (0.7, 0.5),
+            1.0,
+            "F10",
+        ));
+        profile.controls.push(
+            KeymapControl::tap_hold("attack", "j", (0.85, 0.8), true, None, "ATK")
+                .with_gamepad_binding("A"),
+        );
+
+        let mut km = Keymapper::new();
+        let down = PadSample {
+            buttons: 1 << (PadButton::South as u8),
+            left: (1.0, 0.0),
+            right: (0.5, 0.0),
+        };
+        let actions = km.handle_gamepad_sample(Some(&profile), down, 0.15);
+        assert!(actions.iter().any(|a| matches!(a, TouchAction::Down { .. })));
+        assert!(km.has_active_state());
+
+        let moved = PadSample {
+            buttons: 1 << (PadButton::South as u8),
+            left: (0.0, 1.0),
+            right: (0.5, 0.25),
+        };
+        let actions = km.handle_gamepad_sample(Some(&profile), moved, 0.15);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, TouchAction::Motion { .. }))
+        );
+
+        let released = km.handle_gamepad_sample(Some(&profile), PadSample::default(), 0.15);
+        assert_eq!(released.len(), 3, "tap, joystick and look all release");
+        assert!(released.iter().all(|a| matches!(a, TouchAction::Up { .. })));
+        assert!(!km.has_active_state());
     }
 }
