@@ -176,6 +176,7 @@ struct InputPage {
     natural_scroll_switch: TupaiSwitch,
     tap_to_click_switch: TupaiSwitch,
     tablet_left_handed_switch: TupaiSwitch,
+    alt_drag_switch: TupaiSwitch,
     apply_btn: Button,
     refresh_btn: Button,
     pointer_status: Label,
@@ -296,6 +297,14 @@ impl InputPage {
             switch_row_widget("Pen Tablet Left-Handed Mode");
         pointer_card.add(&tablet_row);
 
+        let (alt_drag_row, alt_drag_switch) =
+            switch_row_widget("Alt + Drag Window Move / Resize");
+        pointer_card.add(&alt_drag_row);
+        pointer_card.add(&label(
+            "Hold Alt and left-drag anywhere on a window to move it, or right-drag to resize. Automatically paused in fullscreen X11 games.",
+            Some("tupai-caption"),
+        ));
+
         let actions = row(8);
         let apply_btn = Button::with_label("Apply Input Settings");
         apply_btn.add_css_class(style::PRIMARY);
@@ -333,6 +342,7 @@ impl InputPage {
             natural_scroll_switch,
             tap_to_click_switch,
             tablet_left_handed_switch,
+            alt_drag_switch,
             apply_btn,
             refresh_btn,
             pointer_status,
@@ -429,6 +439,9 @@ impl InputPage {
         self.tablet_left_handed_switch
             .set_active(rec.tablet_left_handed);
         self.tablet_left_handed_switch.widget().set_sensitive(live);
+
+        self.alt_drag_switch.set_active(rec.alt_drag);
+        self.alt_drag_switch.widget().set_sensitive(live);
 
         self.apply_btn.set_sensitive(live);
 
@@ -669,6 +682,16 @@ impl InputPage {
                     }
                     this.update_and_apply(|rec| rec.tablet_left_handed = enabled);
                 });
+        }
+
+        {
+            let this = Rc::clone(self);
+            self.alt_drag_switch.connect_toggled(move |enabled| {
+                if this.syncing.get() || !this.bridge.is_live() {
+                    return;
+                }
+                this.update_and_apply(|rec| rec.alt_drag = enabled);
+            });
         }
 
         {

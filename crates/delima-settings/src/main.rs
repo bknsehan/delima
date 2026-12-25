@@ -19,6 +19,7 @@ mod appearance;
 mod apps_page;
 mod audio_page;
 mod bluetooth_page;
+mod controller_page;
 mod display_page;
 mod greeter_page;
 mod input_page;
@@ -71,7 +72,7 @@ USAGE:
 
 OPTIONS:
     --page <NAME>   Open a page: appearance, wallpaper, desktop, shortcuts,
-                    mouse, privacy, accounts, apps, display, audio,
+                    mouse, controller, privacy, accounts, apps, display, audio,
                     network, bluetooth, input, power, workspaces, greeter,
                     waydroid, win, about
     -h, --help      Show this help
@@ -176,6 +177,7 @@ fn build(application: &gtk::Application, theme: &ThemeManager, requested: Option
                     Page::Desktop => appearance::desktop(&window, theme),
                     Page::Wallpaper => appearance::wallpapers(&window, theme),
                     Page::Mouse => input_page::pointer(theme, &bridge),
+                    Page::Controller => controller_page::build(),
                     Page::Shortcuts => workspaces::shortcuts(&bridge),
                     Page::Privacy => workspaces::privacy(),
                     Page::Appearance => appearance::build(&window, theme),

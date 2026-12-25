@@ -40,6 +40,7 @@ pub enum Page {
     Wallpaper,
     Desktop,
     Mouse,
+    Controller,
     Shortcuts,
     Privacy,
 
@@ -75,7 +76,7 @@ pub enum Page {
 
 impl Page {
     /// Stable identifier used by `--page` and the stack.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Appearance,
         Self::Wallpaper,
         Self::Desktop,
@@ -86,6 +87,7 @@ impl Page {
         Self::Bluetooth,
         Self::Power,
         Self::Mouse,
+        Self::Controller,
         Self::Input,
         Self::Shortcuts,
         Self::Workspaces,
@@ -138,6 +140,19 @@ impl Page {
             Self::Mouse => &[
                 "mouse", "pointer", "speed", "natural", "scroll", "touchpad", "tablet", "tap",
                 "pen",
+            ],
+            Self::Controller => &[
+                "controller",
+                "gamepad",
+                "joystick",
+                "xbox",
+                "playstation",
+                "hori",
+                "deadzone",
+                "xinput",
+                "osk",
+                "keyboard",
+                "mapping",
             ],
             Self::Shortcuts => &[
                 "keyboard",
@@ -334,6 +349,7 @@ impl Page {
             Self::Wallpaper => "wallpaper",
             Self::Desktop => "desktop",
             Self::Mouse => "mouse",
+            Self::Controller => "controller",
             Self::Shortcuts => "shortcuts",
             Self::Privacy => "privacy",
             Self::Appearance => "appearance",
@@ -360,6 +376,7 @@ impl Page {
             Self::Wallpaper => "settings.page.wallpaper",
             Self::Desktop => "settings.page.desktop",
             Self::Mouse => "settings.page.mouse",
+            Self::Controller => "settings.page.controller",
             Self::Shortcuts => "settings.page.shortcuts",
             Self::Privacy => "settings.page.privacy",
             Self::Appearance => "settings.page.appearance",
@@ -395,6 +412,7 @@ impl Page {
             Self::Wallpaper => "preferences-desktop-wallpaper-symbolic",
             Self::Desktop => "view-grid-symbolic",
             Self::Mouse => "input-mouse-symbolic",
+            Self::Controller => "input-gaming-symbolic",
             Self::Shortcuts => "input-keyboard-symbolic",
             Self::Privacy => "edit-paste-symbolic",
             Self::Appearance => "preferences-desktop-appearance-symbolic",
@@ -534,7 +552,13 @@ impl PageGroup {
                 Page::Bluetooth,
                 Page::Power,
             ],
-            Self::Navigation => &[Page::Mouse, Page::Input, Page::Shortcuts, Page::Workspaces],
+            Self::Navigation => &[
+                Page::Mouse,
+                Page::Controller,
+                Page::Input,
+                Page::Shortcuts,
+                Page::Workspaces,
+            ],
             Self::Applications => &[Page::DefaultApps, Page::Win, Page::Waydroid],
             Self::Personal => &[Page::Accounts, Page::Privacy],
             Self::System => &[Page::About],
@@ -620,10 +644,10 @@ mod tests {
         let without = Page::available(false, false);
         assert!(!without.contains(&Page::Waydroid));
         assert!(!without.contains(&Page::Win));
-        assert_eq!(without.len(), 17);
+        assert_eq!(without.len(), 18);
 
         let with_all = Page::available(true, true);
-        assert_eq!(with_all.len(), 19);
+        assert_eq!(with_all.len(), 20);
         assert_eq!(with_all.last(), Some(&Page::About));
         assert_eq!(with_all, Page::ALL);
     }

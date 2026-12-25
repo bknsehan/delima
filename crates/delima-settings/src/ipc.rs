@@ -610,6 +610,7 @@ pub fn fallback_input_config() -> InputConfigRecord {
         natural_scroll: false,
         tap_to_click: true,
         tablet_left_handed: false,
+        alt_drag: false,
     };
     if delima_system::mock() {
         return defaults;
@@ -698,6 +699,11 @@ pub fn parse_input_conf(text: &str, mut out: InputConfigRecord) -> InputConfigRe
             "tablet_left_handed" => {
                 if let Some(flag) = parse_bool(value) {
                     out.tablet_left_handed = flag;
+                }
+            }
+            "alt_drag" => {
+                if let Some(flag) = parse_bool(value) {
+                    out.alt_drag = flag;
                 }
             }
             _ => {}
