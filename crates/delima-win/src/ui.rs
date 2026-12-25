@@ -301,10 +301,10 @@ fn build_components_page(state: &Rc<AppState>) -> (GtkBox, TricksPanel) {
         let card = TupaiCard::new();
         let title = card_title("winetricks is not installed");
         let body = Label::new(Some(
-            "Component installation is unlocked by installing the Arch package `winetricks` \
-             (for example: `sudo pacman -S winetricks`). Once installed, reopen Windows Apps to \
-             install curated components such as DXVK, VKD3D-Proton, Wine-Mono, VC++ 2022 Redist \
-             and Core Fonts into a chosen prefix.\n\n\
+            "Component installation requires `winetricks`. Install it with your distribution's \
+             package manager (for example: `pacman -S winetricks`, `dnf install winetricks`, or \
+             `apt install winetricks`), then reopen Windows Applications to install DXVK, \
+             VKD3D-Proton, Wine-Mono, VC++ 2022 Redist, and Core Fonts into a prefix.\n\n\
              Direct .exe and .msi launching still works without winetricks using Wine or Proton.",
         ));
         body.add_css_class("tupai-caption");
@@ -2758,8 +2758,7 @@ mod tests {
         };
         let text = info_label.text();
         assert!(text.contains("winetricks"), "card should name winetricks:\n{text}");
-        assert!(text.contains("Arch"), "card should mention the Arch package:\n{text}");
-        assert!(text.contains("pacman -S winetricks"));
+        assert!(text.contains("package manager"), "card should be distro-neutral:\n{text}");
         assert!(
             text.contains("Direct .exe and .msi launching still works"),
             "card should reassure that direct launching works:\n{text}"

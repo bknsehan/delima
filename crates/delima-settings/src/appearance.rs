@@ -58,12 +58,11 @@ pub(crate) fn build(window: &tupai::TupaiWindow, theme: &ThemeManager) -> GtkBox
 /// `gtk-{3,4}.0/gtk.css` in the same turn.
 fn external_theme_card(theme: &ThemeManager) -> TupaiCard {
     let card = card(
-        "External GTK Theme (delima-gtk-unity)",
+        "Match GTK App Theme",
         Some(
-            "Styles GNOME and other GTK3/GTK4/Libadwaita apps with DELIMA's palette. \
-             Turning it off removes the injected gtk.css from ~/.config/gtk-{3,4}.0 \
-             while DELIMA's own apps stay styled; CSS you wrote outside the \
-             DELIMA-GTK-UNITY markers is never touched.",
+            "Applies DELIMA's colors to GNOME and other GTK applications. \
+             Turning this off restores their default theme while DELIMA apps keep \
+             theirs; any custom CSS you added yourself is left untouched.",
         ),
     );
     let line = row(8);
@@ -109,9 +108,9 @@ fn external_theme_card(theme: &ThemeManager) -> TupaiCard {
 /// One line naming what the external theme switch currently does.
 fn external_theme_hint(enabled: bool) -> &'static str {
     if enabled {
-        "Injected into ~/.config/gtk-3.0/gtk.css and ~/.config/gtk-4.0/gtk.css."
+        "On: GTK3, GTK4, and Libadwaita apps follow DELIMA's palette."
     } else {
-        "Off: the injected blocks are stripped; external apps use their own theme."
+        "Off: other GTK apps use their own default theme."
     }
 }
 
@@ -656,7 +655,7 @@ fn icon_theme_installed(name: &str) -> bool {
 fn palette_card(theme: &ThemeManager) -> TupaiCard {
     let card = card(
         "Palette",
-        Some("The whole desktop follows this choice; it is written to appearance.conf."),
+        Some("Applies to the whole desktop immediately."),
     );
     let light = CheckButton::with_label("Light");
     let dark = CheckButton::with_label("Dark");
@@ -2336,7 +2335,7 @@ mod tests {
         assert!(switch.is_active(), "the external theme is on by default");
         assert!(theme.gtk_unity());
         let hint = first_caption(&card).expect("the card has a hint line");
-        assert!(hint.text().contains("gtk-3.0"), "{}", hint.text());
+        assert!(hint.text().contains("GTK3, GTK4, and Libadwaita"), "{}", hint.text());
 
         // Turning it off writes through to the shared file, which is what
         // `external.rs` reacts to by stripping the injected blocks.
@@ -2347,7 +2346,7 @@ mod tests {
             "the switch did not persist gtk_unity=false"
         );
         let hint = first_caption(&card).expect("the card has a hint line");
-        assert!(hint.text().contains("stripped"), "{}", hint.text());
+        assert!(hint.text().contains("default theme"), "{}", hint.text());
 
         // A change from another process (the CLI, a second settings window)
         // flips the switch back.

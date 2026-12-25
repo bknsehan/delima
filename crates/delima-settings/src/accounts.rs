@@ -266,7 +266,7 @@ impl AccountOpError {
     pub fn message(&self) -> String {
         match self {
             Self::PermissionDenied => {
-                "Administrator authorization was denied or dismissed. Approve the policy prompt from delima-polkit-agent and try again.".to_string()
+                "Administrator authorization was denied or dismissed. Approve the password prompt and try again.".to_string()
             }
             Self::ServiceUnavailable => {
                 "AccountsService is not available on the system bus. Install/start accountsservice to change accounts.".to_string()

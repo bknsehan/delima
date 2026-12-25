@@ -217,8 +217,8 @@ pub(crate) fn build() -> GtkBox {
     let page = padded();
     heading(
         &page,
-        "Manage your local account, profile photo, display name and account types through \
-         AccountsService; privileged changes ask for authorization through delima-polkit-agent.",
+        "Manage your local account, profile photo, display name, and account roles. \
+         Changes that affect system accounts will ask for your administrator password.",
     );
     install_style();
 
@@ -243,9 +243,8 @@ fn build_static(snapshot: AccountsSnapshot) -> GtkBox {
     let page = padded();
     heading(
         &page,
-        "Local human accounts from AccountsService, with a read-only /etc/passwd fallback when \
-         the service is unavailable. Profile and administrator changes require AccountsService \
-         authorization through delima-polkit-agent.",
+        "View local accounts and manage profile details. Administrator changes require \
+         your password.",
     );
     install_style();
 
@@ -423,8 +422,8 @@ fn management_card(ctx: &PageContext) -> tupai::TupaiCard {
     let card = card(
         "Account Management",
         Some(
-            "Create local accounts and change account types through AccountsService. \
-             Administrator changes ask for authorization through delima-polkit-agent.",
+            "Create new local accounts or change account roles. \
+             This will ask for your administrator password.",
         ),
     );
     let actions = GtkBox::new(Orientation::Horizontal, 8);
@@ -619,8 +618,8 @@ fn open_edit_name_dialog(
     body.set_margin_start(16);
     body.set_margin_end(16);
     body.append(&label(
-        "Sets the account's RealName through AccountsService. Authorization is requested \
-         through delima-polkit-agent.",
+        "Updates the display name shown on the login screen and menus. \
+         This will ask for your administrator password.",
         Some("tupai-caption"),
     ));
     let entry = Entry::new();
@@ -689,8 +688,8 @@ fn open_create_dialog(anchor: &Button, ctx: &PageContext) {
     body.set_margin_start(16);
     body.set_margin_end(16);
     body.append(&label(
-        "Create a local account through AccountsService. Administrator changes prompt for \
-         authorization through delima-polkit-agent.",
+        "Create a new local account on this computer. \
+         This will ask for your administrator password.",
         Some("tupai-caption"),
     ));
 

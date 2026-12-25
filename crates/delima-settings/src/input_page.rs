@@ -1367,7 +1367,7 @@ mod tests {
         let state = Rc::new(InputPage::new(bridge));
         state.refresh_from_bridge();
         assert!(state.banner_card.widget().is_visible());
-        assert!(state.banner_label.text().contains("socket not reachable"));
+        assert!(state.banner_label.text().contains("service unavailable"));
     }
 
     #[gtk::test]
@@ -1426,7 +1426,7 @@ mod tests {
         tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("id", &dirs));
         assert_eq!(language_name("id"), "Bahasa Indonesia");
         assert_eq!(active_language_label("id"), "Bahasa aktif: Bahasa Indonesia");
-        assert_eq!(clock_hint(true), "Format 24 jam (mis. 14:30) — disinkronkan langsung melalui appearance.conf.");
+        assert_eq!(clock_hint(true), "Format 24 jam (mis. 14:30) — diperbarui langsung.");
 
         tupai::i18n::set_default_catalog(tupai::i18n::Catalog::load_from_dirs("es", &dirs));
         assert_eq!(active_language_label("es"), "Idioma activo: Español");

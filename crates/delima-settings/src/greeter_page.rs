@@ -1006,8 +1006,7 @@ pub(crate) fn format_setup_instructions_for(
         .unwrap_or_default();
     format!(
         "\
-# 1. Install greetd (Arch Linux; delima-desktop already installs the session wrapper):
-sudo pacman -S greetd
+# 1. Install greetd with your package manager (e.g. pacman -S greetd, dnf install greetd, or apt install greetd):
 sudo install -Dm644 /usr/share/doc/delima-desktop/greetd-delima.toml /etc/greetd/config.toml
 
 # 2. Sync your user greeter configuration system-wide:

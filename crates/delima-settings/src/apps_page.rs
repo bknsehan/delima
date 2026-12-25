@@ -38,9 +38,7 @@ pub(crate) fn build() -> GtkBox {
     let page = padded();
     heading(
         &page,
-        "Choose the default applications for files, links, media and terminals. Changes are \
-         written atomically to mimeapps.list, delima-mimeapps.list, xdg-terminals.list and \
-         delima/default-apps.conf.",
+        "Choose which applications open files, links, media, documents, and terminals by default.",
     );
 
     let apps = DefaultApps::from_env();
@@ -91,10 +89,9 @@ fn quick_defaults_card(
     let card = card(
         "DELIMA Defaults",
         Some(
-            "Set DELIMA Files as the folder handler for DELIMA sessions and, when installed, \
-             DELIMA Terminal and DELIMA Image Viewer as defaults. Folder handling is scoped to \
-             delima-mimeapps.list so other desktops keep their own file manager. Updates \
-             delima-mimeapps.list, mimeapps.list, xdg-terminals.list and default-apps.conf.",
+            "Set DELIMA Files as the folder handler for this desktop session and, when installed, \
+             DELIMA Terminal and DELIMA Image Viewer as defaults. Other desktop environments \
+             keep their own file manager.",
         ),
     );
     let actions = row(8);
@@ -199,9 +196,8 @@ fn quick_defaults_card(
 
         if errors.is_empty() {
             hint.set_label(&format!(
-                "Saved DELIMA defaults ({}) in delima-mimeapps.list, mimeapps.list, \
-                 xdg-terminals.list and default-apps.conf.",
-                applied.join(" + ")
+                "Updated DELIMA defaults: {}.",
+                applied.join(", ")
             ));
         } else {
             hint.set_label(&format!("Could not save defaults: {}", errors.join("; ")));
@@ -218,18 +214,12 @@ fn category_card(
 ) -> (tupai::TupaiCard, Option<Control>) {
     let mimes = category.mime_types();
     let subtitle = if mimes.is_empty() {
-        "Stored in xdg-terminals.list and delima/default-apps.conf for xdg-terminal-exec and \
-         DELIMA tools."
-            .to_string()
+        "Used whenever an app or shortcut opens a terminal.".to_string()
     } else if category == Category::FileManager {
-        "Updates delima-mimeapps.list and delima/default-apps.conf for inode/directory. \
-         Other desktops keep their own file manager."
+        "Used for opening folders inside DELIMA. Other desktop environments keep their own file manager."
             .to_string()
     } else {
-        format!(
-            "Updates mimeapps.list and delima/default-apps.conf for {}.",
-            mimes.join(", ")
-        )
+        format!("Handles {}.", mimes.join(", "))
     };
     let card = card(category.title(), Some(&subtitle));
 

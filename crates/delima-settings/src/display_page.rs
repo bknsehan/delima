@@ -116,8 +116,8 @@ impl DisplayPage {
         let monitors_card = card(
             "Monitors",
             Some(
-                "Select an output to configure its mode, scale, and logical position. \
-                 Apply persists to ~/.config/delima/monitors.conf and updates live.",
+                "Select a monitor to adjust its resolution, refresh rate, scale, and position. \
+                 Changes are saved and applied immediately.",
             ),
         );
 
@@ -214,7 +214,7 @@ impl DisplayPage {
 
         let caps_card = card(
             "Hardware Capabilities",
-            Some("Live DRM/KMS or nested backend capabilities reported by delima-compositor."),
+            Some("Capabilities reported by your current graphics backend."),
         );
         let caps_rows = GtkBox::new(Orientation::Vertical, 6);
         caps_card.add(&caps_rows);
@@ -296,11 +296,10 @@ impl DisplayPage {
         if self.apply_btn.tooltip_text().is_some() {
             return;
         }
-        self.apply_btn.set_tooltip_text(Some(
-            "Apply mode, scale, and placement to delima-compositor",
-        ));
+        self.apply_btn
+            .set_tooltip_text(Some("Apply resolution, scale, and position"));
         self.refresh_btn
-            .set_tooltip_text(Some("Re-query monitors and hardware capabilities"));
+            .set_tooltip_text(Some("Reload monitors and display capabilities"));
 
         {
             let this = Rc::clone(self);
@@ -507,11 +506,11 @@ impl DisplayPage {
             self.status_label.set_label(match self.bridge.status() {
                 BridgeStatus::Mocked => "Mocked run: read-only sample display configuration.",
                 BridgeStatus::Disconnected => {
-                    "Compositor socket unavailable: read-only fallback (start inside delima-compositor to apply)."
+                    "Display service unavailable: showing read-only settings (log into a DELIMA session to apply changes)."
                 }
                 BridgeStatus::Connected => "",
             });
-        } else if self.status_label.text().contains("fallback")
+        } else if self.status_label.text().contains("read-only")
             || self.status_label.text().contains("Mocked")
         {
             self.status_label.set_label("");
@@ -558,7 +557,7 @@ impl DisplayPage {
             y,
         ) {
             self.status_label.set_label(&format!(
-                "Applied {connector}: {}×{} @ {:.2} Hz ({}% at {x}, {y}) and saved monitors.conf.",
+                "Applied {connector}: {}×{} @ {:.2} Hz ({}% at {x}, {y}).",
                 mode.width,
                 mode.height,
                 f64::from(mode.refresh_mhz) / 1000.0,
@@ -566,7 +565,7 @@ impl DisplayPage {
             ));
         } else {
             self.status_label
-                .set_label("Failed to send ApplyMonitor to compositor.");
+                .set_label("Could not apply display settings.");
         }
     }
 
