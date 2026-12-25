@@ -11,7 +11,7 @@ DELIMA is a Wayland desktop environment I build and use every day. I use it for 
 - A Wayland compositor, desktop shell, workspace overview, and login greeter
 - A built-in Waydroid keymapper for playing Android games with a mouse and keyboard
 - Library for installing, updating and removing Flatpak apps and system packages
-- A screen recorder, file manager, terminal, system monitor, and apps such as Paint and Notes
+- A screen recorder, file manager, terminal, system monitor, and apps such as Notes
 - The [Tupaicons](assets/icons/tupaicons) icon theme and [Sleepy Fox](assets/sounds/sleepy-fox) sound theme
 
 ## Project status

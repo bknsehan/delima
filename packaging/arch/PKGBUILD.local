@@ -125,7 +125,6 @@ build() {
     --bin delima-notes \
     --bin delima-archive \
     --bin delima-terminal \
-    --bin delima-paint \
     --bin delima-reader \
     --bin delima-calc \
     --bin delima-library \
@@ -183,7 +182,6 @@ package() {
     delima-notes \
     delima-archive \
     delima-terminal \
-    delima-paint \
     delima-reader \
     delima-calc \
     delima-library \
@@ -264,8 +262,6 @@ package() {
     "$pkgdir/usr/share/applications/delima-archive.desktop"
   install -Dm644 "$_delima_root/crates/delima-shell/delima-capture.desktop" \
     "$pkgdir/usr/share/applications/delima-capture.desktop"
-  install -Dm644 "$_delima_root/crates/delima-paint/delima-paint.desktop" \
-    "$pkgdir/usr/share/applications/delima-paint.desktop"
   install -Dm644 "$_delima_root/crates/delima-reader/delima-reader.desktop" \
     "$pkgdir/usr/share/applications/delima-reader.desktop"
   install -Dm644 "$_delima_root/crates/delima-calc/delima-calc.desktop" \
@@ -280,11 +276,6 @@ package() {
     "$pkgdir/usr/share/applications/delima-crash-reporter.desktop"
   install -Dm644 "$_delima_root/crates/delima-win/data/delima-win.desktop" \
     "$pkgdir/usr/share/applications/delima-win.desktop"
-  # Shared MIME definition for .delimapaint projects. Paint lists image/png as
-  # an Open With handler only; the default PNG application and user MIME
-  # preferences (mimeapps.list) are never modified by the package.
-  install -Dm644 "$_delima_root/crates/delima-paint/delima-paint-mime.xml" \
-    "$pkgdir/usr/share/mime/packages/delima-paint.xml"
 
   # Bundled Tupaicons theme; keep relative symlinks intact.
   install -d "$pkgdir/usr/share/icons/tupaicons"

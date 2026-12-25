@@ -4,7 +4,6 @@ exclude = [
   "crates/delima-keyring/pam",
   "crates/delima-gtk-unity/pw-buffer-ffi",
   "crates/delima-gst-ffi",
-  "crates/delima-paint-gl",
 ]
 members = [
   "crates/delima-ipc",
@@ -23,7 +22,6 @@ members = [
   "crates/delima-gtk-unity",
   "crates/delima-greeter",
   "crates/delima-notes",
-  "crates/delima-paint",
   "crates/delima-polkit-agent",
   "crates/delima-keyring",
   "crates/delima-calc",

@@ -186,7 +186,7 @@ alias remain as legacy application-icon compatibility.
 
 | Path | Content |
 | --- | --- |
-| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,paint,reader,calc,library,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
+| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,reader,calc,library,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
 | `/usr/lib/delima/migrate-cherry` | CHERRY migration helper |
 | `/usr/lib/delima/delima-library-txd` | Privileged native package transaction service |
 | `/usr/lib/systemd/system/delima-library-txd.service` | Service unit (also D-Bus activated) |
