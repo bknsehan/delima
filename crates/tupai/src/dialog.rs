@@ -54,6 +54,9 @@ impl TupaiDialog {
                 window.set_application(Some(&app));
             }
             window.set_transient_for(Some(parent.as_ref()));
+            // Destroy the dialog with its owner so a closed parent never
+            // leaves an orphaned transient window on screen.
+            window.set_destroy_with_parent(true);
         }
 
         // A zero-height sentinel titlebar keeps GTK's rounded corners and
@@ -217,6 +220,16 @@ mod tests {
         // A close control exists in the header.
         let header = dialog.header().widget();
         assert!(header.first_child().is_some());
+    }
+
+    /// A transient dialog is destroyed with its parent instead of outliving it.
+    #[gtk::test]
+    fn dialog_destroys_with_its_parent() {
+        let parent = gtk::Window::new();
+        let dialog = TupaiDialog::new(Some(&parent), "Transient", 320, 200);
+        assert!(dialog.window().must_destroy_with_parent());
+        let standalone = TupaiDialog::new(None::<&gtk::Window>, "Standalone", 320, 200);
+        assert!(!standalone.window().must_destroy_with_parent());
     }
 
     /// Actions land in the footer, not floating in the body.

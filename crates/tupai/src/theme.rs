@@ -2061,8 +2061,13 @@ impl ThemeManager {
             self.state.mode.set(loaded.surface_mode);
             appearance_changed = true;
         }
-        if loaded.tinted_surfaces != self.state.tinted.get() {
-            self.state.tinted.set(loaded.tinted_surfaces);
+        // Legacy/hand-edited files may enable both Solid tint sources. The
+        // accent tint wins, matching `load_appearance` and the live switches,
+        // so the palette never sees both and the public getters stay coherent.
+        let loaded_tinted = loaded.tinted_surfaces;
+        let loaded_wallpaper_tint = loaded.wallpaper_tint && !loaded_tinted;
+        if loaded_tinted != self.state.tinted.get() {
+            self.state.tinted.set(loaded_tinted);
             appearance_changed = true;
         }
         if loaded.color_scheme != self.state.scheme.get() {
@@ -2107,8 +2112,8 @@ impl ThemeManager {
             wallpaper_changed = true;
             extras_changed = true;
         }
-        if loaded.wallpaper_tint != self.state.wallpaper_tint.get() {
-            self.state.wallpaper_tint.set(loaded.wallpaper_tint);
+        if loaded_wallpaper_tint != self.state.wallpaper_tint.get() {
+            self.state.wallpaper_tint.set(loaded_wallpaper_tint);
             appearance_changed = true;
         }
         if loaded.panel_size != self.state.panel_size.get() {
@@ -3459,6 +3464,39 @@ mod tests {
         let loaded = load_appearance(&path);
         assert!(loaded.tinted_surfaces);
         assert!(!loaded.wallpaper_tint);
+        let _ = fs::remove_file(path);
+    }
+
+    #[gtk::test]
+    fn reloading_a_legacy_both_tints_file_keeps_the_accent_tint() {
+        if !gtk_display_ready() {
+            eprintln!("no display; skipping the GTK reload test");
+            return;
+        }
+        let path = temporary_path("reload-tint-exclusion");
+        fs::write(
+            &path,
+            "tinted_surfaces=false\nwallpaper_tint=false\nsurface_mode=solid\n",
+        )
+        .expect("seed appearance");
+        let manager = ThemeManager::install_with_path(path.clone());
+        assert!(!manager.tinted_surfaces());
+        assert!(!manager.wallpaper_tint());
+
+        // Another process (or a hand edit) writes a legacy file claiming both
+        // tint sources. The accent tint must win and the wallpaper tint must
+        // be cleared, exactly as `load_appearance` and the live switches do.
+        fs::write(
+            &path,
+            "tinted_surfaces=true\nwallpaper_tint=true\nsurface_mode=solid\n",
+        )
+        .expect("legacy appearance");
+        assert!(
+            spin_until(Duration::from_secs(3), || {
+                manager.tinted_surfaces() && !manager.wallpaper_tint()
+            }),
+            "reload did not normalize the mutually exclusive tint sources"
+        );
         let _ = fs::remove_file(path);
     }
 

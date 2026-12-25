@@ -426,6 +426,8 @@ fn paint_maximize(icon: &GlyphIcon, button: &Button, maximized: bool) {
     };
     icon.set_glyph(glyph);
     button.set_tooltip_text(Some(tooltip));
+    // The glyph is a drawing: keep the AT name in sync with the visible state.
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
 }
 
 pub(crate) fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
@@ -507,4 +509,20 @@ mod tests {
         assert_eq!(scroller.hscrollbar_policy(), PolicyType::External);
         assert!(scroller.hexpands());
     }
+
+    #[gtk::test]
+    fn maximize_toggle_updates_accessible_name() {
+        let bar = TupaiHeaderBar::new("Title", None);
+        assert_eq!(bar.maximize.tooltip_text().as_deref(), Some("Maximize"));
+        paint_maximize(&bar.maximize_icon, &bar.maximize, true);
+        assert_eq!(bar.maximize.tooltip_text().as_deref(), Some("Restore"));
+        let accessible = bar.maximize.upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_property(
+            accessible,
+            gtk::AccessibleProperty::Label
+        ));
+        paint_maximize(&bar.maximize_icon, &bar.maximize, false);
+        assert_eq!(bar.maximize.tooltip_text().as_deref(), Some("Maximize"));
+    }
+
 }

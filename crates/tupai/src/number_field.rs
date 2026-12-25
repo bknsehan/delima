@@ -53,26 +53,41 @@ impl NumberFieldSpec {
         }
     }
 
+    /// Highest precision [`Self::clamp`] and [`Self::format`] round to.
+    ///
+    /// Beyond ~15 digits an `f64` has no meaningful decimal places, and very
+    /// large counts overflow `10f64.powi` into `inf`/`NaN`.
+    pub const MAX_DECIMALS: usize = 12;
+
     /// Clamps, snaps to `step` and rounds to `decimals`.
     #[must_use]
     pub fn clamp(&self, value: f64) -> f64 {
         if !value.is_finite() {
             return self.min;
         }
-        let snapped = if self.step > 0.0 {
-            self.min + ((value - self.min) / self.step).round() * self.step
+        let min = if self.min.is_finite() { self.min } else { 0.0 };
+        let max = if self.max.is_finite() { self.max } else { min };
+        let (low, high) = if min <= max { (min, max) } else { (max, min) };
+        let step = if self.step.is_finite() && self.step > 0.0 {
+            self.step
+        } else {
+            0.0
+        };
+        let snapped = if step > 0.0 {
+            low + ((value - low) / step).round() * step
         } else {
             value
         };
-        let clamped = snapped.clamp(self.min, self.max);
-        let factor = 10f64.powi(self.decimals as i32);
+        let clamped = snapped.clamp(low, high);
+        let decimals = self.decimals.min(Self::MAX_DECIMALS);
+        let factor = 10f64.powi(decimals as i32);
         (clamped * factor).round() / factor
     }
 
     /// Formats a value for display in the entry (no suffix).
     #[must_use]
     pub fn format(&self, value: f64) -> String {
-        format!("{:.*}", self.decimals, value)
+        format!("{:.*}", self.decimals.min(Self::MAX_DECIMALS), value)
     }
 }
 
@@ -335,7 +350,36 @@ mod tests {
         assert_eq!(spec.clamp(-3.0), 0.0);
         assert_eq!(spec.clamp(9.0), 1.0);
         assert_eq!(spec.clamp(f64::NAN), 0.0);
+        assert_eq!(spec.clamp(f64::INFINITY), 0.0);
         assert_eq!(spec.format(0.5), "0.50");
+    }
+
+    #[test]
+    fn degenerate_specs_never_panic_or_return_nan() {
+        // Inverted range: clamped to the smaller bound rather than panicking.
+        let inverted = NumberFieldSpec::new(10.0, 0.0, 1.0, 0, "");
+        assert_eq!(inverted.clamp(20.0), 10.0);
+        assert_eq!(inverted.clamp(-5.0), 0.0);
+        // NaN range and huge precision must stay finite.
+        let broken = NumberFieldSpec::new(f64::NAN, f64::NAN, f64::NAN, usize::MAX, "");
+        assert!(broken.clamp(1.0).is_finite());
+        assert!(broken.format(1.0).contains('1'));
+        // Precision is capped to something an f64 can actually carry.
+        let deep = NumberFieldSpec::new(0.0, 1.0, 0.0, usize::MAX, "");
+        let clamped = deep.clamp(0.25);
+        assert!(clamped.is_finite(), "clamp returned {clamped}");
+        assert_eq!(deep.format(0.25).split('.').nth(1).unwrap().len(), NumberFieldSpec::MAX_DECIMALS);
+    }
+
+    #[test]
+    fn parsed_infinities_and_nan_commit_as_finite_values() {
+        let spec = NumberFieldSpec::new(1.0, 10.0, 1.0, 0, "");
+        for raw in ["inf", "-inf", "NaN", "1e999"] {
+            let parsed = raw.parse::<f64>().expect("parses as float");
+            let value = spec.clamp(parsed);
+            assert!(value.is_finite(), "{raw} -> {value}");
+            assert!((1.0..=10.0).contains(&value));
+        }
     }
 
     #[gtk::test]

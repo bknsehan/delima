@@ -244,9 +244,7 @@ fn swatch_child(
         secondary.set_button(gtk::gdk::BUTTON_SECONDARY);
         secondary.connect_released(move |_, _, _, _| {
             resolve_position(&swatches, &position, &child_for);
-            for watcher in state.menu_watchers.borrow().iter() {
-                watcher(position.get());
-            }
+            notify_swatch_menu(&state, position.get());
         });
         child.add_controller(secondary);
     }
@@ -261,9 +259,7 @@ fn swatch_child(
                 return Propagation::Proceed;
             }
             resolve_position(&swatches, &position, &child_for);
-            for watcher in state.menu_watchers.borrow().iter() {
-                watcher(position.get());
-            }
+            notify_swatch_menu(&state, position.get());
             Propagation::Stop
         });
         child.add_controller(menu_key);
@@ -283,6 +279,15 @@ fn resolve_position(
         .position(|(_, entry)| entry == child)
         .unwrap_or(usize::MAX);
     position.set(index);
+}
+
+/// Fires the swatch-menu watchers without holding the list borrow across the
+/// callback, so a watcher may register another watcher.
+fn notify_swatch_menu(state: &PaletteState, position: usize) {
+    let watchers = state.menu_watchers.borrow().clone();
+    for watcher in watchers {
+        watcher(position);
+    }
 }
 
 fn select_color(
@@ -329,4 +334,39 @@ mod tests {
         assert_eq!(&*hits.borrow(), &[colors[1]]);
         assert_eq!(palette.widget().observe_children().n_items(), 2);
     }
+
+    #[gtk::test]
+    fn swatch_menu_watcher_can_register_another_watcher() {
+        let colors = [
+            DrawingColor::from_rgb(255, 0, 0),
+            DrawingColor::from_rgb(0, 255, 0),
+        ];
+        let palette = TupaiPalette::new(&colors, None);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let palette_for_watcher = palette.clone();
+        {
+            let seen = Rc::clone(&seen);
+            palette.connect_swatch_menu(move |index| {
+                seen.borrow_mut().push(index);
+                // Re-entrant registration while the notification is running.
+                palette_for_watcher.connect_swatch_menu(|_| {});
+            });
+        }
+        let child = palette.swatches.borrow()[1].1.clone();
+        let controllers = child.observe_controllers();
+        let key = (0..controllers.n_items())
+            .filter_map(|index| controllers.item(index))
+            .find_map(|controller| controller.downcast::<gtk::EventControllerKey>().ok())
+            .expect("menu key controller");
+        let _: bool = key.emit_by_name(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Menu,
+                &0_u32,
+                &gtk::gdk::ModifierType::empty(),
+            ],
+        );
+        assert_eq!(*seen.borrow(), vec![1]);
+    }
+
 }

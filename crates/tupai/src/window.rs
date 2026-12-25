@@ -117,6 +117,9 @@ struct Inner {
     timer: RefCell<Option<glib::SourceId>>,
     /// A pointer button is held down somewhere in the window.
     pointer_down: Cell<bool>,
+    /// Whether the header chrome is shown; `set_chrome_visible(false)` keeps
+    /// later header-mode changes from resurrecting the spacer/titlebar.
+    chrome_visible: Cell<bool>,
     /// Pending grace-period hide after the pointer left the header.
     hide_grace: RefCell<Option<glib::SourceId>>,
     me: RefCell<Weak<Inner>>,
@@ -201,6 +204,7 @@ impl TupaiWindow {
             last_pos: Cell::new((-1.0, -1.0)),
             timer: RefCell::new(None),
             pointer_down: Cell::new(false),
+            chrome_visible: Cell::new(true),
             hide_grace: RefCell::new(None),
             me: RefCell::new(Weak::new()),
         });
@@ -301,7 +305,8 @@ impl TupaiWindow {
     /// Layer-shell surfaces are positioned and sized by the compositor; the
     /// 48 px header spacer would otherwise become part of the committed buffer.
     pub fn set_chrome_visible(&self, visible: bool) {
-        self.inner.spacer.set_visible(visible);
+        self.inner.chrome_visible.set(visible);
+        self.inner.spacer.set_visible(visible && self.inner.spacer_is_wanted());
         self.inner.revealer.set_visible(visible);
         if let Some(titlebar) = self.window.titlebar() {
             titlebar.set_visible(visible);
@@ -498,6 +503,11 @@ impl Inner {
         self.stop_timer();
     }
 
+    /// Whether the current header mode wants the spacer allocated.
+    fn spacer_is_wanted(&self) -> bool {
+        matches!(self.mode.get(), HeaderMode::Static)
+    }
+
     fn stop_timer(&self) {
         if let Some(source) = self.timer.borrow_mut().take() {
             source.remove();
@@ -510,7 +520,7 @@ impl Inner {
         self.mode.set(mode);
         match mode {
             HeaderMode::Static => {
-                self.spacer.set_visible(true);
+                self.spacer.set_visible(self.chrome_visible.get());
                 self.revealer
                     .set_transition_type(RevealerTransitionType::None);
                 self.revealer.set_reveal_child(true);
@@ -563,5 +573,52 @@ impl Inner {
             glib::ControlFlow::Continue
         });
         *self.timer.borrow_mut() = Some(source);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_window_size_respects_the_shell_reserve() {
+        assert_eq!(default_window_size((1280, 704)), (900, 580));
+        assert_eq!(default_window_size((1920, 1080)), (DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        // Tiny monitors clamp to the minimum usable size instead of going
+        // negative or invisible.
+        assert_eq!(default_window_size((100, 100)), (MIN_WIDTH, MIN_HEIGHT));
+    }
+
+    #[gtk::test]
+    fn header_mode_change_after_hiding_chrome_does_not_show_the_spacer() {
+        let app = gtk::Application::builder()
+            .application_id("dev.delima.tupai.window-chrome-test")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let window = TupaiWindow::new(&app, "Chrome");
+        let spacer_shown = || window.inner.spacer.property::<bool>("visible");
+        let revealer_shown = || window.inner.revealer.property::<bool>("visible");
+        assert!(spacer_shown());
+
+        window.set_chrome_visible(false);
+        assert!(!spacer_shown());
+        assert!(!revealer_shown());
+
+        window.set_header_mode(HeaderMode::AutohideOnIdle {
+            timeout_ms: HeaderMode::DEFAULT_IDLE_TIMEOUT_MS,
+        });
+        window.set_header_mode(HeaderMode::Static);
+        assert!(
+            !spacer_shown(),
+            "switching header modes must not resurrect a hidden header spacer"
+        );
+        assert!(!revealer_shown());
+
+        window.set_chrome_visible(true);
+        assert!(spacer_shown());
+        assert!(revealer_shown());
+        window.window().destroy();
     }
 }

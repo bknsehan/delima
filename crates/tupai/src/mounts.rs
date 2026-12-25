@@ -5,7 +5,9 @@
 //! no safe `std` equivalent.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::file_dialog::lexical_normalize as normalize;
 use gtk::gio::prelude::FileExt;
@@ -102,7 +104,13 @@ pub fn unescape_mount_field(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+        if bytes[index] == b'\\'
+            && index + 3 < bytes.len()
+            && bytes[index + 1..=index + 3]
+                .iter()
+                .all(|byte| (b'0'..=b'7').contains(byte))
+        {
+            // Only ASCII octal digits reach here, so slicing is UTF-8 safe.
             let digits = &field[index + 1..index + 4];
             if let Ok(code) = u8::from_str_radix(digits, 8)
                 && let Some(character) = char::from_u32(u32::from(code))
@@ -313,14 +321,24 @@ pub fn load_aliases(config_home: &Path) -> DeviceAliases {
 
 /// Writes the alias file atomically.
 pub fn save_aliases(config_home: &Path, aliases: &DeviceAliases) -> std::io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let path = aliases_path(config_home);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Write beside the target then rename, so a crash mid-write cannot leave a
-    // truncated config behind.
-    let temporary = path.with_extension("conf.tmp");
-    std::fs::write(&temporary, aliases.render())?;
+    // Write a unique sibling then rename, so a crash or concurrent save can
+    // never observe a truncated or half-merged config.
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "devices.conf".to_string());
+    let temporary = path.with_file_name(format!(".{name}.{}.{serial}.tmp", std::process::id()));
+    {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(aliases.render().as_bytes())?;
+        file.sync_all()?;
+    }
     std::fs::rename(&temporary, &path)
 }
 
@@ -984,6 +1002,13 @@ mod tests {
         assert_eq!(aliases_path(&dir), dir.join("delima/devices.conf"));
         // No stray temporary file is left behind.
         assert!(!dir.join("delima/devices.conf.tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("delima"))
+            .expect("config dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1060,6 +1085,17 @@ tmpfs /run tmpfs rw 0 0
         assert_eq!(unescape_mount_field("plain"), "plain");
         // A truncated escape is passed through instead of being dropped.
         assert_eq!(unescape_mount_field("odd\\04"), "odd\\04");
+    }
+
+    #[test]
+    fn unescape_mount_field_handles_non_ascii_and_boundary_backslashes() {
+        // Multi-byte characters around a backslash must not slice mid-char.
+        assert_eq!(unescape_mount_field("é\\040x"), "é x");
+        assert_eq!(unescape_mount_field("日本\\011語"), "日本\t語");
+        assert_eq!(unescape_mount_field("é\\"), "é\\");
+        assert_eq!(unescape_mount_field("é\\0"), "é\\0");
+        // A non-octal byte right after the backslash is left untouched.
+        assert_eq!(unescape_mount_field("a\\04x"), "a\\04x");
     }
 
     #[test]

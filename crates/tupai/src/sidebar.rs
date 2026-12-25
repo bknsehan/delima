@@ -15,7 +15,7 @@ use crate::headerbar::{GLASS_CLASS, set_class};
 const SELECTED_CLASS: &str = "tupai-selected";
 
 struct ItemState {
-    activated: RefCell<Option<Box<dyn Fn()>>>,
+    activated: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 /// Vertical navigation column: brand, nav items and a footer slot.
@@ -179,7 +179,11 @@ impl TupaiSidebar {
                     sibling.remove_css_class(SELECTED_CLASS);
                 }
                 button.add_css_class(SELECTED_CLASS);
-                if let Some(callback) = state.activated.borrow().as_ref() {
+                // Clone the callback out of the cell before calling it: a
+                // handler that re-registers `connect_activated` must not hit a
+                // live `RefCell` borrow.
+                let callback = state.activated.borrow().clone();
+                if let Some(callback) = callback {
                     callback();
                 }
             });
@@ -199,6 +203,13 @@ impl TupaiSidebar {
                 .upgrade()
                 .is_some_and(|button| &button != item.widget())
         });
+        // Removing the last row must also withdraw the scroller, otherwise an
+        // empty nav keeps reserving 2px of spacing above the body/footer.
+        if self.nav.first_child().is_none() {
+            self.nav.set_visible(false);
+            self.nav_scroller.set_visible(false);
+        }
+        self.sync_layout();
     }
 
     /// Appends a widget to the footer area pinned to the bottom.
@@ -292,7 +303,7 @@ impl SidebarItem {
 
     /// Registers the action run when the row is clicked.
     pub fn connect_activated(&self, callback: impl Fn() + 'static) {
-        *self.state.activated.borrow_mut() = Some(Box::new(callback));
+        *self.state.activated.borrow_mut() = Some(Rc::new(callback));
     }
 
     /// Selects this row, deselecting its siblings.
@@ -673,6 +684,37 @@ mod tests {
             footer_bottom <= 800.5 && footer_bottom >= 760.0,
             "footer sits at {footer_bottom}, not near the bottom"
         );
+    }
+
+
+    #[gtk::test]
+    fn removing_the_last_item_hides_the_nav_scroller() {
+        let sidebar = TupaiSidebar::new();
+        let item = sidebar.add_item("emblem-system-symbolic", "Only");
+        assert!(sidebar.nav.is_visible());
+        assert!(sidebar.nav_scroller.is_visible());
+        sidebar.remove_item(&item);
+        assert!(
+            !sidebar.nav.is_visible(),
+            "an empty nav must not keep its box spacing visible"
+        );
+        assert!(!sidebar.nav_scroller.is_visible());
+    }
+
+    #[gtk::test]
+    fn activation_can_reregister_its_own_callback() {
+        let sidebar = TupaiSidebar::new();
+        let item = sidebar.add_item("emblem-system-symbolic", "Row");
+        let hits = Rc::new(std::cell::Cell::new(0));
+        let hits_clone = hits.clone();
+        let item_clone = item.clone();
+        item.connect_activated(move || {
+            hits_clone.set(hits_clone.get() + 1);
+            // Re-entrant registration must not panic on a live `RefCell` borrow.
+            item_clone.connect_activated(|| {});
+        });
+        item.widget().emit_clicked();
+        assert_eq!(hits.get(), 1);
     }
 
 }

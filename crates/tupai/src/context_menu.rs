@@ -18,6 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gtk::glib;
 use gtk::glib::WeakRef;
@@ -52,6 +53,18 @@ thread_local! {
     /// column's pointer so `present` and the map/show/closed handlers agree.
     static PREVIOUS_FOCUS: RefCell<HashMap<usize, FocusState>> =
         RefCell::new(HashMap::new());
+    /// Popovers whose map/show/closed handlers are already connected. The
+    /// entry tracks the popover weakly (so a reused address is never mistaken
+    /// for a live installation) and the body it currently presents (so a
+    /// rebuilt menu body is rebound instead of stacking duplicate handlers).
+    static INSTALLED_POPOVERS: RefCell<HashMap<usize, InstalledPopover>> =
+        RefCell::new(HashMap::new());
+}
+
+/// State for one popover that already owns Tupai's map/show/closed handlers.
+struct InstalledPopover {
+    popover: WeakRef<Popover>,
+    body: Rc<RefCell<WeakRef<Widget>>>,
 }
 
 /// Builds the focusable column for a compact context menu.
@@ -97,7 +110,75 @@ pub fn install(popover: &Popover, body: &impl IsA<Widget>) {
     body.set_can_focus(true);
     body.set_focus_on_click(false);
 
-    if has_named_controller(&body, KEYBOARD_CONTROLLER_NAME) {
+    let popover_key = popover.as_ptr() as usize;
+    let existing = INSTALLED_POPOVERS.with(|map| {
+        map.borrow()
+            .get(&popover_key)
+            .filter(|entry| {
+                entry
+                    .popover
+                    .upgrade()
+                    .is_some_and(|installed| installed == *popover)
+            })
+            .map(|entry| Rc::clone(&entry.body))
+    });
+    if let Some(slot) = existing {
+        // Same popover with a rebuilt body: keep the popover handlers but
+        // point them at the new column, and give the new column controllers.
+        *slot.borrow_mut() = body.downgrade();
+        install_body_controllers(popover, &body);
+        return;
+    }
+
+    let slot = Rc::new(RefCell::new(body.downgrade()));
+    INSTALLED_POPOVERS.with(|map| {
+        map.borrow_mut().insert(
+            popover_key,
+            InstalledPopover {
+                popover: popover.downgrade(),
+                body: Rc::clone(&slot),
+            },
+        );
+    });
+    install_body_controllers(popover, &body);
+
+    let slot_map = Rc::clone(&slot);
+    popover.connect_map(move |popover| {
+        if let Some(body) = slot_map.borrow().upgrade() {
+            begin_presentation(popover, &body);
+        }
+    });
+    let slot_show = Rc::clone(&slot);
+    popover.connect_show(move |popover| {
+        if let Some(body) = slot_show.borrow().upgrade() {
+            begin_presentation(popover, &body);
+        }
+    });
+    popover.connect_closed(move |_| {
+        let Some(body) = slot.borrow().upgrade() else {
+            return;
+        };
+        let body_key = menu_key(&body);
+        let previous = PREVIOUS_FOCUS.with(|map| map.borrow_mut().remove(&body_key));
+        clear_menu_active(&menu_items(&body));
+        body.remove_css_class(IDLE_CLASS);
+        let weak_after = body.downgrade();
+        // Restore once the popover's unmap has settled; grabbing focus from
+        // inside `closed` is undone by the pending popdown teardown.
+        glib::idle_add_local_once(move || {
+            if let Some(body) = weak_after.upgrade() {
+                restore_focus(&body, previous);
+            }
+        });
+    });
+    popover.connect_destroy(move |_| {
+        INSTALLED_POPOVERS.with(|map| map.borrow_mut().remove(&popover_key));
+    });
+}
+
+/// Installs the keyboard and motion controllers on a menu column.
+fn install_body_controllers(popover: &Popover, body: &Widget) {
+    if has_named_controller(body, KEYBOARD_CONTROLLER_NAME) {
         return;
     }
 
@@ -189,35 +270,11 @@ pub fn install(popover: &Popover, body: &impl IsA<Widget>) {
     });
     body.add_controller(motion);
 
-    // Every presentation starts neutral, with focus on the body.
-    let weak_body_map = body.downgrade();
-    popover.connect_map(move |popover| {
-        if let Some(body) = weak_body_map.upgrade() {
-            begin_presentation(popover, &body);
-        }
-    });
-    let weak_body_show = body.downgrade();
-    popover.connect_show(move |popover| {
-        if let Some(body) = weak_body_show.upgrade() {
-            begin_presentation(popover, &body);
-        }
-    });
-    let body_key = menu_key(&body);
-    let weak_body_closed = body.downgrade();
-    popover.connect_closed(move |_| {
-        let previous = PREVIOUS_FOCUS.with(|map| map.borrow_mut().remove(&body_key));
-        if let Some(body) = weak_body_closed.upgrade() {
-            clear_menu_active(&menu_items(&body));
-            body.remove_css_class(IDLE_CLASS);
-            let weak_after = weak_body_closed.clone();
-            // Restore once the popover's unmap has settled; grabbing focus from
-            // inside `closed` is undone by the pending popdown teardown.
-            glib::idle_add_local_once(move || {
-                if let Some(body) = weak_after.upgrade() {
-                    restore_focus(&body, previous);
-                }
-            });
-        }
+    // A body destroyed while its menu is open must not leave its focus record
+    // behind in the thread-local table.
+    let body_key = menu_key(body);
+    body.connect_destroy(move |_| {
+        PREVIOUS_FOCUS.with(|map| map.borrow_mut().remove(&body_key));
     });
 }
 
@@ -575,6 +632,86 @@ mod tests {
             }
         }
         panic!("motion controller installed");
+    }
+
+    #[gtk::test]
+    fn reinstalling_the_same_popover_with_a_new_body_rebinds_without_duplicating_handlers() {
+        let window = gtk::Window::new();
+        let anchor = Button::new();
+        window.set_child(Some(&anchor));
+        window.present();
+
+        let popover = Popover::new();
+        popover.set_has_arrow(false);
+        let first_body = body();
+        first_body.append(&item(&gtk::Label::new(Some("First"))));
+        install(&popover, &first_body);
+        popover.set_child(Some(&first_body));
+        popover.set_parent(&anchor);
+
+        // A rebuilt body presented through the same popover: controllers are
+        // installed once on the new column and the popover keeps a single set
+        // of presentation handlers.
+        let second_body = body();
+        second_body.append(&item(&gtk::Label::new(Some("Second"))));
+        popover.set_child(Some(&second_body));
+        install(&popover, &second_body);
+        install(&popover, &second_body);
+
+        let controllers = second_body.observe_controllers();
+        let keyboard = (0..controllers.n_items())
+            .filter_map(|index| controllers.item(index))
+            .filter_map(|controller| controller.downcast::<gtk::EventControllerKey>().ok())
+            .filter(|controller| controller.name().as_deref() == Some(KEYBOARD_CONTROLLER_NAME))
+            .count();
+        assert_eq!(keyboard, 1, "the rebuilt body gets exactly one keyboard controller");
+
+        present(&popover, &second_body);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !second_body.has_focus() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                let _ = context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(second_body.has_focus(), "the rebound body takes focus");
+        assert!(second_body.has_css_class(IDLE_CLASS));
+
+        popover.popdown();
+        popover.unparent();
+        window.destroy();
+    }
+
+    #[gtk::test]
+    fn destroying_a_menu_body_clears_its_focus_record() {
+        let window = gtk::Window::new();
+        let anchor = Button::new();
+        window.set_child(Some(&anchor));
+        window.present();
+
+        let popover = Popover::new();
+        let body = body();
+        body.append(&item(&gtk::Label::new(Some("First"))));
+        install(&popover, &body);
+        popover.set_child(Some(&body));
+        popover.set_parent(&anchor);
+
+        // Seed a focus record the way `present` does before the body goes away.
+        let key = menu_key(body.upcast_ref::<Widget>());
+        remember_focus(&popover, body.upcast_ref::<Widget>());
+        assert!(
+            PREVIOUS_FOCUS.with(|map| map.borrow().contains_key(&key)),
+            "focus capture needs a focusable window owner"
+        );
+        popover.popdown();
+        body.emit_by_name::<()>("destroy", &[]);
+        assert!(
+            !PREVIOUS_FOCUS.with(|map| map.borrow().contains_key(&key)),
+            "a destroyed body must not leave its focus record behind"
+        );
+        popover.unparent();
+        window.destroy();
     }
 
     #[gtk::test]

@@ -120,9 +120,6 @@ window.fullscreen .tupai-shell .tupai-content {
 
 .tupai-shell:not(.tupai-with-sidebar) .tupai-main {
   border-left: none;
-}
-
-.tupai-shell:not(.tupai-with-sidebar) .tupai-main {
   border-radius: 0 0 8px 8px;
 }
 

@@ -63,6 +63,9 @@ impl Catalog {
         let language = normalize_language(language).unwrap_or_else(|| "en".to_string());
         let mut entries = HashMap::new();
         let known = english_map();
+        // A UTF-8 BOM on the first line would otherwise make the first key
+        // unknown and silently drop that translation.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -259,7 +262,11 @@ pub fn tr_args(key: &str, args: &[(&str, &str)]) -> String {
 /// per call.
 #[must_use]
 pub fn tr_static(key: &str) -> &'static str {
-    static SLOTS: [OnceLock<String>; 512] = [const { OnceLock::new() }; 512];
+    // 156 built-in keys x a handful of languages plus page titles stays well
+    // below this; the old 512-slot pool overflowed after ~3 languages and
+    // silently fell back to English for later translations.
+    const SLOT_COUNT: usize = 2048;
+    static SLOTS: [OnceLock<String>; SLOT_COUNT] = [const { OnceLock::new() }; SLOT_COUNT];
     static INTERN_LOCK: Mutex<()> = Mutex::new(());
     let text = tr(key);
     let _guard = INTERN_LOCK
@@ -627,6 +634,15 @@ unknown.key = Harus diabaikan
         write_locale_conf_to(&path, "es").unwrap();
         assert_eq!(read_locale_conf(&path), Some("es".to_string()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_parse_accepts_a_leading_utf8_bom() {
+        let with_bom = format!("\u{feff}settings.page.input = Bahasa & Keyboard\n");
+        let catalog = Catalog::parse("id", &with_bom);
+        assert_eq!(catalog.lookup("settings.page.input"), "Bahasa & Keyboard");
+        let plain = Catalog::parse("id", "settings.page.input = Plain\n");
+        assert_eq!(plain.lookup("settings.page.input"), "Plain");
     }
 
     #[test]

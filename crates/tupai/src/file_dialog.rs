@@ -1739,17 +1739,36 @@ fn resolve_typed_path(base: &Path, input: &str) -> Option<PathBuf> {
 
 pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    // Relative `..` components that cannot pop a normal component must be
+    // preserved (`../a` must not collapse to `a`). On an absolute path the
+    // leading root already popped them away.
+    let mut leading_parents = 0usize;
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if out.pop() {
+                    continue;
+                }
+                if out.as_os_str().is_empty() && !path.is_absolute() {
+                    leading_parents += 1;
+                }
             }
             other => out.push(other.as_os_str()),
         }
     }
+    if leading_parents > 0 {
+        let mut rebuilt = PathBuf::new();
+        for _ in 0..leading_parents {
+            rebuilt.push("..");
+        }
+        rebuilt.push(&out);
+        out = rebuilt;
+    }
     if out.as_os_str().is_empty() {
-        out.push("/");
+        // An absolute path that collapsed to its root stays `/`; a relative
+        // path that collapsed to nothing means the current directory.
+        out.push(if path.is_absolute() { "/" } else { "." });
     }
     out
 }
@@ -2005,6 +2024,22 @@ mod tests {
             Some(PathBuf::from("/etc/hosts"))
         );
         assert_eq!(resolve_typed_path(base, "   "), None);
+        // Relative parent components survive normalization instead of
+        // collapsing onto a sibling name.
+        assert_eq!(
+            lexical_normalize(Path::new("../pics")),
+            PathBuf::from("../pics")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(lexical_normalize(Path::new("a/..")), PathBuf::from("."));
+        assert_eq!(lexical_normalize(Path::new("/a/..")), PathBuf::from("/"));
     }
 
     /// Rendered proof for every picker mode in light/dark and both surface
