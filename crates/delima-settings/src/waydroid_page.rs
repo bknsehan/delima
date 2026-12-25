@@ -194,8 +194,8 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
     );
     keymapper.add(&key_value("Engine", "Built into DELIMA"));
     keymapper.add(&label(
-        "Shortcuts while Waydroid is focused: F1 toggles the active keymapper profile, F2 \
-         opens the visual editor for dragging controls or right-clicking bindings.",
+        "Quick options for the global keymapper. To add, move, or rebind controls, open Waydroid \
+         and press F2 to launch the live visual editor (F1 toggles the active profile).",
         Some("tupai-caption"),
     ));
     let keymapper_path = waydroid::keymapper_config_path();
@@ -239,10 +239,6 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
     keymapper.add(&switch_row("Mouse -> Touch", &keymapper_mouse));
     let keymapper_pen = TupaiSwitch::with_active(keymapper_initial.pen_to_touch);
     keymapper.add(&switch_row("Pen -> Touch", &keymapper_pen));
-    let configure = Button::with_label("Open Keymapper Configuration");
-    configure.add_css_class(style::SECONDARY);
-    configure.set_halign(Align::Start);
-    keymapper.add(&configure);
     let keymapper_note = label(&keymapper_load_note, Some("tupai-caption"));
     keymapper.add(&keymapper_note);
     page.append(keymapper.widget());
@@ -336,12 +332,6 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
     {
         let page_state = page_state.clone();
         keymapper_pen.connect_toggled(move |enabled| page_state.set_pen_to_touch(enabled));
-    }
-    {
-        let page_state = page_state.clone();
-        configure.connect_clicked(move |button| {
-            open_keymapper_dialog(button, &page_state);
-        });
     }
 
     if live {
@@ -2058,7 +2048,7 @@ mod tests {
         collect_labels(page.upcast_ref(), &mut labels);
         assert!(labels.iter().any(|text| text == "VANILLA — AOSP image without Google services"));
         assert!(labels.iter().any(|text| text.contains("GAPPS")));
-        assert!(labels.iter().any(|text| text == "Open Keymapper Configuration"));
+        assert!(!labels.iter().any(|text| text == "Open Keymapper Configuration"));
         assert!(labels
             .iter()
             .any(|text| text == "Hide Android apps from Launcher"));
@@ -2079,12 +2069,10 @@ mod tests {
         let stop = find_button(page.upcast_ref(), "Stop Session").expect("stop button");
         let full_ui =
             find_button(page.upcast_ref(), "Open Full Android UI").expect("full ui button");
-        let keymapper =
-            find_button(page.upcast_ref(), "Open Keymapper Configuration").expect("keymapper");
+        assert!(find_button(page.upcast_ref(), "Open Keymapper Configuration").is_none());
         assert!(!start.is_sensitive());
         assert!(!stop.is_sensitive());
         assert!(!full_ui.is_sensitive());
-        assert!(keymapper.is_sensitive());
     }
 
     fn find_button(widget: &gtk::Widget, text: &str) -> Option<Button> {

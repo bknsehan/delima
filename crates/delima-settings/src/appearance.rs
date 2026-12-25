@@ -509,7 +509,7 @@ fn icon_theme_card(theme: &ThemeManager) -> TupaiCard {
         "Icon Theme",
         Some(
             "Freedesktop icon theme used by Tupai apps and the shell; \
-             tupaicons is the DELIMA default and hicolor the standard fallback.",
+             Tupaicons is the DELIMA default and hicolor the standard fallback.",
         ),
     );
     let themes = detect_icon_themes(&theme.icon_theme());
@@ -517,7 +517,7 @@ fn icon_theme_card(theme: &ThemeManager) -> TupaiCard {
         .iter()
         .map(|name| {
             if name == DEFAULT_ICON_THEME {
-                format!("{name} (default)")
+                "Tupaicons (default)".to_string()
             } else {
                 name.clone()
             }
@@ -744,10 +744,10 @@ fn surface_card(theme: &ThemeManager) -> TupaiCard {
     );
     card.add(&wallpaper_hint);
 
-    // Glass Opacity only means something while the chrome is translucent.
+    // Surface Opacity only means something while the chrome is translucent.
     let (opacity_section, opacity_hint, opacity_slider) = slider_section(
-        "Glass Opacity",
-        "How much the desktop reads through the glass chrome.",
+        "Surface Opacity",
+        "Controls how transparent translucent UI surfaces appear (no blur effect).",
         tupai::Appearance::GLASS_OPACITY_MIN,
         tupai::Appearance::GLASS_OPACITY_MAX,
         theme.glass_opacity(),
@@ -2190,8 +2190,8 @@ mod tests {
         assert!(
             labels
                 .first()
-                .is_some_and(|label| label.contains("tupaicons") && label.contains("default")),
-            "tupaicons must lead the list: {labels:?}"
+                .is_some_and(|label| label.contains("Tupaicons") && label.contains("default")),
+            "Tupaicons must lead the list: {labels:?}"
         );
         let delima_index = labels
             .iter()

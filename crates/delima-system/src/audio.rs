@@ -198,13 +198,17 @@ pub fn read_volume_command() -> Option<Command> {
     }
 }
 
+/// Highest output volume the setters accept, in percent (150% enables
+/// software over-amplification above unity).
+pub const MAX_SINK_PERCENT: u8 = 150;
+
 /// Command that sets the default sink's volume to `percent`.
 #[must_use]
 pub fn set_volume_command(percent: u8) -> Option<Command> {
     if mock() {
         return None;
     }
-    let percent = percent.min(100);
+    let percent = percent.min(MAX_SINK_PERCENT);
     match tool()? {
         AudioTool::Wpctl => Some(Command::new(
             "wpctl",
@@ -396,10 +400,7 @@ pub fn parse_wpctl_status_sources(text: &str) -> Vec<AudioSource> {
 }
 
 /// Highest source gain the setters accept, in percent.
-///
-/// PipeWire allows boost above unity; 150% is enough to lift a quiet
-/// microphone without the clipping that 200%+ produces.
-pub const MAX_SOURCE_PERCENT: u8 = 150;
+pub const MAX_SOURCE_PERCENT: u8 = 100;
 
 /// Command that reads the default source's volume, or `None` when mocked.
 #[must_use]
@@ -1283,11 +1284,11 @@ PipeWire 'pipewire-0' [1.0.5, user@host, cookie:1234]
         let wpctl = source_volume_for(AudioTool::Wpctl, 250);
         assert_eq!(
             wpctl.args[2].to_string_lossy(),
-            "1.50",
-            "boost is capped at {MAX_SOURCE_PERCENT}%"
+            "1.00",
+            "input is capped at {MAX_SOURCE_PERCENT}%"
         );
         let pactl = source_volume_for(AudioTool::Pactl, 250);
-        assert_eq!(pactl.args[2].to_string_lossy(), "150%");
+        assert_eq!(pactl.args[2].to_string_lossy(), "100%");
         assert_eq!(
             source_volume_for(AudioTool::Pactl, 40).args[2].to_string_lossy(),
             "40%"

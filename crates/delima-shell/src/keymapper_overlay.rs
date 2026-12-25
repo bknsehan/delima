@@ -330,13 +330,8 @@ impl Overlay {
         done.set_visible(false);
         let edge = gtk::Button::with_label("Edge: Auto (F3)");
         edge.add_css_class("delima-km-edge");
-        edge.set_tooltip_text(Some("Toggle fullscreen bottom-edge lock (F3)"));
-        {
-            let bridge = bridge.clone();
-            edge.connect_clicked(move |_| bridge.send(Command::ToggleFullscreenEdgeLock));
-        }
+        edge.set_visible(false);
         bar.append(&title);
-        bar.append(&edge);
         bar.append(&done);
         root.add_overlay(&bar);
         let panel = gtk::Box::new(Orientation::Vertical, 8);
@@ -521,7 +516,7 @@ impl Overlay {
             )
         } else {
             format!(
-                "Waydroid Keymapper   ·   {}   ·   F1 {status}   ·   F2 Edit   ·   F3 Edge: {edge}",
+                "Waydroid Keymapper   ·   {}   ·   F1 {status}   ·   F2 Edit",
                 s.editor.profile.name
             )
         };

@@ -285,11 +285,12 @@ impl EditorWindow {
         sidebar_root.append(&sidebar_tabs);
         sidebar_root.append(&sidebar_scroller);
 
-        // --- Tab strip ---
-        let tab_strip_row = gtk::Box::new(Orientation::Horizontal, 0);
+        // --- Tab strip (reuses Tupai's .tupai-tabstrip / .tupai-tab styles) ---
+        let tab_strip_row = gtk::Box::new(Orientation::Horizontal, 4);
+        tab_strip_row.add_css_class("tupai-tabstrip");
         tab_strip_row.add_css_class("delima-editor-tab-strip");
 
-        let tab_strip_box = gtk::Box::new(Orientation::Horizontal, 2);
+        let tab_strip_box = gtk::Box::new(Orientation::Horizontal, 4);
         let tab_scroller = ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(false)
@@ -299,6 +300,8 @@ impl EditorWindow {
             .build();
 
         let add_tab_btn = Button::from_icon_name("list-add-symbolic");
+        add_tab_btn.set_has_frame(false);
+        add_tab_btn.add_css_class("tupai-flat");
         add_tab_btn.add_css_class("delima-editor-tab-add");
         add_tab_btn.set_tooltip_text(Some("New tab (Ctrl+N)"));
 
@@ -653,7 +656,7 @@ impl EditorWindow {
             }
         };
         let lang_mgr = LanguageManager::default();
-        let detected_lang = lang_mgr.guess_language(Some(path), None);
+        let detected_lang = detect_language(&lang_mgr, path, &loaded.text);
         let lang_id = detected_lang.as_ref().map(|l| l.id().to_string());
 
         let buffer = Buffer::new(None);
@@ -993,7 +996,7 @@ impl EditorWindow {
             self.show_error_dialog("Could not save file", &error);
             return;
         }
-        let lang = LanguageManager::default().guess_language(Some(path), None);
+        let lang = detect_language(&LanguageManager::default(), path, &text);
         let lang_id = lang.as_ref().map(|l| l.id().to_string());
         let title = path
             .file_name()
@@ -1196,38 +1199,43 @@ impl EditorWindow {
             .collect();
 
         for (id, title, dirty) in snapshot {
-            let tab = gtk::Box::new(Orientation::Horizontal, 4);
+            let tab = gtk::Box::new(Orientation::Horizontal, 6);
+            tab.add_css_class("tupai-tab");
             tab.add_css_class("delima-editor-tab");
             if Some(id) == active_id {
-                tab.add_css_class("active");
+                tab.add_css_class("tupai-selected");
             }
-
-            let label_btn = Button::new();
-            label_btn.add_css_class("delima-editor-tab-title");
-            let inner = gtk::Box::new(Orientation::Horizontal, 5);
             if dirty {
                 let dot = Label::new(Some("•"));
                 dot.add_css_class("delima-editor-tab-dirty");
-                inner.append(&dot);
+                tab.append(&dot);
             }
             let lbl = Label::new(Some(&title));
             lbl.add_css_class("delima-editor-tab-label");
-            inner.append(&lbl);
-            label_btn.set_child(Some(&inner));
+            lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            lbl.set_max_width_chars(24);
+            lbl.set_halign(Align::Start);
+            tab.append(&lbl);
 
+            let activate = GestureClick::builder()
+                .button(gtk::gdk::BUTTON_PRIMARY)
+                .build();
             {
                 let weak = Rc::downgrade(self);
-                label_btn.connect_clicked(move |_| {
+                activate.connect_released(move |gesture, _, _, _| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
                     if let Some(ed) = weak.upgrade() {
                         ed.show_doc_in_active_pane(id);
                     }
                 });
             }
+            tab.add_controller(activate);
 
             let mid_click = GestureClick::builder().button(2).build();
             {
                 let weak = Rc::downgrade(self);
-                mid_click.connect_released(move |_, _, _, _| {
+                mid_click.connect_released(move |gesture, _, _, _| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
                     if let Some(ed) = weak.upgrade() {
                         ed.request_close_doc(id);
                     }
@@ -1235,9 +1243,12 @@ impl EditorWindow {
             }
             tab.add_controller(mid_click);
 
-            let close_btn = Button::from_icon_name("window-close-symbolic");
-            close_btn.add_css_class("delima-editor-tab-close");
-            close_btn.set_tooltip_text(Some("Close tab (Ctrl+W)"));
+            let close_btn = Button::builder()
+                .icon_name("window-close-symbolic")
+                .has_frame(false)
+                .tooltip_text("Close tab (Ctrl+W)")
+                .build();
+            close_btn.add_css_class("tupai-tab-close");
             {
                 let weak = Rc::downgrade(self);
                 close_btn.connect_clicked(move |_| {
@@ -1246,8 +1257,6 @@ impl EditorWindow {
                     }
                 });
             }
-
-            tab.append(&label_btn);
             tab.append(&close_btn);
             self.tab_strip_box.append(&tab);
         }
@@ -1323,13 +1332,29 @@ impl EditorWindow {
 
         for entry in entries {
             let row = Button::new();
+            row.set_has_frame(false);
+            row.add_css_class("tupai-flat");
             row.add_css_class("delima-editor-sidebar-row");
             if active_path.as_deref() == Some(entry.path.as_path()) {
                 row.add_css_class("active");
             }
-            let line = gtk::Box::new(Orientation::Horizontal, 6);
+            let line = gtk::Box::new(Orientation::Horizontal, 5);
             line.set_halign(Align::Start);
             line.set_margin_start((entry.depth * 14) as i32);
+            if entry.is_dir {
+                let chevron = gtk::Image::from_icon_name(if entry.expanded {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                });
+                chevron.set_pixel_size(12);
+                chevron.add_css_class("delima-editor-tree-chevron");
+                line.append(&chevron);
+            } else {
+                let spacer = gtk::Box::new(Orientation::Horizontal, 0);
+                spacer.set_size_request(12, 1);
+                line.append(&spacer);
+            }
             let icon_name = if entry.is_dir {
                 if entry.expanded {
                     "folder-open-symbolic"
@@ -1339,8 +1364,11 @@ impl EditorWindow {
             } else {
                 fs_tree::language_hint_for_path(&entry.path)
             };
-            line.append(&gtk::Image::from_icon_name(icon_name));
+            let icon = gtk::Image::from_icon_name(icon_name);
+            icon.set_pixel_size(15);
+            line.append(&icon);
             let lbl = Label::new(Some(&entry.name));
+            lbl.add_css_class("delima-editor-tree-label");
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             line.append(&lbl);
             row.set_child(Some(&line));
@@ -1622,6 +1650,69 @@ impl EditorWindow {
             }
         });
         pane.view.add_controller(focus);
+
+        // Ctrl+Click follows #include, subdir(...), mod foo;, or relative file paths.
+        let ctrl_click = GestureClick::builder()
+            .button(gtk::gdk::BUTTON_PRIMARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let view = pane.view.clone();
+        let weak = Rc::downgrade(self);
+        ctrl_click.connect_pressed(move |gesture, _, x, y| {
+            let state = gesture.current_event_state();
+            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                return;
+            }
+            let Some(ed) = weak.upgrade() else {
+                return;
+            };
+            let (bx, by) = view.window_to_buffer_coords(
+                gtk::TextWindowType::Text,
+                x.round() as i32,
+                y.round() as i32,
+            );
+            let Some(iter) = view.iter_at_location(bx, by) else {
+                return;
+            };
+            let col = iter.line_offset().max(0) as usize;
+            let mut line_start = iter.clone();
+            line_start.set_line_offset(0);
+            let mut line_end = iter;
+            if !line_end.ends_line() {
+                line_end.forward_to_line_end();
+            }
+            let line_text = view.buffer().text(&line_start, &line_end, false);
+            let Some(reference) = extract_path_under_cursor(&line_text, col) else {
+                return;
+            };
+            let current_path = ed.active_doc_id().and_then(|id| {
+                ed.docs
+                    .borrow()
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.meta.path.clone())
+            });
+            let root = ed.root_folder.borrow().clone();
+            if let Some((target, line_no)) =
+                resolve_code_reference(&reference, current_path.as_deref(), root.as_deref())
+            {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                ed.open_path(&target);
+                if let Some(line_no) = line_no
+                    && line_no > 0
+                {
+                    let buf = ed.active_pane_ref().view.buffer();
+                    let target_line = (line_no - 1).min(buf.line_count().saturating_sub(1).max(0) as usize) as i32;
+                    if let Some(mut jump) = buf.iter_at_line(target_line) {
+                        buf.place_cursor(&jump);
+                        ed.active_pane_ref()
+                            .view
+                            .scroll_to_iter(&mut jump, 0.15, false, 0.0, 0.0);
+                    }
+                }
+            }
+        });
+        pane.view.add_controller(ctrl_click);
     }
 
     fn wire_shortcuts(self: &Rc<Self>, sidebar_btn: &ToggleButton, split_btn: &ToggleButton) {
@@ -1640,6 +1731,15 @@ impl EditorWindow {
             if key == gtk::gdk::Key::F7 {
                 let next = !ed.sidebar_visible.get();
                 sidebar_btn.set_active(next);
+                return gtk::glib::Propagation::Stop;
+            }
+            if key == gtk::gdk::Key::F11 {
+                let win = ed.window.window();
+                if win.is_fullscreen() {
+                    win.unfullscreen();
+                } else {
+                    win.fullscreen();
+                }
                 return gtk::glib::Propagation::Stop;
             }
             if key == gtk::gdk::Key::Escape && ed.find_bar.is_visible() {
@@ -1853,8 +1953,314 @@ fn install_static_css() {
             gtk::style_context_add_provider_for_display(
                 &display,
                 &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
             );
         }
     });
+}
+
+fn fallback_language_id(path: &Path, content: &str) -> Option<&'static str> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(name) = file_name.as_deref() {
+        let by_name = match name {
+            "meson.build" | "meson.options" | "meson_options.txt" => Some("meson"),
+            "cmakelists.txt" => Some("cmake"),
+            "makefile" | "gnumakefile" | "justfile" => Some("makefile"),
+            "dockerfile" | "containerfile" => Some("dockerfile"),
+            "pkgbuild" | ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => Some("sh"),
+            "cargo.toml" | "cargo.lock" | "pyproject.toml" => Some("toml"),
+            ".gitignore" | ".gitattributes" | ".editorconfig" => Some("ini"),
+            _ => None,
+        };
+        if by_name.is_some() {
+            return by_name;
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ext) = ext.as_deref() {
+        let by_ext = match ext {
+            "rs" => Some("rust"),
+            "py" | "pyi" => Some("python3"),
+            "c" => Some("c"),
+            "h" => Some("c"),
+            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => Some("cpp"),
+            "js" | "mjs" | "cjs" => Some("js"),
+            "ts" | "mts" | "cts" => Some("typescript"),
+            "json" | "jsonc" => Some("json"),
+            "toml" => Some("toml"),
+            "yaml" | "yml" => Some("yaml"),
+            "xml" | "svg" | "ui" | "gresource" => Some("xml"),
+            "html" | "htm" => Some("html"),
+            "css" | "scss" => Some("css"),
+            "md" | "markdown" => Some("markdown"),
+            "sh" | "bash" | "zsh" | "install" => Some("sh"),
+            "meson" => Some("meson"),
+            "cmake" => Some("cmake"),
+            "mk" => Some("makefile"),
+            "ini" | "conf" | "cfg" | "desktop" | "theme" | "service" => Some("ini"),
+            "go" => Some("go"),
+            "java" => Some("java"),
+            "lua" => Some("lua"),
+            "sql" => Some("sql"),
+            "nix" => Some("nix"),
+            "cat" => Some("ini"),
+            _ => None,
+        };
+        if by_ext.is_some() {
+            return by_ext;
+        }
+    }
+    let first_line = content.lines().next().unwrap_or("");
+    if first_line.starts_with("#!") {
+        if first_line.contains("python") {
+            return Some("python3");
+        }
+        if first_line.contains("bash") || first_line.contains("sh") || first_line.contains("zsh") {
+            return Some("sh");
+        }
+        if first_line.contains("node") {
+            return Some("js");
+        }
+    }
+    None
+}
+
+fn detect_language(
+    lang_mgr: &LanguageManager,
+    path: &Path,
+    content: &str,
+) -> Option<sourceview5::Language> {
+    if let Some(lang) = lang_mgr.guess_language(Some(path), None) {
+        return Some(lang);
+    }
+    if let Some(id) = fallback_language_id(path, content)
+        && let Some(lang) = lang_mgr.language(id)
+    {
+        return Some(lang);
+    }
+    let first_line = content.lines().next().unwrap_or("");
+    if first_line.starts_with("#!") {
+        let mime = if first_line.contains("python") {
+            Some("text/x-python")
+        } else if first_line.contains("sh") {
+            Some("application/x-shellscript")
+        } else {
+            None
+        };
+        if mime.is_some() {
+            return lang_mgr.guess_language(Some(path), mime);
+        }
+    }
+    None
+}
+
+/// Extracts a quoted path, angle-bracket include, `mod foo;`, or bare relative
+/// path token sitting under `col_chars` on `line`.
+fn extract_path_under_cursor(line: &str, col_chars: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let col = col_chars.min(chars.len().saturating_sub(1));
+
+    // 1. Check quoted or angle-bracketed span enclosing `col`.
+    for (open, close) in [('"', '"'), ('\'', '\''), ('<', '>')] {
+        let left = (0..=col).rev().find(|&i| chars[i] == open);
+        let right = (col + 1..chars.len()).find(|&i| chars[i] == close);
+        if let (Some(l), Some(r)) = (left, right)
+            && l < col
+            && col <= r
+        {
+            let slice: String = chars[l + 1..r].iter().collect();
+            let trimmed = slice.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\t') {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    // 2. Check Rust `mod <ident>;` declaration.
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("pub(crate) mod ")
+        .or_else(|| trimmed.strip_prefix("pub mod "))
+        .or_else(|| trimmed.strip_prefix("mod "))
+        && let Some(ident) = rest.strip_suffix(';')
+    {
+        let ident = ident.trim();
+        if !ident.is_empty()
+            && ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Some(format!("mod:{ident}"));
+        }
+    }
+
+    // 3. Fallback: bare path-like token under cursor.
+    let is_path_char = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+')
+    };
+    if !is_path_char(chars[col]) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && is_path_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = col + 1;
+    while end < chars.len() && is_path_char(chars[end]) {
+        end += 1;
+    }
+    let token: String = chars[start..end].iter().collect();
+    let token = token.trim_matches(':');
+    (token.contains('/') || token.contains('.')).then(|| token.to_string())
+}
+
+fn split_path_and_line(raw: &str) -> (&str, Option<usize>) {
+    if let Some((path, rest)) = raw.rsplit_once(':')
+        && !path.is_empty()
+        && let Ok(line) = rest.parse::<usize>()
+    {
+        if let Some((inner_path, maybe_line)) = path.rsplit_once(':')
+            && let Ok(line_no) = maybe_line.parse::<usize>()
+        {
+            return (inner_path, Some(line_no));
+        }
+        return (path, Some(line));
+    }
+    (raw, None)
+}
+
+/// Resolves a code reference relative to the current file, project root, and
+/// common source subdirectories (`src`, `include`, `libs`, `crates`).
+fn resolve_code_reference(
+    reference: &str,
+    current_file: Option<&Path>,
+    root_folder: Option<&Path>,
+) -> Option<(PathBuf, Option<usize>)> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = current_file.and_then(Path::parent) {
+        bases.push(dir.to_path_buf());
+    }
+    if let Some(root) = root_folder {
+        if !bases.iter().any(|b| b == root) {
+            bases.push(root.to_path_buf());
+        }
+        for sub in ["src", "include", "libs", "crates"] {
+            let candidate = root.join(sub);
+            if candidate.is_dir() {
+                bases.push(candidate);
+            }
+        }
+    }
+
+    if let Some(mod_name) = reference.strip_prefix("mod:") {
+        for base in &bases {
+            let file = base.join(format!("{mod_name}.rs"));
+            if file.is_file() {
+                return Some((file, None));
+            }
+            let dir_mod = base.join(mod_name).join("mod.rs");
+            if dir_mod.is_file() {
+                return Some((dir_mod, None));
+            }
+        }
+        return None;
+    }
+
+    let (path_part, line_no) = split_path_and_line(reference);
+    let rel = Path::new(path_part);
+    if rel.is_absolute() && rel.is_file() {
+        return Some((rel.to_path_buf(), line_no));
+    }
+    for base in &bases {
+        let candidate = base.join(rel);
+        if candidate.is_file() {
+            return Some((candidate, line_no));
+        }
+        if candidate.is_dir() {
+            let meson = candidate.join("meson.build");
+            if meson.is_file() {
+                return Some((meson, None));
+            }
+            let mod_rs = candidate.join("mod.rs");
+            if mod_rs.is_file() {
+                return Some((mod_rs, None));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_language_detects_meson_and_build_files() {
+        assert_eq!(fallback_language_id(Path::new("meson.build"), ""), Some("meson"));
+        assert_eq!(
+            fallback_language_id(Path::new("/tmp/proj/meson_options.txt"), ""),
+            Some("meson")
+        );
+        assert_eq!(
+            fallback_language_id(Path::new("CMakeLists.txt"), ""),
+            Some("cmake")
+        );
+        assert_eq!(
+            fallback_language_id(Path::new("Cargo.toml"), ""),
+            Some("toml")
+        );
+        assert_eq!(
+            fallback_language_id(Path::new("PKGBUILD"), ""),
+            Some("sh")
+        );
+        assert_eq!(
+            fallback_language_id(Path::new("script"), "#!/usr/bin/env python3\n"),
+            Some("python3")
+        );
+    }
+
+    #[test]
+    fn extract_path_handles_includes_meson_subdir_and_rust_mod() {
+        let inc = r#"#include "artana/ui/main_window.h""#;
+        assert_eq!(
+            extract_path_under_cursor(inc, 15).as_deref(),
+            Some("artana/ui/main_window.h")
+        );
+        let sub = "subdir('data')";
+        assert_eq!(extract_path_under_cursor(sub, 9).as_deref(), Some("data"));
+        let rmod = "pub mod window;";
+        assert_eq!(extract_path_under_cursor(rmod, 10).as_deref(), Some("mod:window"));
+        let bare = "open src/main.rs:42 now";
+        assert_eq!(
+            extract_path_under_cursor(bare, 10).as_deref(),
+            Some("src/main.rs:42")
+        );
+    }
+
+    #[test]
+    fn resolve_reference_finds_relative_and_subdir_meson() {
+        let root = std::env::temp_dir().join(format!("delima-ed-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        let meson = data.join("meson.build");
+        std::fs::write(&meson, "project('x')\n").expect("write");
+        let main_cpp = root.join("main.cpp");
+        std::fs::write(&main_cpp, "int main() {}\n").expect("write");
+
+        let resolved = resolve_code_reference("data", Some(&main_cpp), Some(&root));
+        assert_eq!(resolved, Some((meson.clone(), None)));
+        let with_line = resolve_code_reference("main.cpp:1", None, Some(&root));
+        assert_eq!(with_line, Some((main_cpp, Some(1))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

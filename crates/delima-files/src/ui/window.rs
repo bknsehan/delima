@@ -832,7 +832,7 @@ impl FilesWindow {
                 }),
             ));
         }
-        if count == 1 && !selected[0].kind.is_dir() {
+        if count == 1 {
             let weak_open_with = weak.clone();
             let open_with_target = selected[0].path.clone();
             primary.push((
@@ -1958,6 +1958,24 @@ impl FilesWindow {
             .map(|content_type| content_type.to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let mut apps = gtk::gio::AppInfo::all_for_type(&content_type);
+        if content_type == "inode/directory" {
+            let mut seen: std::collections::HashSet<String> = apps
+                .iter()
+                .filter_map(|app| app.id().map(|id| id.to_string()))
+                .collect();
+            // Include apps that handle plain text (such as DELIMA Text Editor
+            // and code editors) so folders can be opened as projects even when
+            // their .desktop file does not claim inode/directory.
+            for app in gtk::gio::AppInfo::all_for_type("text/plain") {
+                if !app.should_show() {
+                    continue;
+                }
+                let id = app.id().map(|id| id.to_string()).unwrap_or_default();
+                if seen.insert(id) {
+                    apps.push(app);
+                }
+            }
+        }
         apps.retain(|app| app.should_show());
         if apps.is_empty() {
             self.toast(

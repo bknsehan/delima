@@ -162,7 +162,10 @@ impl FullscreenIsland {
             "Click to hide the panel and lock the bottom edge (Super+Shift+I)",
         );
         edge_button.add_css_class("tupai-edge-lock");
-        root.append(&edge_button);
+        // Edge-lock control is intentionally omitted from the island bar now
+        // that fullscreen reveal is Super-only; keep the widget unattached so
+        // the running-apps strip gets full horizontal room.
+        edge_button.set_visible(false);
         let edge_hint = Label::new(Some("Lock edge · Super+Shift+I"));
         edge_hint.add_css_class("tupai-dim");
         edge_hint.add_css_class("tupai-edge-hint");

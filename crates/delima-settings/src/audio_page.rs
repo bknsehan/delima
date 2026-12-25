@@ -21,13 +21,15 @@ use tupai::{TupaiCard, TupaiSwitch, style};
 
 use crate::ui::{card, heading, label, padded, row};
 
-/// Output slider range: unity is the top of the safe range for a speaker.
-const OUTPUT_MAX: f64 = 100.0;
-/// Microphone slider range: PipeWire allows boost above unity for a quiet mic.
+/// Output slider range: 100% is unity; 101..=150% requires warning confirmation.
+const OUTPUT_MAX: f64 = 150.0;
+/// Unity output ceiling before over-amplification warning is required.
+const OUTPUT_SAFE_MAX: u8 = 100;
+/// Microphone slider range capped at unity (`100%`).
 ///
 /// Mirrors [`audio::MAX_SOURCE_PERCENT`], which a unit test pins, so the
 /// slider and the clamp can never drift apart.
-const INPUT_MAX: f64 = 150.0;
+const INPUT_MAX: f64 = 100.0;
 /// Slider step, so a key press moves one percent.
 const VOLUME_STEP: f64 = 1.0;
 
@@ -153,6 +155,10 @@ struct OutputCard {
     /// Last percentage the user asked for; a host read only overrides it when
     /// it differs from what we already show.
     applied: Rc<Cell<Option<u8>>>,
+    /// Whether the user acknowledged the over-amplification warning (>100%).
+    overamp_confirmed: Rc<Cell<bool>>,
+    /// Guard so a single prompt is shown at a time while dragging.
+    overamp_dialog_open: Rc<Cell<bool>>,
 }
 
 impl OutputCard {
@@ -166,6 +172,7 @@ impl OutputCard {
         card.add(&devices);
 
         let volume = Scale::with_range(Orientation::Horizontal, 0.0, OUTPUT_MAX, VOLUME_STEP);
+        volume.add_mark(f64::from(OUTPUT_SAFE_MAX), gtk::PositionType::Bottom, Some("100%"));
         volume.set_draw_value(true);
         volume.set_value_pos(gtk::PositionType::Right);
         volume.set_hexpand(true);
@@ -203,6 +210,8 @@ impl OutputCard {
             status,
             syncing: Rc::new(Cell::new(false)),
             applied: Rc::new(Cell::new(None)),
+            overamp_confirmed: Rc::new(Cell::new(false)),
+            overamp_dialog_open: Rc::new(Cell::new(false)),
         };
         page.connect_volume();
         page.connect_mute();
@@ -231,6 +240,15 @@ impl OutputCard {
                 return;
             }
             let percent = scale.value().round().clamp(0.0, OUTPUT_MAX) as u8;
+            if percent > OUTPUT_SAFE_MAX && !page.overamp_confirmed.get() {
+                syncing.set(true);
+                scale.set_value(f64::from(OUTPUT_SAFE_MAX));
+                syncing.set(false);
+                if !page.overamp_dialog_open.replace(true) {
+                    page.prompt_overamp_warning(percent);
+                }
+                return;
+            }
             // A host read sets both the slider and `applied`; the echo it
             // raises is therefore a no-op instead of a write back.
             if applied.replace(Some(percent)) == Some(percent) {
@@ -488,8 +506,68 @@ impl OutputCard {
         }
     }
 
+    /// Asks the user to confirm enabling output amplification above 100%.
+    fn prompt_overamp_warning(&self, requested: u8) {
+        let parent = self
+            .volume
+            .root()
+            .and_then(|root| root.downcast::<gtk::Window>().ok());
+        let dialog = tupai::TupaiDialog::new(parent.as_ref(), "Enable Over-Amplification?", 420, 180);
+        dialog.window().set_modal(true);
+        let body = label(
+            "Boosting output volume above 100% may distort audio or damage speakers and hearing. \
+             Allow sliding output volume up to 150%?",
+            None,
+        );
+        body.set_wrap(true);
+        body.set_margin_start(16);
+        body.set_margin_end(16);
+        body.set_margin_top(14);
+        body.set_margin_bottom(14);
+        dialog.content().append(&body);
+
+        let cancel = Button::with_label("Cancel");
+        cancel.add_css_class(style::SECONDARY);
+        let confirm = Button::with_label("Enable up to 150%");
+        confirm.add_css_class(style::PRIMARY);
+
+        {
+            let dialog = dialog.clone();
+            let open_flag = Rc::clone(&self.overamp_dialog_open);
+            cancel.connect_clicked(move |_| {
+                open_flag.set(false);
+                dialog.close();
+            });
+        }
+        {
+            let dialog = dialog.clone();
+            let open_flag = Rc::clone(&self.overamp_dialog_open);
+            let confirmed = Rc::clone(&self.overamp_confirmed);
+            let volume = self.volume.clone();
+            confirm.connect_clicked(move |_| {
+                confirmed.set(true);
+                open_flag.set(false);
+                dialog.close();
+                volume.set_value(f64::from(requested));
+            });
+        }
+        {
+            let open_flag = Rc::clone(&self.overamp_dialog_open);
+            dialog.window().connect_close_request(move |_| {
+                open_flag.set(false);
+                gtk::glib::Propagation::Proceed
+            });
+        }
+        dialog.add_action(&cancel);
+        dialog.add_action(&confirm);
+        dialog.present();
+    }
+
     /// Writes a host volume into the slider without echoing it back.
     fn adopt_volume(&self, percent: u8) {
+        if percent > OUTPUT_SAFE_MAX {
+            self.overamp_confirmed.set(true);
+        }
         self.syncing.set(true);
         self.volume.set_value(f64::from(percent));
         self.applied.set(Some(percent));
@@ -536,7 +614,7 @@ impl InputCard {
         volume.set_hexpand(true);
         volume.add_css_class("tupai-usage");
         volume.update_property(&[gtk::accessible::Property::Label("Microphone volume")]);
-        card.add(&label("Mic Volume / Gain", Some("tupai-caption")));
+        card.add(&label("Microphone Volume", Some("tupai-caption")));
         card.add(&volume);
 
         let mute_line = row(8);
@@ -1482,7 +1560,7 @@ mod tests {
             shown.iter().any(|text| text.contains("loopback")),
             "the .monitor row must be labelled honestly: {shown:?}"
         );
-        assert!(shown.iter().any(|text| text == "Mic Volume / Gain"));
+        assert!(shown.iter().any(|text| text == "Microphone Volume"));
         assert_eq!(input.volume.value(), 80.0);
         assert!(
             input.volume.is_sensitive() == false,
@@ -1661,7 +1739,9 @@ mod tests {
     #[test]
     fn the_slider_range_matches_the_system_clamp() {
         assert_eq!(INPUT_MAX, f64::from(audio::MAX_SOURCE_PERCENT));
-        assert_eq!(OUTPUT_MAX, 100.0);
+        assert_eq!(INPUT_MAX, 100.0);
+        assert_eq!(OUTPUT_MAX, f64::from(audio::MAX_SINK_PERCENT));
+        assert_eq!(OUTPUT_MAX, 150.0);
     }
 
     #[test]

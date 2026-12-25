@@ -163,7 +163,7 @@ fn desktop() -> GtkBox {
     page.append(components.widget());
     let themes = card("Desktop Themes", None);
     field(&themes, "Sound theme", "Sleepy Fox");
-    field(&themes, "Icon theme", "tupaicons");
+    field(&themes, "Icon theme", "Tupaicons");
     page.append(themes.widget());
     let project = card("Project", None);
     field(&project, "License", "MIT OR Apache-2.0");
