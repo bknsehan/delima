@@ -1032,6 +1032,39 @@ fn env_assignment(key: &str, value: impl AsRef<OsStr>) -> OsString {
     out
 }
 
+/// Infers the `umu-run` `GAMEID` from known game executables so ProtonFixes
+/// (such as Genshin Impact's `UMU_USE_STEAM=1` requirement) activate
+/// automatically without manual environment variables.
+#[must_use]
+pub fn infer_umu_game_id(app_path: &Path) -> &'static str {
+    let exe = app_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let exe_lower = exe.to_ascii_lowercase();
+    if exe_lower == "launcher.exe" {
+        let in_hoyoplay = app_path
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case("HoYoPlay"));
+        if in_hoyoplay {
+            return "umu-zenlesszonezero";
+        }
+        let in_gryphlink = app_path
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case("GRYPHLINK"));
+        if in_gryphlink {
+            return "umu-endfield";
+        }
+    }
+    match exe_lower.as_str() {
+        "genshinimpact.exe" => "umu-genshin",
+        "zenlesszonezero.exe" | "bh3.exe" | "petitplanet.exe" => "umu-zenlesszonezero",
+        "endfield.exe" => "umu-endfield",
+        "nikke_launcher.exe" => "umu-nikke",
+        _ => "umu-default",
+    }
+}
+
 fn has_env_key(vars: &[(String, String)], key: &str) -> bool {
     vars.iter().any(|(existing, _)| existing == key)
 }
@@ -1112,12 +1145,17 @@ pub fn build_launch_command(
                 args.push(OsString::from("PROTON_VERB=waitforexitandrun"));
             }
             if let Some(umu_run) = probe.umu_run.as_ref() {
-                args.push(env_assignment("WINEPREFIX", prefix.join("pfx")));
+                // `umu-run` treats `WINEPREFIX` directly as `STEAM_COMPAT_DATA_PATH`
+                // and manages the inner `pfx` directory itself.
+                args.push(env_assignment("WINEPREFIX", &prefix));
                 if let Some(proton_dir) = launcher.parent() {
                     args.push(env_assignment("PROTONPATH", proton_dir));
                 }
                 if !has_env_key(&profile.custom_env, "GAMEID") {
-                    args.push(OsString::from("GAMEID=umu-default"));
+                    args.push(OsString::from(format!(
+                        "GAMEID={}",
+                        infer_umu_game_id(&profile.app_path)
+                    )));
                 }
                 for (key, value) in profile.toggles.env_vars() {
                     args.push(OsString::from(format!("{key}={value}")));
@@ -1602,10 +1640,30 @@ mod tests {
         let umu_command =
             build_launch_command(&proton_profile, &umu_probe, &paths, Some(home)).unwrap();
         let umu_display = umu_command.display();
+        assert!(umu_display.contains(&format!(
+            "WINEPREFIX={}",
+            paths.prefixes.join("steamified").display()
+        )));
+        assert!(!umu_display.contains("steamified/pfx"));
         assert!(umu_display.contains("PROTONPATH=/opt/proton/GE-Proton9-20"));
         assert!(umu_display.contains("GAMEID=umu-default"));
         assert!(umu_display.contains("/usr/bin/umu-run"));
         assert!(umu_display.contains(&app.to_string_lossy().to_string()));
+
+        // Known game executables automatically select the right umu GAMEID so
+        // ProtonFixes (e.g. Genshin Impact's UMU_USE_STEAM=1) fire automatically.
+        let genshin = LaunchProfile::new(
+            Path::new("/mnt/extra/Games/Genshin Impact game/GenshinImpact.exe"),
+            "proton:GE-Proton9-20",
+            "genshin",
+        );
+        let genshin_cmd = build_launch_command(&genshin, &umu_probe, &paths, Some(home)).unwrap();
+        assert!(genshin_cmd.display().contains("GAMEID=umu-genshin"));
+        assert_eq!(infer_umu_game_id(Path::new("/x/ZenlessZoneZero.exe")), "umu-zenlesszonezero");
+        assert_eq!(infer_umu_game_id(Path::new("/x/HoYoPlay/launcher.exe")), "umu-zenlesszonezero");
+        assert_eq!(infer_umu_game_id(Path::new("/x/Endfield.exe")), "umu-endfield");
+        assert_eq!(infer_umu_game_id(Path::new("/x/GRYPHLINK/Launcher.exe")), "umu-endfield");
+        assert_eq!(infer_umu_game_id(Path::new("/x/nikke_launcher.exe")), "umu-nikke");
 
         let missing_runner = LaunchProfile::new(&app, "wine", "play");
         let mut missing_probe = probe_with_wine_and_proton();
