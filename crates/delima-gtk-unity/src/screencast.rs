@@ -1431,9 +1431,7 @@ impl Shared {
         // The shared theme has already applied the resolved dark state to
         // GtkSettings; avoid another GIO/system probe on the main loop.
         let dark = gtk::Settings::default()
-            .map(|settings| {
-                settings.gtk_interface_color_scheme() == gtk::InterfaceColorScheme::Dark
-            })
+            .map(|settings| settings.is_gtk_application_prefer_dark_theme())
             .unwrap_or_else(|| crate::palette::resolve_dark(&appearance));
         let palette = crate::palette::Palette::resolve_with_system(&appearance, dark);
         let css = format!(

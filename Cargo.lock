@@ -944,15 +944,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "delima-library"
-version = "1.2.1"
-dependencies = [
- "gtk4",
- "tempfile",
- "tupai",
-]
-
-[[package]]
 name = "delima-media"
 version = "1.2.1"
 dependencies = [

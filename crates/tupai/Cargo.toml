@@ -12,7 +12,7 @@ gtk.workspace = true
 # Retained because `Cargo.lock` is pinned; the blur-region client code that
 # used these bindings has been removed. `gdk4-wayland` links the system
 # `gtk4-wayland` library that GTK itself uses.
-gdk4-wayland = { version = "0.11", features = ["wayland_crate", "v4_20"] }
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 

@@ -16,8 +16,8 @@ options=('!lto')
 url="https://github.com/bknsehan/delima"
 license=('MIT' 'Apache-2.0')
 provides=('cherry-desktop' 'org.freedesktop.secrets')
-conflicts=('cherry-desktop' 'gnome-keyring' 'delima-library-preview')
-replaces=('cherry-desktop' 'delima-library-preview')
+conflicts=('cherry-desktop' 'gnome-keyring')
+replaces=('cherry-desktop')
 depends=(
   'bash'
   'cairo'
@@ -127,7 +127,6 @@ build() {
     --bin delima-terminal \
     --bin delima-reader \
     --bin delima-calc \
-    --bin delima-library \
     --bin delima-media \
     --bin delima-calendar \
     --bin delima-crash-reporter \
@@ -145,8 +144,6 @@ build() {
   cargo build --release --locked --offline -p delima-greeter --features layer-shell --bin delima-greeter --bin delima-lock
   # PAM module (cdylib) built from the workspace member with the FFI boundary.
   cargo build --release --locked --offline -p pam_delima_keyring
-  # Privileged native package transaction service (libalpm through sd-bus and polkit).
-  make -C "$_delima_root/crates/delima-library-tx" OUT="$srcdir/delima-library-txd"
 }
 
 check() {
@@ -184,7 +181,6 @@ package() {
     delima-terminal \
     delima-reader \
     delima-calc \
-    delima-library \
     delima-media \
     delima-calendar \
     delima-crash-reporter \
@@ -206,19 +202,6 @@ package() {
     ln -s "$program" "$pkgdir/usr/bin/cherry-${program#delima-}"
   done
   install -Dm755 "$srcdir/delima-migrate-cherry" "$pkgdir/usr/lib/delima/migrate-cherry"
-
-  # Library native transactions: privileged helper, polkit action, D-Bus
-  # activation and systemd unit. Library itself stays unprivileged.
-  local tx_data="$_delima_root/crates/delima-library-tx/data"
-  install -Dm755 "$srcdir/delima-library-txd" "$pkgdir/usr/lib/delima/delima-library-txd"
-  install -Dm644 "$tx_data/io.delima.library.policy" \
-    "$pkgdir/usr/share/polkit-1/actions/io.delima.library.policy"
-  install -Dm644 "$tx_data/delima-library-txd.service" \
-    "$pkgdir/usr/lib/systemd/system/delima-library-txd.service"
-  install -Dm644 "$tx_data/io.delima.Library.service" \
-    "$pkgdir/usr/share/dbus-1/system-services/io.delima.Library.service"
-  install -Dm644 "$tx_data/io.delima.Library.conf" \
-    "$pkgdir/usr/share/dbus-1/system.d/io.delima.Library.conf"
 
   # DELIMA Keyring: Secret Service daemon, prompt, PAM module and activation data.
   install -Dm755 "$bin/libpam_delima_keyring.so" \
@@ -268,8 +251,6 @@ package() {
     "$pkgdir/usr/share/applications/delima-calc.desktop"
   install -Dm644 "$_delima_root/crates/delima-media/delima-media.desktop" \
     "$pkgdir/usr/share/applications/delima-media.desktop"
-  install -Dm644 "$_delima_root/crates/delima-library/delima-library.desktop" \
-    "$pkgdir/usr/share/applications/delima-library.desktop"
   install -Dm644 "$_delima_root/crates/delima-calendar/data/delima-calendar.desktop" \
     "$pkgdir/usr/share/applications/delima-calendar.desktop"
   install -Dm644 "$_delima_root/crates/delima-crash-reporter/data/delima-crash-reporter.desktop" \

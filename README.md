@@ -4,19 +4,24 @@
 
 # DELIMA (DE5)
 
-DELIMA is a Wayland desktop environment I build and use every day. I use it for work, writing code, and gaming. It’s built in Rust, with a GTK4 toolkit called [Tupai](crates/tupai) that gives the desktop and its apps a shared look.
+DELIMA is a Wayland desktop environment built to be simple, ready to use out of the box, and visually cohesive. Written in Rust on top of the [Tupai](crates/tupai) GTK4 toolkit, it provides a complete desktop experience for everyday work without requiring heavy manual setup.
+
+## Goals
+
+- **Simple**: Clear defaults, focused tools, and settings that stay easy to understand.
+- **Ready**: Core desktop components, session services, and everyday apps shipped together as one coherent setup.
+- **Good-looking**: A unified visual language across the shell, panel, icons, sound cues, and applications via Tupai.
 
 ## What’s inside
 
 - A Wayland compositor, desktop shell, workspace overview, and login greeter
 - A built-in Waydroid keymapper for playing Android games with a mouse and keyboard
-- Library for installing, updating and removing Flatpak apps and system packages
-- A screen recorder, file manager, terminal, system monitor, and apps such as Notes
+- A screen recorder, file manager, terminal, system monitor, and everyday apps
 - The [Tupaicons](assets/icons/tupaicons) icon theme and [Sleepy Fox](assets/sounds/sleepy-fox) sound theme
 
 ## Project status
 
-DELIMA is my daily desktop and a long-term work in progress. I develop and test it primarily on Arch-based systems. I expect it can be adapted to other Linux distributions as packaging and dependencies are worked out.
+DELIMA is under active development. It is currently packaged and tested primarily on Arch-based Linux distributions, with broader distribution support and quality-of-life refinements planned over time.
 
 ## Try it on Arch Linux
 
@@ -32,9 +37,7 @@ This builds a local package. Read the [Arch packaging guide](packaging/arch/READ
 
 ## Feedback and contributions
 
-Bug reports and pull requests are welcome. For a bug, include the DELIMA commit or package build, your distro and GPU, and the steps to reproduce it. If you’re interested in capture performance, see the [Waydroid and ScreenCast testing guide](crates/delima-compositor/WAYDROID.md).
-
-I use AI to help write and review code. I lead the project’s planning and design and test DELIMA on my own machine.
+Bug reports and pull requests are welcome. For a bug, include the DELIMA commit or package build, your distro and GPU, and the steps to reproduce it. For capture performance testing, see the [Waydroid and ScreenCast testing guide](crates/delima-compositor/WAYDROID.md).
 
 ## License
 

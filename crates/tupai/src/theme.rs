@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use gtk::prelude::*;
-use gtk::{CssProvider, InterfaceColorScheme, gdk, gdk_pixbuf, gio};
+use gtk::{CssProvider, gdk, gdk_pixbuf, gio};
 
 use crate::css;
 
@@ -2224,7 +2224,7 @@ impl ThemeManager {
     fn system_is_dark(&self) -> bool {
         match &self.state.desktop {
             Some(desktop) => desktop.string("color-scheme").as_str() == "prefer-dark",
-            None => self.state.settings.gtk_interface_color_scheme() == InterfaceColorScheme::Dark,
+            None => self.state.settings.is_gtk_application_prefer_dark_theme(),
         }
     }
 
@@ -2384,11 +2384,6 @@ impl ThemeManager {
             return false;
         }
         self.state.dark.set(dark);
-        let scheme = if dark {
-            InterfaceColorScheme::Dark
-        } else {
-            InterfaceColorScheme::Light
-        };
         self.state
             .provider
             .load_from_string(&css::theme_css_with_tone(
@@ -2399,8 +2394,9 @@ impl ThemeManager {
                 glass_opacity,
                 wallpaper_tone,
             ));
-        self.state.provider.set_prefers_color_scheme(scheme);
-        self.state.settings.set_gtk_interface_color_scheme(scheme);
+        self.state
+            .settings
+            .set_gtk_application_prefer_dark_theme(dark);
         self.state.settings.set_gtk_font_name(Some(&ui_font_name));
         self.state
             .settings
@@ -3558,7 +3554,7 @@ mod tests {
         let initial_icon = settings
             .gtk_icon_theme_name()
             .map(|value| value.to_string());
-        let initial_scheme = settings.gtk_interface_color_scheme();
+        let initial_dark = settings.is_gtk_application_prefer_dark_theme();
         let image =
             std::env::temp_dir().join(format!("tupai-wallpaper-async-{}.png", std::process::id()));
         solid_pixbuf(30, 110, 220)
@@ -3634,6 +3630,6 @@ mod tests {
         let _ = fs::remove_file(image);
         settings.set_gtk_font_name(initial_font.as_deref());
         settings.set_gtk_icon_theme_name(initial_icon.as_deref());
-        settings.set_gtk_interface_color_scheme(initial_scheme);
+        settings.set_gtk_application_prefer_dark_theme(initial_dark);
     }
 }

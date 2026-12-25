@@ -41,57 +41,6 @@ sudo pacman -U "$(makepkg -p PKGBUILD.local --packagelist)"
 sudo pacman -R delima-desktop
 ```
 
-The local package bundles Library (`delima-library`). Updates has separate System and Flatpak
-tabs, each with its own scroll container and view state. It replaces
-the separately packaged `delima-library-preview`; upgrading with that package
-installed removes the preview and takes over its binary, desktop entry and
-icon without `--overwrite`.
-
-### Native System transactions
-
-Library resolves and applies Arch/CachyOS package changes through
-`delima-library-txd` (`/usr/lib/delima/delima-library-txd`), a narrowly scoped
-root service with the single D-Bus interface
-`io.delima.Library.Transaction` (`Prepare`/`Commit`/`Cancel`). It is D-Bus
-activated on demand; the packaged `delima-library-txd.service` unit can also
-be enabled. Every `Prepare` asks polkitd for `io.delima.library.transaction`
-(`allow_active=auth_admin`), so DELIMA's polkit agent shows the prompt.
-
-* Reviewing a system update refreshes every live sync database and resolves a
-  full system upgrade on the same libalpm handle; a refresh is never committed
-  without its upgrade.
-* Selecting multiple packages in Browse resolves them together, including
-  dependency additions and any pending system upgrade.
-* Installed offers individual removals. Native removal uses the local
-  database without syncing or upgrading. Required dependencies, HoldPkg
-  entries and the running desktop are protected. Review lists packages
-  that may lose optional functionality. Conflicting installs stop and
-  identify the conflicting packages.
-* Flatpak removals are scoped to the selected installation and keep app
-  data. Library shows additional operations in the review.
-* Before confirmation the resolved additions, upgrades, replacements and
-  removals are listed.
-* After authorization the prepared transaction stays locked; `Commit` re-hashes
-  the installed snapshot, the sync-database bytes and the resolved operation
-  list and applies only when they match the reviewed plan. Any difference
-  releases the transaction, applies nothing and returns Library to review.
-* libalpm reads `/etc/pacman.conf` and never writes it: repository SigLevels,
-  `NoUpgrade`/`NoExtract`, `IgnorePkg`/`IgnoreGroup`, cache and hook directories
-  are honoured, signature verification is enforced and post-transaction hooks
-  run unless disabled in distro configuration. libalpm questions are answered
-  deterministically and never interactively.
-* A commit interrupted mid-transaction (SIGTERM/SIGINT) aborts through
-  `alpm_trans_interrupt` and leaves the packages already written installed; the
-  service releases the database lock and reports the interrupt. A killed
-  service can leave libalpm's `db.lck` behind, like a killed pacman.
-* A prepared review that is never committed is released after 300 seconds
-  (`DELIMA_LIBRARY_TX_REVIEW_SECONDS`), on Cancel, or when the service stops.
-
-AUR helpers remain separate from this path: Library never invokes an AUR
-helper and the service rejects package names outside the sync repositories.
-Flatpak is an optional dependency; without it Library still reads the local
-pacman catalog and reports the missing backend.
-
 The package does not own, replace, or rewrite
 `/usr/share/dbus-1/services/org.freedesktop.FileManager1.service`; on an Arch
 system with Nautilus that path belongs to the `nautilus` package. `delima-files`
@@ -186,13 +135,8 @@ alias remain as legacy application-icon compatibility.
 
 | Path | Content |
 | --- | --- |
-| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,reader,calc,library,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
+| `/usr/bin/delima-{compositor,shell,capture,greeter,lock,settings,files,system-monitor,viewer,notes,archive,terminal,reader,calc,media,calendar,crash-reporter,win,gtk-unity,polkit-agent,session,greeter-session}` | Programs |
 | `/usr/lib/delima/migrate-cherry` | CHERRY migration helper |
-| `/usr/lib/delima/delima-library-txd` | Privileged native package transaction service |
-| `/usr/lib/systemd/system/delima-library-txd.service` | Service unit (also D-Bus activated) |
-| `/usr/share/dbus-1/system-services/io.delima.Library.service` | D-Bus activation |
-| `/usr/share/dbus-1/system.d/io.delima.Library.conf` | Bus policy for `io.delima.Library` |
-| `/usr/share/polkit-1/actions/io.delima.library.policy` | `io.delima.library.transaction` polkit action |
 | `/usr/lib/xdg-desktop-portal-delima` | Portal backend |
 | `/usr/lib/systemd/user/xdg-desktop-portal-delima.service` | User unit |
 | `/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.delima.service` | D-Bus activation |

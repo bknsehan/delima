@@ -25,7 +25,6 @@ members = [
   "crates/delima-polkit-agent",
   "crates/delima-keyring",
   "crates/delima-calc",
-  "crates/delima-library",
   "crates/delima-media",
   "crates/delima-reader",
   "crates/delima-calendar",
@@ -42,7 +41,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/bknsehan/delima"
 
 [workspace.dependencies]
-gtk = { package = "gtk4", version = "0.11.5", features = ["v4_20"] }
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_14"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
