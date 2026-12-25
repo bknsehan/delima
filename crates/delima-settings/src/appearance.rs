@@ -868,36 +868,17 @@ fn percent_hint(percent: u8) -> String {
     format!("{percent}%")
 }
 
-/// Panel presets plus independent height, taskbar icon and launcher scales.
+/// Independent numeric controls for panel height, taskbar icon size and launcher scale.
 fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     use tupai::Appearance;
 
     let card = card(
         "Panel & Launcher",
         Some(
-            "The presets publish a height and icon size; the sliders override them \
-             independently. Every change previews live and is persisted.",
+            "Adjust panel height, taskbar icon size, and launcher scale directly. \
+             Every change previews live and is persisted.",
         ),
     );
-    let radios: Vec<(PanelSize, CheckButton)> = PanelSize::ALL
-        .iter()
-        .map(|size| (*size, CheckButton::with_label(size.label())))
-        .collect();
-    for (_, radio) in &radios[1..] {
-        radio.set_group(Some(&radios[0].1));
-    }
-    for (size, radio) in &radios {
-        radio.set_halign(Align::Start);
-        radio.set_active(theme.panel_size() == *size);
-        let theme = theme.clone();
-        let size = *size;
-        radio.connect_toggled(move |radio| {
-            if radio.is_active() {
-                theme.set_panel_size(size);
-            }
-        });
-        card.add(radio);
-    }
 
     let height = u8::try_from(theme.panel_height())
         .unwrap_or(Appearance::PANEL_HEIGHT_MIN)
@@ -1025,9 +1006,6 @@ fn panel_size_card(theme: &ThemeManager) -> TupaiCard {
     let watched = theme.clone();
     theme.connect_appearance_changed(move || {
         syncing.set(true);
-        for (size, radio) in &radios {
-            radio.set_active(watched.panel_size() == *size);
-        }
         let height = u8::try_from(watched.panel_height())
             .unwrap_or(Appearance::PANEL_HEIGHT_MIN)
             .clamp(Appearance::PANEL_HEIGHT_MIN, Appearance::PANEL_HEIGHT_MAX);

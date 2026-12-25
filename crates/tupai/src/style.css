@@ -774,7 +774,10 @@ entry:focus-within {
   box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
 }
 
-spinbutton {
+spinbutton,
+spinbutton.horizontal,
+spinbutton.vertical,
+spinbutton:not(.vertical) {
   min-height: 28px;
   border: 1px solid @cr_border;
   border-radius: 5px;
@@ -784,12 +787,18 @@ spinbutton {
   box-shadow: none;
 }
 
-spinbutton:focus-within {
+spinbutton:focus-within,
+spinbutton.horizontal:focus-within,
+spinbutton.vertical:focus-within,
+spinbutton:focus-within:not(.vertical) {
   border-color: @cr_accent;
   box-shadow: 0 0 0 2px alpha(@cr_accent, 0.22);
 }
 
-spinbutton > text {
+spinbutton > text,
+spinbutton.horizontal > text,
+spinbutton.vertical > text,
+spinbutton:not(.vertical) > text {
   background-color: transparent;
   background-image: none;
   color: @cr_text;
@@ -798,7 +807,13 @@ spinbutton > text {
   padding: 2px 6px;
 }
 
-spinbutton > button {
+spinbutton > button,
+spinbutton.horizontal > button,
+spinbutton.horizontal > button.down,
+spinbutton.horizontal > button.up,
+spinbutton:not(.vertical) > button.image-button.up:not(.flat),
+spinbutton:not(.vertical) > button.image-button.down:not(.flat),
+spinbutton.vertical > button {
   background-color: transparent;
   background-image: none;
   border: none;
@@ -808,21 +823,56 @@ spinbutton > button {
   box-shadow: none;
 }
 
-spinbutton > button:hover {
+spinbutton > button:hover,
+spinbutton.horizontal > button:hover,
+spinbutton:not(.vertical) > button.image-button.up:not(.flat):hover,
+spinbutton:not(.vertical) > button.image-button.down:not(.flat):hover,
+spinbutton.vertical > button:hover {
   background-color: @cr_hover;
+  background-image: none;
   color: @cr_text;
 }
 
-spinbutton > button:active {
+spinbutton > button:active,
+spinbutton.horizontal > button:active,
+spinbutton:not(.vertical) > button.image-button.up:not(.flat):active,
+spinbutton:not(.vertical) > button.image-button.down:not(.flat):active,
+spinbutton.vertical > button:active {
   background-color: @cr_active;
+  background-image: none;
   color: @cr_text;
 }
 
 spinbutton:disabled,
+spinbutton:disabled:not(.vertical),
 spinbutton > text:disabled,
-spinbutton > button:disabled {
+spinbutton.horizontal > text:disabled,
+spinbutton:not(.vertical) > text:disabled,
+spinbutton > button:disabled,
+spinbutton.horizontal > button:disabled,
+spinbutton:not(.vertical) > button.image-button.up:not(.flat):disabled,
+spinbutton:not(.vertical) > button.image-button.down:not(.flat):disabled {
   background-color: @cr_bg;
+  background-image: none;
   color: @cr_text_muted;
+}
+
+spinbutton:not(.vertical) > text > selection,
+spinbutton.vertical > text > text > selection,
+spinbutton > text > selection,
+entry > text > selection,
+textview > text > selection,
+text > selection {
+  background-color: alpha(@cr_accent, 0.35);
+  color: @cr_text;
+}
+
+spinbutton:not(.vertical) > text > selection:focus-within,
+spinbutton.vertical > text > text > selection:focus-within,
+entry > text > selection:focus-within,
+text > selection:focus-within {
+  background-color: @cr_accent;
+  color: @cr_on_accent;
 }
 
 textview,
@@ -861,9 +911,16 @@ scale > trough > fill {
   border: none;
   border-radius: 999px;
 }
-scale > trough > slider {
+scale > trough > slider,
+scale.marks-before > trough > slider,
+scale.marks-after > trough > slider {
+  min-width: 14px;
+  min-height: 14px;
   background-color: @cr_on_accent;
+  background-image: none;
   border: 1px solid @cr_accent;
+  border-radius: 999px;
+  box-shadow: none;
 }
 text selection,
 selection {

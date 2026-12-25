@@ -148,6 +148,7 @@ struct OutputCard {
     devices: GtkBox,
     volume: Scale,
     mute: TupaiSwitch,
+    overamp: TupaiSwitch,
     status: gtk::Label,
     /// Set while a host read writes into the widgets, so the write-back
     /// handlers ignore the echo instead of sending it straight back.
@@ -157,7 +158,7 @@ struct OutputCard {
     applied: Rc<Cell<Option<u8>>>,
     /// Whether the user acknowledged the over-amplification warning (>100%).
     overamp_confirmed: Rc<Cell<bool>>,
-    /// Guard so a single prompt is shown at a time while dragging.
+    /// Guard so a single prompt is shown at a time.
     overamp_dialog_open: Rc<Cell<bool>>,
 }
 
@@ -171,8 +172,7 @@ impl OutputCard {
         let devices = GtkBox::new(Orientation::Vertical, 4);
         card.add(&devices);
 
-        let volume = Scale::with_range(Orientation::Horizontal, 0.0, OUTPUT_MAX, VOLUME_STEP);
-        volume.add_mark(f64::from(OUTPUT_SAFE_MAX), gtk::PositionType::Bottom, Some("100%"));
+        let volume = Scale::with_range(Orientation::Horizontal, 0.0, f64::from(OUTPUT_SAFE_MAX), VOLUME_STEP);
         volume.set_draw_value(true);
         volume.set_value_pos(gtk::PositionType::Right);
         volume.set_hexpand(true);
@@ -180,6 +180,16 @@ impl OutputCard {
         volume.update_property(&[gtk::accessible::Property::Label("Output volume")]);
         card.add(&label("Output Volume", Some("tupai-caption")));
         card.add(&volume);
+
+        let overamp_line = row(8);
+        overamp_line.set_halign(Align::Fill);
+        let overamp_title = label("Allow amplification above 100% (up to 150%)", None);
+        overamp_title.set_wrap(false);
+        overamp_title.set_hexpand(true);
+        overamp_line.append(&overamp_title);
+        let overamp = TupaiSwitch::new();
+        overamp_line.append(overamp.widget());
+        card.add(&overamp_line);
 
         let mute_line = row(8);
         mute_line.set_halign(Align::Fill);
@@ -207,6 +217,7 @@ impl OutputCard {
             devices,
             volume,
             mute,
+            overamp,
             status,
             syncing: Rc::new(Cell::new(false)),
             applied: Rc::new(Cell::new(None)),
@@ -214,17 +225,47 @@ impl OutputCard {
             overamp_dialog_open: Rc::new(Cell::new(false)),
         };
         page.connect_volume();
+        page.connect_overamp();
         page.connect_mute();
         page.connect_test(&test);
         if !page.backend.live() {
             // Nothing on this card can reach a host, so nothing on it accepts
             // input; the banner above the cards says why.
             page.volume.set_sensitive(false);
+            page.overamp.widget().set_sensitive(false);
             page.mute.widget().set_sensitive(false);
             page.devices.set_sensitive(false);
             test.set_sensitive(false);
         }
         page
+    }
+
+    /// Switch controlling whether output volume may exceed 100%.
+    fn connect_overamp(&self) {
+        let page = self.clone();
+        self.overamp.connect_toggled(move |enabled| {
+            if page.syncing.get() || !page.backend.live() {
+                return;
+            }
+            if !enabled {
+                page.overamp_confirmed.set(false);
+                page.volume.adjustment().set_upper(f64::from(OUTPUT_SAFE_MAX));
+                if page.volume.value().round() as u8 > OUTPUT_SAFE_MAX {
+                    page.volume.set_value(f64::from(OUTPUT_SAFE_MAX));
+                }
+                return;
+            }
+            if page.overamp_confirmed.get() {
+                page.volume.adjustment().set_upper(OUTPUT_MAX);
+                return;
+            }
+            page.syncing.set(true);
+            page.overamp.set_active(false);
+            page.syncing.set(false);
+            if !page.overamp_dialog_open.replace(true) {
+                page.prompt_overamp_warning();
+            }
+        });
     }
 
     /// Slider → host, skipping the echo from a host read.
@@ -239,16 +280,12 @@ impl OutputCard {
             if syncing.get() || !backend.live() {
                 return;
             }
-            let percent = scale.value().round().clamp(0.0, OUTPUT_MAX) as u8;
-            if percent > OUTPUT_SAFE_MAX && !page.overamp_confirmed.get() {
-                syncing.set(true);
-                scale.set_value(f64::from(OUTPUT_SAFE_MAX));
-                syncing.set(false);
-                if !page.overamp_dialog_open.replace(true) {
-                    page.prompt_overamp_warning(percent);
-                }
-                return;
-            }
+            let ceiling = if page.overamp_confirmed.get() {
+                OUTPUT_MAX
+            } else {
+                f64::from(OUTPUT_SAFE_MAX)
+            };
+            let percent = scale.value().round().clamp(0.0, ceiling) as u8;
             // A host read sets both the slider and `applied`; the echo it
             // raises is therefore a no-op instead of a write back.
             if applied.replace(Some(percent)) == Some(percent) {
@@ -507,7 +544,7 @@ impl OutputCard {
     }
 
     /// Asks the user to confirm enabling output amplification above 100%.
-    fn prompt_overamp_warning(&self, requested: u8) {
+    fn prompt_overamp_warning(&self) {
         let parent = self
             .volume
             .root()
@@ -544,11 +581,16 @@ impl OutputCard {
             let open_flag = Rc::clone(&self.overamp_dialog_open);
             let confirmed = Rc::clone(&self.overamp_confirmed);
             let volume = self.volume.clone();
+            let overamp = self.overamp.clone();
+            let syncing = Rc::clone(&self.syncing);
             confirm.connect_clicked(move |_| {
                 confirmed.set(true);
                 open_flag.set(false);
+                syncing.set(true);
+                overamp.set_active(true);
+                volume.adjustment().set_upper(OUTPUT_MAX);
+                syncing.set(false);
                 dialog.close();
-                volume.set_value(f64::from(requested));
             });
         }
         {
@@ -565,10 +607,12 @@ impl OutputCard {
 
     /// Writes a host volume into the slider without echoing it back.
     fn adopt_volume(&self, percent: u8) {
+        self.syncing.set(true);
         if percent > OUTPUT_SAFE_MAX {
             self.overamp_confirmed.set(true);
+            self.overamp.set_active(true);
+            self.volume.adjustment().set_upper(OUTPUT_MAX);
         }
-        self.syncing.set(true);
         self.volume.set_value(f64::from(percent));
         self.applied.set(Some(percent));
         self.syncing.set(false);
