@@ -7,8 +7,9 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{Align, Box as GtkBox, Button, DrawingArea, Image, Label, Orientation};
 
+use crate::desktop_apps::DesktopApp;
 use crate::panel::{
-    Clock, WORKSPACE_TRACK_HEIGHT, accumulate_pill_seek_permille, attach_pan_scroll,
+    Clock, WORKSPACE_TRACK_HEIGHT, accumulate_pill_seek_permille, app_icon, attach_pan_scroll,
     build_rec_pill, draw_workspace_track, notification_badge_slot, pointer_x_to_permille,
     pointer_x_to_workspace_index, update_notification_badge, workspace_track_width,
     wrap_permille,
@@ -18,8 +19,10 @@ use crate::quick_state::QuickState;
 use crate::recorder::format_rec_label;
 use crate::shell_config::ShellConfig;
 use crate::shell_ui::{attach_step_scroll, glass_box, wheel_step};
+use crate::taskbar::{RunningWindow, Taskbar, TaskbarAction, bring_here_target, multi_window_badge};
 
 type ClickSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type WindowActionSlot = Rc<RefCell<Option<Rc<dyn Fn(&TaskbarAction)>>>>;
 
 /// Clipboard button tooltip: the shortcut is what makes the feature findable.
 const CLIPBOARD_TOOLTIP: &str = "Clipboard History (Super+V / Alt+V)";
@@ -46,6 +49,10 @@ pub struct FullscreenIsland {
     workspace: GtkBox,
     workspace_area: DrawingArea,
     camera: Rc<Cell<(u32, usize, usize)>>,
+    apps_sep: GtkBox,
+    apps_row: GtkBox,
+    taskbar: Rc<RefCell<Taskbar>>,
+    on_window_activate: WindowActionSlot,
     clipboard: Button,
     volume: Button,
     volume_icon: Image,
@@ -118,6 +125,21 @@ impl FullscreenIsland {
         root.append(&workspace);
         root.append(&separator());
 
+        // Compact running-apps strip (hidden when nothing is running) so
+        // fullscreen/Waydroid users can see open apps, switch to them, or
+        // Ctrl+Click to bring a window straight onto the current workspace.
+        let apps_sep = separator();
+        apps_sep.set_visible(false);
+        let apps_row = GtkBox::new(Orientation::Horizontal, 2);
+        apps_row.add_css_class("tupai-island-apps");
+        apps_row.set_valign(Align::Center);
+        apps_row.set_visible(false);
+        root.append(&apps_row);
+        root.append(&apps_sep);
+        let taskbar = Rc::new(RefCell::new(Taskbar::new(Vec::new())));
+        taskbar.borrow_mut().set_active_workspace(active + 1);
+        let on_window_activate: WindowActionSlot = Rc::new(RefCell::new(None));
+
         let clipboard = flat_button("edit-paste-symbolic", CLIPBOARD_TOOLTIP);
         root.append(&clipboard);
 
@@ -183,6 +205,10 @@ impl FullscreenIsland {
             workspace,
             workspace_area,
             camera,
+            apps_sep,
+            apps_row,
+            taskbar,
+            on_window_activate,
             clipboard,
             volume,
             volume_icon,
@@ -308,6 +334,117 @@ impl FullscreenIsland {
         *self.on_edge_lock_click.borrow_mut() = Some(Rc::new(on_click));
     }
 
+    /// Installs the action callback for running-app clicks in the peek island.
+    pub fn set_window_activate(&self, on_activate: impl Fn(&TaskbarAction) + 'static) {
+        *self.on_window_activate.borrow_mut() = Some(Rc::new(on_activate));
+    }
+
+    /// Supplies installed desktop entries so island icons match the panel.
+    pub fn set_installed_apps(&self, apps: Vec<DesktopApp>) {
+        self.taskbar.borrow_mut().set_apps(apps);
+        self.rebuild_apps();
+    }
+
+    /// Updates the running-apps strip on the fullscreen peek island.
+    pub fn set_windows(&self, windows: Vec<RunningWindow>) {
+        self.taskbar.borrow_mut().set_windows(windows);
+        self.rebuild_apps();
+    }
+
+    fn rebuild_apps(&self) {
+        while let Some(child) = self.apps_row.first_child() {
+            self.apps_row.remove(&child);
+        }
+        let (entries, current_ws) = {
+            let tb = self.taskbar.borrow();
+            let current_ws = tb.active_workspace();
+            let entries: Vec<_> = tb.entries().into_iter().filter(|e| e.running()).collect();
+            (entries, current_ws)
+        };
+        let has_apps = !entries.is_empty();
+        self.apps_row.set_visible(has_apps);
+        self.apps_sep.set_visible(has_apps);
+        if !has_apps {
+            return;
+        }
+        for entry in entries {
+            let btn = Button::new();
+            btn.add_css_class("tupai-indicator");
+            btn.add_css_class("tupai-island-app-btn");
+            btn.set_valign(Align::Center);
+            if entry.focused() {
+                btn.add_css_class("tupai-taskbar-focused");
+            }
+            if entry.minimized() {
+                btn.add_css_class("tupai-taskbar-minimized");
+            } else if entry.hidden() {
+                btn.add_css_class("tupai-taskbar-hidden");
+            }
+
+            let icon = app_icon(&entry.icon, 20);
+            if let Some(badge_text) = multi_window_badge(entry.windows.len()) {
+                let overlay = gtk::Overlay::new();
+                overlay.set_child(Some(&icon));
+                let badge = Label::new(Some(&badge_text));
+                badge.add_css_class("tupai-multi-window-badge");
+                badge.set_halign(Align::End);
+                badge.set_valign(Align::Start);
+                badge.set_can_target(false);
+                overlay.add_overlay(&badge);
+                btn.set_child(Some(&overlay));
+            } else {
+                btn.set_child(Some(&icon));
+            }
+
+            let off_ws_target = bring_here_target(&entry, current_ws);
+            let tooltip = if off_ws_target.is_some() {
+                format!("{} — click to focus, Ctrl+click to bring here", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            btn.set_tooltip_text(Some(&tooltip));
+            btn.update_property(&[gtk::accessible::Property::Label(&entry.name)]);
+
+            let focus_id = entry.primary_window().map(|w| w.id);
+            let ctrl_click = gtk::GestureClick::builder().button(1).build();
+            ctrl_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            {
+                let on_activate = self.on_window_activate.clone();
+                ctrl_click.connect_pressed(move |gesture, _, _, _| {
+                    if !gesture
+                        .current_event_state()
+                        .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                    {
+                        return;
+                    }
+                    if let Some(id) = off_ws_target
+                        && let Some(cb) = on_activate.borrow().as_ref()
+                    {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        cb(&TaskbarAction::MoveWindow {
+                            id,
+                            workspace: current_ws,
+                        });
+                        cb(&TaskbarAction::Focus(id));
+                    }
+                });
+            }
+            btn.add_controller(ctrl_click);
+
+            {
+                let on_activate = self.on_window_activate.clone();
+                btn.connect_clicked(move |_| {
+                    if let Some(id) = focus_id
+                        && let Some(cb) = on_activate.borrow().as_ref()
+                    {
+                        cb(&TaskbarAction::Focus(id));
+                    }
+                });
+            }
+            self.apps_row.append(&btn);
+        }
+    }
+
     /// Reflects the compositor's fullscreen bottom-edge lock state.
     pub fn set_edge_locked(&self, locked: bool) {
         self.edge_locked.set(locked);
@@ -344,6 +481,10 @@ impl FullscreenIsland {
         let active = active.min(count - 1);
         let wrapped = wrap_permille(i64::from(pos_permille), count);
         let prev = self.camera.replace((wrapped, active, count));
+        if prev.1 != active {
+            self.taskbar.borrow_mut().set_active_workspace(active + 1);
+            self.rebuild_apps();
+        }
         if prev.2 != count {
             self.workspace_area
                 .set_content_width(workspace_track_width(count));

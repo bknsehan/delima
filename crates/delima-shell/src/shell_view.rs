@@ -1236,12 +1236,14 @@ impl ShellView {
     pub fn set_windows(&self, windows: Vec<RunningWindow>) {
         if self.tray_only.borrow().is_empty() {
             self.panel.set_windows(windows.clone());
+            self.island.set_windows(windows.clone());
             self.windows.set(windows);
             return;
         }
         self.tray_only.borrow_mut().observe(&windows);
         let taskbar_windows = self.tray_only.borrow().taskbar_windows(&windows);
-        self.panel.set_windows(taskbar_windows);
+        self.panel.set_windows(taskbar_windows.clone());
+        self.island.set_windows(taskbar_windows);
         self.windows.set(windows);
     }
 
@@ -1300,7 +1302,8 @@ impl ShellView {
         let windows = self.windows.get();
         self.tray_only.borrow_mut().observe(&windows);
         let taskbar_windows = self.tray_only.borrow().taskbar_windows(&windows);
-        self.panel.set_windows(taskbar_windows);
+        self.panel.set_windows(taskbar_windows.clone());
+        self.island.set_windows(taskbar_windows);
     }
 
     /// Adopts one live window thumbnail from the compositor.
@@ -2786,6 +2789,35 @@ impl ShellView {
         // own pin listener need it, and a pin change anywhere in the shell
         // (launcher menu, Start canvas edit pane) redraws the panel at once.
         self.panel.set_pins(self.pins.clone(), self.apps.clone());
+        self.island.set_installed_apps(self.apps.clone());
+        {
+            let weak = weak.clone();
+            self.island
+                .set_window_activate(move |action: &TaskbarAction| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    match action {
+                        TaskbarAction::Launch(app_id) => view.launch_app(app_id),
+                        TaskbarAction::Focus(id) => {
+                            view.bridge.send(delima_ipc::Command::FocusWindow(*id));
+                        }
+                        TaskbarAction::Minimize(id) => {
+                            view.bridge.send(delima_ipc::Command::MinimizeWindow(*id));
+                        }
+                        TaskbarAction::MoveWindow { id, workspace } => {
+                            view.bridge
+                                .send(delima_ipc::Command::MoveWindowToWorkspace {
+                                    id: *id,
+                                    workspace: *workspace,
+                                });
+                        }
+                        TaskbarAction::CloseWindow(id) | TaskbarAction::ForceQuit(id) => {
+                            view.bridge.send(delima_ipc::Command::ForceKillWindow(*id));
+                        }
+                    }
+                });
+        }
         {
             // Reuse the compositor thumbnails already cached by Workspace
             // Overview / Alt+Tab; preview rows fall back to an app icon card

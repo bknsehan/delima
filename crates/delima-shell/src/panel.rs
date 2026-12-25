@@ -2910,6 +2910,43 @@ fn build_taskbar_slot(
         let click_thumbs = thumbnails.clone();
         let app_id = app_id.clone();
         let feedback = button.clone();
+        // Capture Ctrl+Click so users can pull an app from another workspace
+        // directly to the current workspace without switching away (e.g. while
+        // focused in a fullscreen Waydroid workspace).
+        let ctrl_click = gtk::GestureClick::builder().button(1).build();
+        ctrl_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let click_taskbar = taskbar.clone();
+            let callback = on_activate.clone();
+            let click_preview = preview.clone();
+            let app_id = app_id.clone();
+            ctrl_click.connect_pressed(move |gesture, _, _, _| {
+                if !gesture
+                    .current_event_state()
+                    .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    return;
+                }
+                let target = {
+                    let tb = click_taskbar.borrow();
+                    let current_ws = tb.active_workspace();
+                    tb.entries()
+                        .into_iter()
+                        .find(|entry| entry.app_id == app_id)
+                        .and_then(|entry| {
+                            crate::taskbar::bring_here_target(&entry, current_ws)
+                                .map(|id| (id, current_ws))
+                        })
+                };
+                if let Some((id, workspace)) = target {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    click_preview.dismiss();
+                    callback(&TaskbarAction::MoveWindow { id, workspace });
+                    callback(&TaskbarAction::Focus(id));
+                }
+            });
+        }
+        button.add_controller(ctrl_click);
         button.connect_clicked(move |_| {
             let click = click_taskbar.borrow().click(&app_id);
             match click {
@@ -3435,6 +3472,25 @@ fn build_slot_menu(
     }
 
     if let Some(window) = entry.primary_window() {
+        let current_ws = taskbar.borrow().active_workspace();
+        if window.workspace.max(1) != current_ws {
+            let bring = menu_button("Bring to this workspace", "go-jump-symbolic");
+            bring.set_tooltip_text(Some("Pull this window here (Ctrl+Click)"));
+            {
+                let on_activate = on_activate.clone();
+                let popover = popover.clone();
+                let id = window.id;
+                bring.connect_clicked(move |_| {
+                    on_activate(&TaskbarAction::MoveWindow {
+                        id,
+                        workspace: current_ws,
+                    });
+                    on_activate(&TaskbarAction::Focus(id));
+                    popover.popdown();
+                });
+            }
+            content.append(&bring);
+        }
         let targets = workspace_move_targets(window.workspace, pins.workspace_count());
         if !targets.is_empty() {
             let move_label = label("Move to Workspace", Some("tupai-caption"));

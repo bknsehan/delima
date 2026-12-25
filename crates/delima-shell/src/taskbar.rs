@@ -676,9 +676,19 @@ impl Taskbar {
         self.windows = windows;
     }
 
-    /// Records the compositor's active workspace.
+    /// Records the compositor's active workspace (`1`-based).
     pub fn set_active_workspace(&mut self, workspace: usize) {
         self.active_workspace = workspace;
+    }
+
+    /// The compositor's active workspace (`1`-based, at least `1`).
+    #[must_use]
+    pub const fn active_workspace(&self) -> usize {
+        if self.active_workspace == 0 {
+            1
+        } else {
+            self.active_workspace
+        }
     }
 
     /// Slots in display order: pinned apps first, then running apps that are
@@ -969,6 +979,33 @@ fn entry_matches(key: &str, app_id: &str) -> bool {
     delima_ipc::app_ids_match(key, app_id)
 }
 
+
+/// Picks the best window in `entry` to pull onto `current_ws` (`1`-based).
+///
+/// Prefers a focused or non-minimized window on another workspace, falling back
+/// to the first off-workspace window. Returns `None` when every window in the
+/// group is already on `current_ws` (or the app is not running).
+#[must_use]
+pub fn bring_here_target(entry: &TaskbarEntry, current_ws: usize) -> Option<u32> {
+    let target_ws = current_ws.max(1);
+    entry
+        .windows
+        .iter()
+        .rfind(|w| w.workspace.max(1) != target_ws && w.focused)
+        .or_else(|| {
+            entry
+                .windows
+                .iter()
+                .rfind(|w| w.workspace.max(1) != target_ws && !w.minimized)
+        })
+        .or_else(|| {
+            entry
+                .windows
+                .iter()
+                .find(|w| w.workspace.max(1) != target_ws)
+        })
+        .map(|w| w.id)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1817,5 +1854,30 @@ mod tests {
         assert_eq!(items[2].state_label, Some("Minimized"));
         assert!(!items[2].focused);
         assert!(items[2].minimized);
+    }
+
+    #[test]
+    fn bring_here_target_prefers_focused_or_visible_off_workspace_window() {
+        let same_ws = window(1, "foot", 2);
+        let tb = taskbar(vec![app("foot", "Foot")], vec![same_ws]);
+        assert_eq!(bring_here_target(&tb.entries()[0], 2), None);
+        assert_eq!(bring_here_target(&tb.entries()[0], 1), Some(1));
+
+        let mut min_ws1 = window(10, "foot", 1);
+        min_ws1.minimized = true;
+        min_ws1.visible = false;
+        let vis_ws1 = window(11, "foot", 1);
+        let cur_ws2 = window(12, "foot", 2);
+        let tb = taskbar(vec![app("foot", "Foot")], vec![min_ws1, vis_ws1, cur_ws2]);
+        assert_eq!(bring_here_target(&tb.entries()[0], 2), Some(11));
+
+        let mut focused_ws3 = window(13, "foot", 3);
+        focused_ws3.focused = true;
+        let vis_ws1_b = window(14, "foot", 1);
+        let tb = taskbar(
+            vec![app("foot", "Foot")],
+            vec![vis_ws1_b, focused_ws3],
+        );
+        assert_eq!(bring_here_target(&tb.entries()[0], 2), Some(13));
     }
 }

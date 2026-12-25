@@ -1336,6 +1336,27 @@ popover.tupai-window-preview > contents {
   color: @cr_destructive;
 }
 
+.tupai-island-apps {
+  padding: 0 2px;
+}
+
+.tupai-island-app-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.tupai-island-app-btn.tupai-taskbar-focused {
+  background-color: @cr_accent_soft;
+  box-shadow: inset 0 -2px 0 @cr_accent;
+}
+
+.tupai-island-app-btn.tupai-taskbar-minimized,
+.tupai-island-app-btn.tupai-taskbar-hidden {
+  opacity: 0.58;
+}
+
 /* ------------------------------------------------------------ session bar
  *
  * Compact, horizontally centered pill card at the bottom of the overview. */
