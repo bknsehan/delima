@@ -1435,24 +1435,36 @@ impl ShellView {
         }
     }
 
-    /// Starts a full-screen recording with the quick-start defaults.
+    /// Starts a full-screen recording with the quick-start defaults off the GTK thread.
     pub fn start_full_recording(&self) {
         let snapshot = self.recorder.snapshot();
-        if snapshot.recording || snapshot.stopping {
+        if snapshot.recording || snapshot.starting || snapshot.stopping {
             self.show_toast("Recording", "A recording is already in progress.");
             return;
         }
-        match crate::recorder::quick_recording_options() {
-            Ok(options) => self.start_recording_options(options),
-            Err(error) => self.show_toast("Recording unavailable", &error),
-        }
+        let weak = self.self_weak.borrow().clone();
+        gtk::glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(crate::recorder::quick_recording_options).await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(Ok(options)) => view.start_recording_options(options),
+                Ok(Err(error)) => view.show_toast("Recording unavailable", &error),
+                Err(_) => view.show_toast("Recording unavailable", "Could not prepare recording."),
+            }
+        });
     }
 
-    /// Toggles recording (`Super+Shift+R`): stops when active, otherwise starts.
+    /// Toggles recording (`Super+Shift+R`): stops when active, cancels when starting,
+    /// otherwise starts.
     pub fn toggle_recording(&self) {
         let snapshot = self.recorder.snapshot();
         if snapshot.recording {
             self.stop_recording();
+        } else if snapshot.starting {
+            let _ = self.recorder.cancel_start();
+            self.refresh_recording_ui();
         } else if !snapshot.stopping {
             self.start_full_recording();
         }
@@ -1469,8 +1481,39 @@ impl ShellView {
     }
 
     fn start_recording_options(&self, options: crate::recorder::RecordingOptions) {
-        match self.recorder.start(options) {
-            Ok(_) => self.refresh_recording_ui(),
+        let weak = self.self_weak.borrow().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        match self.recorder.start_async(options, move |result| {
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => {
+                self.refresh_recording_ui();
+                gtk::glib::timeout_add_local(
+                    std::time::Duration::from_millis(25),
+                    move || match rx.try_recv() {
+                        Ok(result) => {
+                            if let Some(view) = weak.upgrade() {
+                                view.refresh_recording_ui();
+                                if let Err(error) = result
+                                    && error != crate::recorder::RECORDING_START_CANCELLED
+                                {
+                                    view.show_toast("Recording failed", &error);
+                                }
+                            }
+                            gtk::glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            gtk::glib::ControlFlow::Continue
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            if let Some(view) = weak.upgrade() {
+                                view.refresh_recording_ui();
+                            }
+                            gtk::glib::ControlFlow::Break
+                        }
+                    },
+                );
+            }
             Err(error) => self.show_toast("Recording failed", &error),
         }
     }
@@ -1480,39 +1523,54 @@ impl ShellView {
         capture: &crate::screenshot::CapturedScreenshot,
         rect: Option<(i32, i32, i32, i32)>,
     ) {
-        let outputs = match crate::recorder::list_outputs() {
-            Ok(outputs) => outputs,
-            Err(error) => {
-                self.show_toast("Recording unavailable", &error);
+        let capture_width = capture.width;
+        let capture_height = capture.height;
+        let weak = self.self_weak.borrow().clone();
+        gtk::glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(crate::recorder::list_outputs).await;
+            let Some(view) = weak.upgrade() else {
                 return;
-            }
-        };
-        let Some(output) =
-            crate::recorder::select_output_for_capture(&outputs, capture.width, capture.height)
-        else {
-            self.show_toast(
-                "Recording unavailable",
-                "The capture daemon reported no outputs.",
-            );
-            return;
-        };
-        let prefs = crate::recorder::load_preferences();
-        let target = match rect {
-            Some((x, y, width, height)) => crate::recorder::RecordTarget::Region {
-                output: output.name,
-                x,
-                y,
-                width: width.max(0) as u32,
-                height: height.max(0) as u32,
-            },
-            None => crate::recorder::RecordTarget::Full(output.name),
-        };
-        self.start_recording_options(crate::recorder::RecordingOptions {
-            target,
-            fps: 60,
-            include_cursor: true,
-            audio: prefs.audio,
-            encoder: prefs.encoder,
+            };
+            let outputs = match result {
+                Ok(Ok(outputs)) => outputs,
+                Ok(Err(error)) => {
+                    view.show_toast("Recording unavailable", &error);
+                    return;
+                }
+                Err(_) => {
+                    view.show_toast("Recording unavailable", "Could not query outputs.");
+                    return;
+                }
+            };
+            let Some(output) = crate::recorder::select_output_for_capture(
+                &outputs,
+                capture_width,
+                capture_height,
+            ) else {
+                view.show_toast(
+                    "Recording unavailable",
+                    "The capture daemon reported no outputs.",
+                );
+                return;
+            };
+            let prefs = crate::recorder::load_preferences();
+            let target = match rect {
+                Some((x, y, width, height)) => crate::recorder::RecordTarget::Region {
+                    output: output.name,
+                    x,
+                    y,
+                    width: width.max(0) as u32,
+                    height: height.max(0) as u32,
+                },
+                None => crate::recorder::RecordTarget::Full(output.name),
+            };
+            view.start_recording_options(crate::recorder::RecordingOptions {
+                target,
+                fps: 60,
+                include_cursor: true,
+                audio: prefs.audio,
+                encoder: prefs.encoder,
+            });
         });
     }
 
@@ -1535,7 +1593,7 @@ impl ShellView {
             self.recording_was_active.set(true);
             self.panel.set_recording(Some(snapshot.elapsed_secs));
             self.island.set_recording(Some(snapshot.elapsed_secs));
-        } else if snapshot.stopping {
+        } else if snapshot.starting || snapshot.stopping {
             self.panel.set_recording(None);
             self.island.set_recording(None);
         } else {

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Bind, Frame, Offscreen, Renderer};
 use smithay::utils::{
@@ -197,6 +198,22 @@ struct PendingCpuReadback {
     mapping: Option<crate::scene::PendingReadback>,
     seq: u64,
     submitted_at: Instant,
+    /// GPU fence returned by the render that produced this readback. The PBO
+    /// copy is only submitted after the fence reaches the CPU, so `map_texture`
+    /// never blocks the compositor tick on a slow first frame.
+    fence: Option<SyncPoint>,
+    /// Whether `submit_texture_readback` has run for `seq`.
+    submitted: bool,
+}
+
+impl PendingCpuReadback {
+    fn fence_ready(&self) -> bool {
+        self.fence.as_ref().is_none_or(SyncPoint::is_reached)
+    }
+
+    fn waiting_for_fence(&self) -> bool {
+        !self.fence_ready()
+    }
 }
 
 struct SharedTarget {
@@ -213,6 +230,7 @@ struct SharedTarget {
     rendered_scene_epoch: u64,
     rendered_cursor_epoch: u64,
     seq: u64,
+    pending_fence: Option<SyncPoint>,
     damage_history: VecDeque<RenderRecord>,
     /// Highest sequence whose damage record was evicted from the history.
     dropped_through_seq: u64,
@@ -234,6 +252,7 @@ impl SharedTarget {
             rendered_scene_epoch: u64::MAX,
             rendered_cursor_epoch: u64::MAX,
             seq: 0,
+            pending_fence: None,
             damage_history: VecDeque::new(),
             dropped_through_seq: 0,
             cpu: None,
@@ -392,6 +411,7 @@ impl CapturePipeline {
             target.damage_history.clear();
             target.dropped_through_seq = 0;
             target.seq = 0;
+            target.pending_fence = None;
             target.cpu = None;
             target.pending_cpu = None;
         }
@@ -439,7 +459,7 @@ impl CapturePipeline {
             let mut framebuffer = renderer
                 .bind(texture)
                 .map_err(|error| format!("bind shared capture target: {error:?}"))?;
-            (|| -> Result<(), String> {
+            (|| -> Result<SyncPoint, String> {
                 let mut frame = renderer
                     .render(&mut framebuffer, size, Transform::Normal)
                     .map_err(|error| format!("render shared capture target: {error:?}"))?;
@@ -448,19 +468,23 @@ impl CapturePipeline {
                     .map_err(|error| format!("clear shared capture target: {error:?}"))?;
                 draw_render_elements(&mut frame, 1.0, &elements, &damage)
                     .map_err(|error| format!("draw shared capture target: {error:?}"))?;
-                // GPU ordering guarantees later copies/readbacks sampling
-                // this texture observe the finished draws; no blocking wait
-                // belongs on the compositor tick.
-                let _sync = frame
+                // Keep the GPU fence instead of dropping it: CPU readback is
+                // deferred until the fence is reached, so the first capture
+                // frame never stalls the compositor tick in `map_texture`.
+                let sync = frame
                     .finish()
                     .map_err(|error| format!("finish shared capture target: {error:?}"))?;
-                Ok(())
+                Ok(sync)
             })()
         };
-        if let Err(error) = render_result {
-            target.initialized = false;
-            return Err(error);
-        }
+        let sync = match render_result {
+            Ok(sync) => sync,
+            Err(error) => {
+                target.initialized = false;
+                return Err(error);
+            }
+        };
+        target.pending_fence = (!sync.is_reached()).then_some(sync);
         target.initialized = true;
         target.rendered_scene_epoch = scene_epoch;
         target.rendered_cursor_epoch = cursor_epoch;
@@ -642,6 +666,17 @@ impl CapturePipeline {
             .is_some_and(|index| self.targets[index].pending_cpu.is_some())
     }
 
+    /// Whether a pending CPU readback is still waiting for its render fence
+    /// before the PBO copy can be submitted.
+    pub(crate) fn pending_cpu_waiting_for_fence(&self, key: &CaptureKey) -> bool {
+        self.find_index(key).is_some_and(|index| {
+            self.targets[index]
+                .pending_cpu
+                .as_ref()
+                .is_some_and(PendingCpuReadback::waiting_for_fence)
+        })
+    }
+
     /// Whether the shared target is missing or its rendered scene/cursor
     /// epochs are stale relative to the compositor state.
     pub(crate) fn needs_render(&self, key: &CaptureKey, state: &State) -> bool {
@@ -686,6 +721,32 @@ impl CapturePipeline {
             if elapsed < READBACK_DELAY {
                 return Ok(CpuPixels::Pending(READBACK_DELAY - elapsed));
             }
+            if !pending.submitted {
+                if !pending.fence_ready() {
+                    return Ok(CpuPixels::Pending(Duration::from_millis(1)));
+                }
+                let pending = target.pending_cpu.take().expect("pending was present");
+                let Some(texture) = target.texture.as_mut() else {
+                    return Err("shared capture texture is missing".to_owned());
+                };
+                let mapping =
+                    crate::scene::submit_texture_readback(renderer, texture, target.size)?;
+                target.pending_cpu = Some(PendingCpuReadback {
+                    mapping: Some(mapping),
+                    seq: pending.seq,
+                    submitted_at: Instant::now(),
+                    fence: pending.fence,
+                    submitted: true,
+                });
+                let bytes = (target.size.w.max(0) as u64)
+                    * (target.size.h.max(0) as u64)
+                    * 4;
+                self.tick_stats.shared_readbacks += 1;
+                self.tick_stats.readback_bytes += bytes;
+                self.total_stats.shared_readbacks += 1;
+                self.total_stats.readback_bytes += bytes;
+                return Ok(CpuPixels::Pending(READBACK_DELAY));
+            }
             let pending = target.pending_cpu.take().expect("pending was present");
             let pixels = match pending.mapping {
                 Some(mapping) => crate::scene::collect_readback_pixels(renderer, mapping)?,
@@ -708,23 +769,41 @@ impl CapturePipeline {
             target.cpu = Some(cpu.clone());
             return Ok(CpuPixels::Ready(cpu));
         }
-        let Some(texture) = target.texture.as_mut() else {
+        if target.texture.is_none() {
             return Err("shared capture texture is missing".to_owned());
-        };
-        let mapping = crate::scene::submit_texture_readback(renderer, texture, target.size)?;
-        target.pending_cpu = Some(PendingCpuReadback {
-            mapping: Some(mapping),
-            seq: latest,
-            submitted_at: Instant::now(),
-        });
-        let bytes = (target.size.w.max(0) as u64)
-            * (target.size.h.max(0) as u64)
-            * 4;
-        self.tick_stats.shared_readbacks += 1;
-        self.tick_stats.readback_bytes += bytes;
-        self.total_stats.shared_readbacks += 1;
-        self.total_stats.readback_bytes += bytes;
-        Ok(CpuPixels::Pending(READBACK_DELAY))
+        }
+        let fence = target.pending_fence.take();
+        let submitted = fence.is_none();
+        let seq = latest;
+        let submitted_at = Instant::now();
+        if submitted {
+            let texture = target.texture.as_mut().expect("texture was checked");
+            let mapping = crate::scene::submit_texture_readback(renderer, texture, target.size)?;
+            target.pending_cpu = Some(PendingCpuReadback {
+                mapping: Some(mapping),
+                seq,
+                submitted_at,
+                fence: None,
+                submitted: true,
+            });
+            let bytes = (target.size.w.max(0) as u64)
+                * (target.size.h.max(0) as u64)
+                * 4;
+            self.tick_stats.shared_readbacks += 1;
+            self.tick_stats.readback_bytes += bytes;
+            self.total_stats.shared_readbacks += 1;
+            self.total_stats.readback_bytes += bytes;
+            Ok(CpuPixels::Pending(READBACK_DELAY))
+        } else {
+            target.pending_cpu = Some(PendingCpuReadback {
+                mapping: None,
+                seq,
+                submitted_at,
+                fence,
+                submitted: false,
+            });
+            Ok(CpuPixels::Pending(READBACK_DELAY))
+        }
     }
 
     /// Test-only helper to model a PBO readback whose mapping has not been
@@ -743,6 +822,8 @@ impl CapturePipeline {
             mapping: None,
             seq,
             submitted_at,
+            fence: None,
+            submitted: true,
         });
     }
 
@@ -751,6 +832,32 @@ impl CapturePipeline {
         self.find_index(key)
             .and_then(|index| self.targets[index].pending_cpu.as_ref())
             .map(|pending| pending.seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_unsubmitted_readback_for_test(
+        &mut self,
+        key: &CaptureKey,
+        seq: u64,
+        submitted_at: Instant,
+    ) {
+        let Some(index) = self.find_index(key) else {
+            return;
+        };
+        self.targets[index].pending_cpu = Some(PendingCpuReadback {
+            mapping: None,
+            seq,
+            submitted_at,
+            fence: None,
+            submitted: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readback_submitted_for_test(&self, key: &CaptureKey) -> Option<bool> {
+        self.find_index(key)
+            .and_then(|index| self.targets[index].pending_cpu.as_ref())
+            .map(|pending| pending.submitted)
     }
 
     /// Returns CPU pixels only if they are already cached for the latest
@@ -777,7 +884,11 @@ impl CapturePipeline {
             .iter()
             .filter_map(|target| target.pending_cpu.as_ref())
             .map(|pending| {
-                READBACK_DELAY.saturating_sub(now.saturating_duration_since(pending.submitted_at))
+                if pending.waiting_for_fence() {
+                    Duration::from_millis(1)
+                } else {
+                    READBACK_DELAY.saturating_sub(now.saturating_duration_since(pending.submitted_at))
+                }
             })
             .min();
         self.active_keys.clear();
@@ -1155,5 +1266,26 @@ mod tests {
         pipeline.finish_tick();
         assert_eq!(pipeline.damage_since(&old, first), DamageSince::Full);
         assert_eq!(pipeline.damage_since(&new, seq), DamageSince::Regions(vec![]));
+    }
+
+    #[test]
+    fn deferred_readback_keeps_waking_until_fence_reaches_cpu() {
+        let mut pipeline = CapturePipeline::default();
+        let shared = key("DP-1", false);
+        let first = pipeline.ensure_synthetic_dmabuf(&shared, 1, 0);
+        let submitted_at = Instant::now()
+            .checked_sub(READBACK_DELAY + Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        pipeline.seed_unsubmitted_readback_for_test(&shared, first, submitted_at);
+        assert_eq!(pipeline.readback_submitted_for_test(&shared), Some(false));
+        let tick = pipeline.finish_tick();
+        assert!(
+            tick.next_wake.is_some(),
+            "an unsubmitted fence readback must wake promptly without waiting for another event"
+        );
+        assert!(
+            tick.next_wake.unwrap_or_default() <= Duration::from_millis(1),
+            "fence wakeup must stay prompt"
+        );
     }
 }

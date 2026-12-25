@@ -16,8 +16,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,8 @@ pub const MIN_VIDEO_DIMENSION: u32 = 16;
 pub const IDLE_FRAME_RESEND: Duration = Duration::from_millis(100);
 /// Grace period for `ffmpeg` to finalize the MP4 after stdin closes.
 pub const FFMPEG_STOP_TIMEOUT: Duration = Duration::from_secs(4);
+/// Error returned when a recording start is cancelled before it becomes ready.
+pub const RECORDING_START_CANCELLED: &str = "Recording start was cancelled.";
 
 /// Audio source selection for a recording.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -849,11 +851,14 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn vaapi_encoder_available() -> bool {
-    if !Path::new("/dev/dri/renderD128").exists() {
-        return false;
-    }
-    command_output("ffmpeg", &["-hide_banner", "-encoders"])
-        .is_some_and(|listing| encoders_list_has(&listing, "h264_vaapi"))
+    static VAAPI_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
+        if !Path::new("/dev/dri/renderD128").exists() {
+            return false;
+        }
+        command_output("ffmpeg", &["-hide_banner", "-encoders"])
+            .is_some_and(|listing| encoders_list_has(&listing, "h264_vaapi"))
+    });
+    *VAAPI_AVAILABLE
 }
 
 /// Default Pulse/PipeWire monitor source for the current sink.
@@ -871,6 +876,35 @@ fn default_mic_source() -> Option<String> {
     let source = command_output("pactl", &["get-default-source"])?;
     let source = source.trim();
     (!source.is_empty()).then(|| source.to_string())
+}
+
+/// Result of the immutable ffmpeg capability probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FfmpegProbeCache {
+    pub vaapi_available: bool,
+}
+
+/// Returns the process-wide ffmpeg encoder capability probe, running it at
+/// most once. Callers on the UI thread should prewarm this on a background
+/// worker so the first recording start never blocks on `ffmpeg -encoders`.
+#[must_use]
+pub fn cached_ffmpeg_probe() -> FfmpegProbeCache {
+    FfmpegProbeCache {
+        vaapi_available: vaapi_encoder_available(),
+    }
+}
+
+/// Prewarms the immutable ffmpeg capability cache off the UI thread.
+pub fn prewarm_ffmpeg_probe_async() {
+    static PREWARMED: AtomicBool = AtomicBool::new(false);
+    if PREWARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("delima-ffmpeg-probe".to_string())
+        .spawn(|| {
+            let _ = vaapi_encoder_available();
+        });
 }
 
 /// Do not silently lose a requested track or record the system mix twice
@@ -1470,10 +1504,11 @@ fn unix_millis_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn start_native_recording(
+fn start_native_recording_with_cancel(
     options: &RecordingOptions,
     environment: &FfmpegEnvironment,
     output: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<RecordingHandle, String> {
     let (ready_tx, ready_rx) =
         std::sync::mpsc::sync_channel::<Result<crate::native_encoder::NativeRecordingInfo, String>>(1);
@@ -1496,51 +1531,78 @@ fn start_native_recording(
             )
         })
         .map_err(|error| format!("Could not start native recorder thread: {error}"))?;
-    match ready_rx.recv_timeout(Duration::from_secs(6)) {
-        Ok(Ok(_info)) => Ok(RecordingHandle {
-            output: output.to_path_buf(),
-            options: options.clone(),
-            started: Instant::now(),
-            started_unix_ms: unix_millis_now(),
-            stop,
-            wake,
-            worker: Some(worker),
-            backend: "native-dmabuf".to_string(),
-            encoder: crate::native_encoder::HARDWARE_ENCODER_NAME.to_string(),
-        }),
-        Ok(Err(error)) => {
-            let _ = worker.join();
-            Err(error)
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            stop.store(true, Ordering::SeqCst);
+            return Err(RECORDING_START_CANCELLED.to_string());
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = worker.join();
-            Err("The native recorder exited before startup completed.".to_string())
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             stop.store(true, Ordering::SeqCst);
             let _ = worker.join();
-            Err("Timed out waiting for the native recorder to start.".to_string())
+            return Err("Timed out waiting for the native recorder to start.".to_string());
+        }
+        match ready_rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(result) => return match result {
+                Ok(_info) => Ok(RecordingHandle {
+                    output: output.to_path_buf(),
+                    options: options.clone(),
+                    started: Instant::now(),
+                    started_unix_ms: unix_millis_now(),
+                    stop,
+                    wake,
+                    worker: Some(worker),
+                    backend: "native-dmabuf".to_string(),
+                    encoder: crate::native_encoder::HARDWARE_ENCODER_NAME.to_string(),
+                }),
+                Err(error) => {
+                    let _ = worker.join();
+                    Err(error)
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = worker.join();
+                return Err("The native recorder exited before startup completed.".to_string());
+            }
         }
     }
 }
 
 /// Starts a recording according to `options`.
 pub fn start_recording(options: RecordingOptions) -> Result<RecordingHandle, String> {
+    start_recording_with_cancel(options, None)
+}
+
+fn start_recording_with_cancel(
+    options: RecordingOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<RecordingHandle, String> {
     let options = options.normalized();
     let fps = options.fps;
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(RECORDING_START_CANCELLED.to_string());
+    }
     let environment = detect_ffmpeg_environment(&options);
     validate_audio(options.audio, &environment)?;
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(RECORDING_START_CANCELLED.to_string());
+    }
     let dir = recordings_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
     let output = dir.join(recording_filename_now());
     let selection = crate::recorder_transport::select_recording_backend(&options, &environment);
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(RECORDING_START_CANCELLED.to_string());
+    }
     let mut fallback_reason = selection.fallback_reason.clone();
     if matches!(
         selection.kind,
         crate::recorder_transport::CaptureBackendKind::NativeDmabuf
     ) {
-        match start_native_recording(&options, &environment, &output) {
+        match start_native_recording_with_cancel(&options, &environment, &output, cancel) {
             Ok(handle) => {
                 eprintln!(
                     "delima-recorder: backend={} encoder={}",
@@ -1555,7 +1617,13 @@ pub fn start_recording(options: RecordingOptions) -> Result<RecordingHandle, Str
             }
         }
     }
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(RECORDING_START_CANCELLED.to_string());
+    }
     let (stream, hello, (target_w, target_h)) = open_capture_stream(&options)?;
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(RECORDING_START_CANCELLED.to_string());
+    }
     let stream_fps = normalize_fps(if hello.fps > 0 { hello.fps } else { fps });
     let args = build_ffmpeg_args(
         target_w,
@@ -1790,6 +1858,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 pub struct RecorderSnapshot {
     pub recording: bool,
     pub stopping: bool,
+    pub starting: bool,
     pub elapsed_secs: u64,
     pub started_unix_ms: Option<u64>,
     pub output: Option<PathBuf>,
@@ -1810,11 +1879,19 @@ struct ActiveEntry {
     encoder: String,
 }
 
+struct StartingEntry {
+    token: u64,
+    cancel: Arc<AtomicBool>,
+}
+
 struct HostInner {
     active: Option<ActiveEntry>,
+    starting: Option<StartingEntry>,
     last: Option<PathBuf>,
     last_error: Option<String>,
 }
+
+static NEXT_START_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Shared recorder owner used by the shell and the control-socket listener.
 #[derive(Clone)]
@@ -1834,6 +1911,24 @@ impl RecorderHost {
         Self {
             inner: Arc::new(Mutex::new(HostInner {
                 active: None,
+                starting: None,
+                last,
+                last_error: None,
+            })),
+            state_path,
+        }
+    }
+
+    /// Creates a host with an explicit state path, for tests and embedders.
+    #[must_use]
+    pub fn with_state_path(state_path: PathBuf) -> Self {
+        let last = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| parse_state_file(&text).last);
+        Self {
+            inner: Arc::new(Mutex::new(HostInner {
+                active: None,
+                starting: None,
                 last,
                 last_error: None,
             })),
@@ -1866,31 +1961,182 @@ impl RecorderHost {
         self.write_state_locked(&inner);
     }
 
-    /// Starts recording; fails if a recording or stop is already in progress.
+    /// Starts recording; fails if a recording, start, or stop is already in
+    /// progress. Blocking callers should prefer [`Self::start_async`].
     pub fn start(&self, options: RecordingOptions) -> Result<PathBuf, String> {
+        let token = NEXT_START_TOKEN.fetch_add(1, Ordering::AcqRel);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.active.is_some() || inner.starting.is_some() {
+                return Err("A recording is already in progress.".to_string());
+            }
+            inner.starting = Some(StartingEntry {
+                token,
+                cancel: cancel.clone(),
+            });
+            self.write_state_locked(&inner);
+        }
+        let result = start_recording_with_cancel(options, Some(&cancel));
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.active.is_some() {
-            return Err("A recording is already in progress.".to_string());
+        let still_starting = inner
+            .starting
+            .as_ref()
+            .is_some_and(|starting| starting.token == token);
+        if !still_starting || cancel.load(Ordering::Acquire) {
+            drop(inner);
+            if let Ok(handle) = result {
+                let _ = handle.stop();
+            }
+            return Err(RECORDING_START_CANCELLED.to_string());
         }
-        let handle = start_recording(options)?;
-        let output = handle.output().to_path_buf();
-        let backend = handle.backend().to_string();
-        let encoder = handle.encoder().to_string();
-        let started_unix_ms = handle.started_unix_ms();
-        inner.last_error = None;
-        inner.active = Some(ActiveEntry {
-            output: output.clone(),
-            started: Instant::now(),
-            started_unix_ms,
-            backend,
-            encoder,
-            handle: Some(handle),
-        });
+        inner.starting = None;
+        match result {
+            Ok(handle) => {
+                let output = handle.output().to_path_buf();
+                let backend = handle.backend().to_string();
+                let encoder = handle.encoder().to_string();
+                let started_unix_ms = handle.started_unix_ms();
+                inner.last_error = None;
+                inner.active = Some(ActiveEntry {
+                    output: output.clone(),
+                    started: Instant::now(),
+                    started_unix_ms,
+                    backend,
+                    encoder,
+                    handle: Some(handle),
+                });
+                self.write_state_locked(&inner);
+                Ok(output)
+            }
+            Err(error) => {
+                inner.last_error = Some(error.clone());
+                self.write_state_locked(&inner);
+                Err(error)
+            }
+        }
+    }
+
+    /// Starts recording on a background thread. Returns immediately with the
+    /// start token; progress is observable through [`Self::snapshot`].
+    pub fn start_async<F>(
+        &self,
+        options: RecordingOptions,
+        on_result: F,
+    ) -> Result<u64, String>
+    where
+        F: FnOnce(Result<PathBuf, String>) + Send + 'static,
+    {
+        let token = NEXT_START_TOKEN.fetch_add(1, Ordering::AcqRel);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.active.is_some() || inner.starting.is_some() {
+                return Err("A recording is already in progress.".to_string());
+            }
+            inner.starting = Some(StartingEntry {
+                token,
+                cancel: cancel.clone(),
+            });
+            inner.last_error = None;
+            self.write_state_locked(&inner);
+        }
+        let host = self.clone();
+        let thread_cancel = cancel.clone();
+        let spawned = thread::Builder::new()
+            .name("delima-recorder-start".to_string())
+            .spawn(move || {
+                let result = start_recording_with_cancel(options, Some(&thread_cancel));
+                let final_result = host.finish_start(token, result);
+                on_result(final_result);
+            });
+        if let Err(error) = spawned {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.starting.as_ref().is_some_and(|starting| starting.token == token) {
+                inner.starting = None;
+                let message = format!("Could not start recorder thread: {error}");
+                inner.last_error = Some(message.clone());
+                self.write_state_locked(&inner);
+                return Err(message);
+            }
+            return Err(RECORDING_START_CANCELLED.to_string());
+        }
+        Ok(token)
+    }
+
+    fn finish_start(
+        &self,
+        token: u64,
+        result: Result<RecordingHandle, String>,
+    ) -> Result<PathBuf, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_starting = inner
+            .starting
+            .as_ref()
+            .is_some_and(|starting| starting.token == token);
+        if !still_starting {
+            drop(inner);
+            if let Ok(handle) = result {
+                let _ = handle.stop();
+            }
+            return Err(RECORDING_START_CANCELLED.to_string());
+        }
+        inner.starting = None;
+        match result {
+            Ok(handle) => {
+                let output = handle.output().to_path_buf();
+                let backend = handle.backend().to_string();
+                let encoder = handle.encoder().to_string();
+                let started_unix_ms = handle.started_unix_ms();
+                inner.last_error = None;
+                inner.active = Some(ActiveEntry {
+                    output: output.clone(),
+                    started: Instant::now(),
+                    started_unix_ms,
+                    backend,
+                    encoder,
+                    handle: Some(handle),
+                });
+                self.write_state_locked(&inner);
+                Ok(output)
+            }
+            Err(error) => {
+                inner.last_error = Some(error.clone());
+                self.write_state_locked(&inner);
+                Err(error)
+            }
+        }
+    }
+
+    /// Requests cancellation of an in-flight start. Returns `true` when a
+    /// start was pending and is now being cancelled.
+    pub fn cancel_start(&self) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(starting) = inner.starting.take() else {
+            return false;
+        };
+        starting.cancel.store(true, Ordering::Release);
+        inner.last_error = Some(RECORDING_START_CANCELLED.to_string());
         self.write_state_locked(&inner);
-        Ok(output)
+        true
     }
 
     /// The last saved recording path, if any.
@@ -1905,6 +2151,18 @@ impl RecorderHost {
 
     /// Requests a stop and returns once `ffmpeg` has finalized the file.
     pub fn stop(&self) -> Result<PathBuf, String> {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(starting) = inner.starting.take() {
+                starting.cancel.store(true, Ordering::Release);
+                inner.last_error = Some(RECORDING_START_CANCELLED.to_string());
+                self.write_state_locked(&inner);
+                return Err(RECORDING_START_CANCELLED.to_string());
+            }
+        }
         let handle = {
             let mut inner = self
                 .inner
@@ -1942,8 +2200,21 @@ impl RecorderHost {
 
     /// Stops on a background thread so the GTK main loop never blocks.
     ///
-    /// Returns `false` when there is no active handle to stop.
+    /// Returns `false` when there is no active handle or in-flight start to
+    /// stop.
     pub fn stop_async(&self) -> bool {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(starting) = inner.starting.take() {
+                starting.cancel.store(true, Ordering::Release);
+                inner.last_error = Some(RECORDING_START_CANCELLED.to_string());
+                self.write_state_locked(&inner);
+                return true;
+            }
+        }
         let handle = {
             let mut inner = self
                 .inner
@@ -1994,10 +2265,25 @@ impl Default for RecorderHost {
 }
 
 fn snapshot_locked(inner: &HostInner) -> RecorderSnapshot {
+    if inner.starting.is_some() {
+        return RecorderSnapshot {
+            recording: false,
+            stopping: false,
+            starting: true,
+            elapsed_secs: 0,
+            started_unix_ms: None,
+            output: None,
+            last: inner.last.clone(),
+            last_error: inner.last_error.clone(),
+            backend: None,
+            encoder: None,
+        };
+    }
     match &inner.active {
         Some(active) => RecorderSnapshot {
             recording: active.handle.is_some(),
             stopping: active.handle.is_none(),
+            starting: false,
             elapsed_secs: active.started.elapsed().as_secs(),
             started_unix_ms: Some(active.started_unix_ms),
             output: Some(active.output.clone()),
@@ -2009,6 +2295,7 @@ fn snapshot_locked(inner: &HostInner) -> RecorderSnapshot {
         None => RecorderSnapshot {
             recording: false,
             stopping: false,
+            starting: false,
             elapsed_secs: 0,
             started_unix_ms: None,
             output: None,
@@ -2039,6 +2326,8 @@ pub fn format_state_file(snapshot: &RecorderSnapshot) -> String {
         "recording"
     } else if snapshot.stopping {
         "stopping"
+    } else if snapshot.starting {
+        "starting"
     } else {
         "idle"
     };
@@ -2106,6 +2395,8 @@ pub fn format_status_response(snapshot: &RecorderSnapshot) -> String {
         "recording"
     } else if snapshot.stopping {
         "stopping"
+    } else if snapshot.starting {
+        "starting"
     } else {
         "idle"
     };
@@ -2148,6 +2439,7 @@ pub fn parse_status_response(response: &str) -> Result<RecorderSnapshot, String>
             "state" => match value {
                 "recording" => snapshot.recording = true,
                 "stopping" => snapshot.stopping = true,
+                "starting" => snapshot.starting = true,
                 _ => {}
             },
             "elapsed" => snapshot.elapsed_secs = value.parse().unwrap_or(0),
@@ -2290,6 +2582,10 @@ pub fn quick_recording_options() -> Result<RecordingOptions, String> {
     })
 }
 
+fn warn_recorder_ipc(message: &str) {
+    eprintln!("delima-recorder: {message}");
+}
+
 fn handle_recorder_command(host: &RecorderHost, line: &str) -> String {
     let line = line.trim();
     let (command, arguments) = match line.split_once(' ') {
@@ -2306,6 +2602,13 @@ fn handle_recorder_command(host: &RecorderHost, line: &str) -> String {
             Ok(path) => format!("OK {}\n", path.display()),
             Err(error) => format!("ERR {error}\n"),
         },
+        "CANCEL" => {
+            if host.cancel_start() {
+                format!("OK\n")
+            } else {
+                format!("ERR {}\n", "No recording start is pending.")
+            }
+        }
         "START" => match parse_start_command(arguments) {
             Ok(options) => match host.start(options) {
                 Ok(path) => format!("OK {}\n", path.display()),
@@ -2319,6 +2622,12 @@ fn handle_recorder_command(host: &RecorderHost, line: &str) -> String {
                 match host.stop() {
                     Ok(path) => format!("OK {}\n", path.display()),
                     Err(error) => format!("ERR {error}\n"),
+                }
+            } else if snapshot.starting {
+                if host.cancel_start() {
+                    format!("ERR {RECORDING_START_CANCELLED}\n")
+                } else {
+                    format!("ERR {}\n", "The recording is already stopping.")
                 }
             } else if snapshot.stopping {
                 format!("ERR {}\n", "The recording is already stopping.")
@@ -2460,13 +2769,23 @@ pub fn start_listener(host: RecorderHost) -> Result<RecorderListener, String> {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-                        let line = read_line_timeout(&mut stream, Duration::from_secs(2))
-                            .unwrap_or_default();
-                        let response = handle_recorder_command(&host, &line);
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        let host = host.clone();
+                        let spawned = thread::Builder::new()
+                            .name("delima-recorder-client".to_string())
+                            .spawn(move || {
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+                                let line = read_line_timeout(&mut stream, Duration::from_secs(2))
+                                    .unwrap_or_default();
+                                let response = handle_recorder_command(&host, &line);
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            });
+                        if let Err(error) = spawned {
+                            warn_recorder_ipc(&format!(
+                                "Could not spawn recorder client thread: {error}"
+                            ));
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -2928,6 +3247,7 @@ eDP-1 width=1280 height=720\n";
         let snapshot = RecorderSnapshot {
             recording: true,
             stopping: false,
+            starting: false,
             elapsed_secs: 12,
             started_unix_ms: Some(1_700_000_000_000),
             output: Some(PathBuf::from("/tmp/Recording_2026-12-16_09-05-07.mp4")),
@@ -3069,5 +3389,42 @@ eDP-1 width=1280 height=720\n";
             Some(sibling)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn starting_state_round_trips_through_state_and_status_protocols() {
+        let snapshot = RecorderSnapshot {
+            starting: true,
+            ..RecorderSnapshot::default()
+        };
+        assert!(format_state_file(&snapshot).contains("state=starting\n"));
+        let status = format_status_response(&snapshot);
+        assert!(status.contains("state=starting\n"));
+        let parsed = parse_status_response(&status).expect("starting status parses");
+        assert!(parsed.starting);
+        assert!(!parsed.recording);
+        assert!(!parsed.stopping);
+    }
+
+    #[test]
+    fn start_async_reports_starting_and_cancel_clears_it() {
+        let state_path = std::env::temp_dir().join(format!(
+            "delima-recorder-starting-test-{}-{}.state",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let host = RecorderHost::with_state_path(state_path.clone());
+        let token = host
+            .start_async(options_default(), |_| {})
+            .expect("start task");
+        assert!(token > 0);
+        assert!(host.snapshot().starting);
+        assert!(host.cancel_start(), "pending start can be cancelled");
+        assert!(!host.snapshot().starting);
+        assert!(!host.cancel_start(), "cancel is idempotent");
+        let _ = std::fs::remove_file(state_path);
     }
 }

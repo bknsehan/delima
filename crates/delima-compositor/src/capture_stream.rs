@@ -582,6 +582,27 @@ impl StreamClient {
         self.pending_frames.load(Ordering::Acquire) >= STREAM_QUEUE_DEPTH
     }
 
+    /// Reserves one bounded queue slot and offers `packet`. The reservation is
+    /// released by the writer thread after it writes the packet, or immediately
+    /// when the channel refuses it.
+    fn try_enqueue(&self, packet: Vec<u8>) -> EnqueueOutcome {
+        let reserved = self.pending_frames.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |pending| (pending < STREAM_QUEUE_DEPTH).then_some(pending + 1),
+        );
+        if reserved.is_err() {
+            return EnqueueOutcome::Dropped;
+        }
+        match try_enqueue(&self.sender, packet) {
+            EnqueueOutcome::Sent => EnqueueOutcome::Sent,
+            outcome => {
+                self.pending_frames.fetch_sub(1, Ordering::AcqRel);
+                outcome
+            }
+        }
+    }
+
     fn collection_delay(&self, now: Instant) -> Option<Duration> {
         let elapsed = now.saturating_duration_since(self.last_capture?);
         self.config.interval.min(CAPTURE_COLLECT_DELAY)
@@ -743,6 +764,11 @@ impl CaptureServer {
         !self.streams.is_empty()
     }
 
+    /// Whether accepted connections are still waiting for their request line.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Whether any active stream requested the cursor to be composited.
     ///
     /// Cursor-only motion can stay on the hardware `move_cursor` fast path
@@ -858,6 +884,7 @@ fn listener_readable(listener: &UnixListener) -> bool {
 
 fn write_reply(stream: &UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
     let mut writer = stream;
     writer.write_all(bytes)
 }
@@ -897,6 +924,9 @@ fn handle_request_line(
                             let result = writer.write_all(&packet);
                             writer_pending.fetch_sub(1, Ordering::AcqRel);
                             if result.is_err() {
+                                while receiver.try_recv().is_ok() {
+                                    writer_pending.fetch_sub(1, Ordering::AcqRel);
+                                }
                                 break;
                             }
                         }
@@ -960,10 +990,19 @@ pub(crate) fn tick(
         // must never see a locked desktop. Dropping the stream also drops its
         // pending queue and shared-reference.
         state.poll_capture_stream();
+        if state.capture_stream.has_pending() {
+            arm_wakeup(state, Duration::from_millis(1));
+        }
         state.capture_stream.drop_streams();
         return stats;
     }
     state.poll_capture_stream();
+    if state.capture_stream.has_pending() {
+        // A connection was accepted before its request bytes arrived. Keep
+        // waking the render loop until the line is complete; an idle KMS loop
+        // has no other source that would revisit the pending client.
+        arm_wakeup(state, Duration::from_millis(1));
+    }
     if !state.capture_stream.has_streams() {
         return stats;
     }
@@ -999,6 +1038,13 @@ pub(crate) fn tick(
         }
 
         let awaiting_readback = pipeline.has_pending_cpu(&key);
+        if pipeline.pending_cpu_waiting_for_fence(&key) {
+            next_wake = Some(next_wake.map_or(Duration::from_millis(1), |current| {
+                current.min(Duration::from_millis(1))
+            }));
+            keep.push(stream);
+            continue;
+        }
         if awaiting_readback
             && let Some(delay) = stream.collection_delay(now)
         {
@@ -1048,7 +1094,7 @@ pub(crate) fn tick(
                         continue;
                     }
                 };
-                match try_enqueue(&stream.sender, packet) {
+                match stream.try_enqueue(packet) {
                     EnqueueOutcome::Sent => {
                         stream.seq = stream.seq.wrapping_add(1);
                         stream.last_delivered_seq = pixels.seq;
@@ -1405,6 +1451,31 @@ mod tests {
         assert!(!server.listener_ready, "readiness is consumed by the tick");
 
         drop(client);
+        server.shutdown();
+    }
+
+    #[test]
+    fn accepted_connection_without_request_line_reports_pending_wakeup() {
+        let path = std::env::temp_dir().join(format!(
+            "delima-capture-pending-test-{}-{:?}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let monitors = vec![monitor("DP-1", true, 0, 0, 1920, 1080, 60_000, 1000)];
+        let mut server = CaptureServer::default();
+        server.bind(&path).expect("bind temp capture socket");
+        server.drive_accept_from_watch();
+        let _client = UnixStream::connect(&path).expect("connect without writing");
+        server.note_listener_readable();
+        server.poll_requests(&monitors, false);
+        assert_eq!(server.pending.len(), 1);
+        assert!(
+            server.has_pending(),
+            "an accepted client without a complete request must keep the render loop waking"
+        );
         server.shutdown();
     }
 

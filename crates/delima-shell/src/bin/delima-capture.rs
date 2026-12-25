@@ -17,6 +17,7 @@ use delima_shell::recorder::{
     RecorderSnapshot, RecordingOptions,
 };
 use delima_shell::screenshot::{self, CaptureChoice, CaptureOverlay, CapturedScreenshot};
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Align, Box as GtkBox, Button, DropDown, Label, Orientation, StringList, Window};
@@ -83,6 +84,12 @@ struct CaptureController {
     last_file: RefCell<Option<PathBuf>>,
     last_snapshot_last: RefCell<Option<PathBuf>>,
     was_recording: Cell<bool>,
+    starting: Cell<bool>,
+    cancel_requested: Cell<bool>,
+    start_generation: Cell<u64>,
+    remote_snapshot: RefCell<RecorderSnapshot>,
+    remote_poll_in_flight: Cell<bool>,
+    outputs_loading: Cell<bool>,
     region_overlay: RefCell<Option<RegionOverlayState>>,
 }
 
@@ -236,6 +243,12 @@ impl CaptureController {
             last_file: RefCell::new(None),
             last_snapshot_last: RefCell::new(None),
             was_recording: Cell::new(false),
+            starting: Cell::new(false),
+            cancel_requested: Cell::new(false),
+            start_generation: Cell::new(0),
+            remote_snapshot: RefCell::new(RecorderSnapshot::default()),
+            remote_poll_in_flight: Cell::new(false),
+            outputs_loading: Cell::new(false),
             region_overlay: RefCell::new(None),
         })
     }
@@ -347,10 +360,13 @@ impl CaptureController {
             let Some(this) = weak_tick.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            this.poll_remote_snapshot();
             this.refresh_status();
             glib::ControlFlow::Continue
         });
+        self.poll_remote_snapshot();
         self.refresh_status();
+        recorder::prewarm_ffmpeg_probe_async();
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -414,67 +430,84 @@ impl CaptureController {
         self.outputs.borrow().get(index).cloned()
     }
 
-    fn ensure_output(&self) -> Result<CaptureOutput, String> {
+    fn ensure_output(self: &Rc<Self>) -> Result<CaptureOutput, String> {
         if self.outputs.borrow().is_empty() {
             self.refresh_outputs();
+            return Err("Loading capture displays…".to_string());
         }
         self.selected_output().ok_or_else(|| {
             "No capture display found. Is the DELIMA compositor capture daemon running?".to_string()
         })
     }
 
-    fn refresh_outputs(&self) {
-        match recorder::list_outputs() {
-            Ok(outputs) => {
-                let names: Vec<String> = outputs
-                    .iter()
-                    .map(|output| {
-                        if output.width > 0 && output.height > 0 {
-                            format!("{} ({}x{})", output.name, output.width, output.height)
-                        } else {
-                            output.name.clone()
-                        }
-                    })
-                    .collect();
-                if names.is_empty() {
-                    *self.outputs.borrow_mut() = Vec::new();
-                    self.output_dropdown
-                        .set_model(Some(&StringList::new(&["No displays found"])));
-                    self.output_dropdown.set_selected(0);
-                    self.status_label
-                        .set_label("No displays reported by the capture daemon.");
-                    return;
-                }
-                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                let previous = self.selected_output().map(|output| output.name);
-                *self.outputs.borrow_mut() = outputs;
-                self.output_dropdown
-                    .set_model(Some(&StringList::new(&refs)));
-                let selected = previous
-                    .and_then(|name| {
-                        self.outputs
-                            .borrow()
-                            .iter()
-                            .position(|output| output.name == name)
-                    })
-                    .unwrap_or_else(|| {
-                        self.outputs
-                            .borrow()
-                            .iter()
-                            .position(|output| output.primary)
-                            .unwrap_or(0)
-                    });
-                self.output_dropdown
-                    .set_selected(u32::try_from(selected).unwrap_or(0));
-            }
-            Err(error) => {
-                *self.outputs.borrow_mut() = Vec::new();
-                self.output_dropdown
-                    .set_model(Some(&StringList::new(&["No displays found"])));
-                self.output_dropdown.set_selected(0);
-                self.status_label.set_label(&error);
-            }
+    fn refresh_outputs(self: &Rc<Self>) {
+        if self.outputs_loading.replace(true) {
+            return;
         }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(recorder::list_outputs).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.outputs_loading.set(false);
+            match result {
+                Ok(Ok(outputs)) => this.apply_outputs(outputs),
+                Ok(Err(error)) => this.apply_outputs_error(&error),
+                Err(_) => this.apply_outputs_error("The capture display query failed."),
+            }
+        });
+    }
+
+    fn apply_outputs(&self, outputs: Vec<CaptureOutput>) {
+        let names: Vec<String> = outputs
+            .iter()
+            .map(|output| {
+                if output.width > 0 && output.height > 0 {
+                    format!("{} ({}x{})", output.name, output.width, output.height)
+                } else {
+                    output.name.clone()
+                }
+            })
+            .collect();
+        if names.is_empty() {
+            *self.outputs.borrow_mut() = Vec::new();
+            self.output_dropdown
+                .set_model(Some(&StringList::new(&["No displays found"])));
+            self.output_dropdown.set_selected(0);
+            self.status_label
+                .set_label("No displays reported by the capture daemon.");
+            return;
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let previous = self.selected_output().map(|output| output.name);
+        *self.outputs.borrow_mut() = outputs;
+        self.output_dropdown
+            .set_model(Some(&StringList::new(&refs)));
+        let selected = previous
+            .and_then(|name| {
+                self.outputs
+                    .borrow()
+                    .iter()
+                    .position(|output| output.name == name)
+            })
+            .unwrap_or_else(|| {
+                self.outputs
+                    .borrow()
+                    .iter()
+                    .position(|output| output.primary)
+                    .unwrap_or(0)
+            });
+        self.output_dropdown
+            .set_selected(u32::try_from(selected).unwrap_or(0));
+    }
+
+    fn apply_outputs_error(&self, error: &str) {
+        *self.outputs.borrow_mut() = Vec::new();
+        self.output_dropdown
+            .set_model(Some(&StringList::new(&["No displays found"])));
+        self.output_dropdown.set_selected(0);
+        self.status_label.set_label(error);
     }
 
     fn current_recording_options(&self, output: &str) -> RecordingOptions {
@@ -490,21 +523,49 @@ impl CaptureController {
 
     fn poll_snapshot(&self) -> RecorderSnapshot {
         let local = self.local.snapshot();
-        if local.recording || local.stopping {
+        if local.recording || local.stopping || local.starting {
             return local;
         }
-        if recorder::recorder_service_reachable()
-            && let Ok(remote) = recorder::remote_status()
-        {
+        let remote = self.remote_snapshot.borrow().clone();
+        if remote.recording || remote.stopping || remote.starting {
             return remote;
         }
         local
+    }
+
+    fn poll_remote_snapshot(self: &Rc<Self>) {
+        if self.remote_poll_in_flight.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(|| {
+                if !recorder::recorder_service_reachable() {
+                    return None;
+                }
+                recorder::remote_status().ok()
+            })
+            .await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.remote_poll_in_flight.set(false);
+            match result {
+                Ok(Some(snapshot)) => *this.remote_snapshot.borrow_mut() = snapshot,
+                Ok(None) | Err(_) => *this.remote_snapshot.borrow_mut() = RecorderSnapshot::default(),
+            }
+            this.refresh_status();
+        });
     }
 
     fn handle_primary(self: &Rc<Self>) {
         let snapshot = self.poll_snapshot();
         if self.mode.get() == Mode::Screenshot {
             self.take_screenshot(self.region_target.get());
+            return;
+        }
+        if snapshot.starting || self.starting.get() {
+            self.cancel_start();
             return;
         }
         if snapshot.recording {
@@ -524,10 +585,34 @@ impl CaptureController {
         };
         let options = self.current_recording_options(&output.name);
         if self.region_target.get() {
-            match self.capture_frozen_frame(&output.name, options.include_cursor) {
-                Ok(capture) => self.show_region_overlay(capture, OverlayAction::Record(options)),
-                Err(error) => self.status_label.set_label(&error),
-            }
+            let weak = Rc::downgrade(self);
+            let output_name = output.name;
+            let include_cursor = options.include_cursor;
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || {
+                    recorder::capture_single_frame(&output_name, include_cursor)
+                })
+                .await;
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(frame)) => match CapturedScreenshot::from_rgba(
+                        frame.width,
+                        frame.height,
+                        frame.pixels,
+                    ) {
+                        Ok(capture) => {
+                            this.show_region_overlay(capture, OverlayAction::Record(options))
+                        }
+                        Err(error) => this.status_label.set_label(&error),
+                    },
+                    Ok(Err(error)) => this.status_label.set_label(&error),
+                    Err(_) => this
+                        .status_label
+                        .set_label("The region capture failed before it started."),
+                }
+            });
         } else {
             self.start_recording(options);
         }
@@ -535,30 +620,85 @@ impl CaptureController {
 
     fn start_recording(self: &Rc<Self>, options: RecordingOptions) {
         self.save_preferences();
+        if self.starting.get() {
+            self.cancel_start();
+            return;
+        }
         let snapshot = self.poll_snapshot();
-        if snapshot.recording || snapshot.stopping {
+        if snapshot.recording || snapshot.stopping || snapshot.starting {
             self.status_label
                 .set_label("A recording is already in progress.");
             return;
         }
-        let result = if recorder::recorder_service_reachable() {
-            recorder::remote_start(&options)
-        } else {
-            self.local.start(options)
-        };
-        match result {
-            Ok(path) => {
-                self.status_label
-                    .set_label(&format!("Recording started: {}", path.display()));
-                self.refresh_status();
+        self.starting.set(true);
+        self.cancel_requested.set(false);
+        let generation = self.start_generation.get().wrapping_add(1);
+        self.start_generation.set(generation);
+        self.status_label.set_label("Starting recording…");
+        self.update_primary_button();
+        let weak = Rc::downgrade(self);
+        let local = self.local.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                if recorder::recorder_service_reachable() {
+                    recorder::remote_start(&options)
+                } else {
+                    local.start(options)
+                }
+            })
+            .await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if this.start_generation.get() != generation {
+                return;
             }
-            Err(error) => self
-                .status_label
-                .set_label(&format!("Recording failed: {error}")),
-        }
+            this.starting.set(false);
+            if this.cancel_requested.replace(false) {
+                this.status_label.set_label("Recording start cancelled.");
+                this.refresh_status();
+                return;
+            }
+            match result {
+                Ok(Ok(path)) => {
+                    this.status_label
+                        .set_label(&format!("Recording started: {}", path.display()));
+                    this.refresh_status();
+                }
+                Ok(Err(error)) => {
+                    this.status_label
+                        .set_label(&format!("Recording failed: {error}"));
+                    this.refresh_status();
+                }
+                Err(_) => {
+                    this.status_label
+                        .set_label("Recording failed: the start task was interrupted.");
+                    this.refresh_status();
+                }
+            }
+        });
+    }
+
+    fn cancel_start(&self) {
+        self.cancel_requested.set(true);
+        self.status_label.set_label("Cancelling recording start…");
+        self.start_generation
+            .set(self.start_generation.get().wrapping_add(1));
+        self.starting.set(false);
+        self.local.cancel_start();
+        let _ = std::thread::Builder::new()
+            .name("delima-capture-cancel".to_string())
+            .spawn(|| {
+                let _ = recorder::send_recorder_command("CANCEL");
+            });
+        self.update_primary_button();
     }
 
     fn request_stop(&self) {
+        if self.starting.get() || self.cancel_requested.get() {
+            self.cancel_start();
+            return;
+        }
         let local = self.local.snapshot();
         if local.recording || local.stopping {
             if self.local.stop_async() {
@@ -567,36 +707,17 @@ impl CaptureController {
             }
             return;
         }
-        if recorder::recorder_service_reachable() {
-            let spawned = std::thread::Builder::new()
-                .name("delima-capture-stop".to_string())
-                .spawn(|| {
+        let spawned = std::thread::Builder::new()
+            .name("delima-capture-stop".to_string())
+            .spawn(|| {
+                if recorder::recorder_service_reachable() {
                     let _ = recorder::remote_stop();
-                });
-            if spawned.is_ok() {
-                self.status_label.set_label("Stopping recording…");
-                self.refresh_status();
-            } else {
-                match recorder::remote_stop() {
-                    Ok(path) => self
-                        .status_label
-                        .set_label(&format!("Saved: {}", path.display())),
-                    Err(error) => {
-                        self.status_label
-                            .set_label(&format!("Stop failed: {error}"));
-                    }
                 }
-            }
+            });
+        if spawned.is_ok() {
+            self.status_label.set_label("Stopping recording…");
+            self.refresh_status();
         }
-    }
-
-    fn capture_frozen_frame(
-        &self,
-        output: &str,
-        include_cursor: bool,
-    ) -> Result<CapturedScreenshot, String> {
-        let frame = recorder::capture_single_frame(output, include_cursor)?;
-        CapturedScreenshot::from_rgba(frame.width, frame.height, frame.pixels)
     }
 
     fn take_screenshot(self: &Rc<Self>, region: bool) {
@@ -608,18 +729,38 @@ impl CaptureController {
             }
         };
         let cursor = self.cursor_switch.is_active();
-        match self.capture_frozen_frame(&output.name, cursor) {
-            Ok(capture) => {
-                if region {
-                    self.show_region_overlay(capture, OverlayAction::Screenshot);
-                } else {
-                    self.finish_screenshot_capture(&capture, None);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                recorder::capture_single_frame(&output.name, cursor)
+            })
+            .await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(Ok(frame)) => {
+                    match CapturedScreenshot::from_rgba(frame.width, frame.height, frame.pixels) {
+                        Ok(capture) => {
+                            if region {
+                                this.show_region_overlay(capture, OverlayAction::Screenshot);
+                            } else {
+                                this.finish_screenshot_capture(&capture, None);
+                            }
+                        }
+                        Err(error) => this
+                            .status_label
+                            .set_label(&format!("Screenshot failed: {error}")),
+                    }
                 }
+                Ok(Err(error)) => this
+                    .status_label
+                    .set_label(&format!("Screenshot failed: {error}")),
+                Err(_) => this
+                    .status_label
+                    .set_label("Screenshot failed: the capture task was interrupted."),
             }
-            Err(error) => self
-                .status_label
-                .set_label(&format!("Screenshot failed: {error}")),
-        }
+        });
     }
 
     fn finish_screenshot_capture(
@@ -803,7 +944,13 @@ impl CaptureController {
     fn refresh_primary_button(&self, snapshot: &RecorderSnapshot) {
         match self.mode.get() {
             Mode::Record => {
-                if snapshot.recording {
+                if self.starting.get() || snapshot.starting {
+                    self.primary_button.set_label("Starting Recording…");
+                    self.primary_button.set_sensitive(true);
+                    self.primary_button
+                        .set_tooltip_text(Some("Click to cancel recording startup"));
+                    set_active_button(&self.primary_button, true);
+                } else if snapshot.recording {
                     self.primary_button.set_label(&format!(
                         "Stop Recording ● {}",
                         recorder::format_rec_elapsed(snapshot.elapsed_secs)
@@ -826,6 +973,8 @@ impl CaptureController {
                 } else {
                     self.primary_button.set_label("Start Recording");
                     self.primary_button.set_sensitive(true);
+                    self.primary_button
+                        .set_tooltip_text(Some("Start or stop recording (Super+Shift+R toggles)"));
                     set_active_button(&self.primary_button, true);
                 }
             }
