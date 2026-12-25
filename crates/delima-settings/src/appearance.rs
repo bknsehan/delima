@@ -208,11 +208,12 @@ fn window_shape_card(theme: &ThemeManager) -> TupaiCard {
     card
 }
 
-/// Smooth / Bouncy / Off, read live by `delima-compositor`.
+/// Smooth / Bouncy / Off, Reduce Motion, and Launch Placeholder toggles,
+/// read live by `delima-compositor`.
 fn window_animation_card(theme: &ThemeManager) -> TupaiCard {
     let card = card(
         "Window Animations",
-        Some("How windows open and close; the compositor picks this up live."),
+        Some("How windows open, close and launch; the compositor picks changes up live."),
     );
     let radios: Vec<(WindowAnimation, CheckButton)> = WindowAnimation::ALL
         .iter()
@@ -244,10 +245,74 @@ fn window_animation_card(theme: &ThemeManager) -> TupaiCard {
         Some("tupai-caption"),
     ));
 
+    let syncing = Rc::new(Cell::new(false));
+
+    let reduced_row = row(8);
+    reduced_row.set_halign(Align::Fill);
+    let reduced_title = label("Reduce Motion", None);
+    reduced_title.set_wrap(false);
+    reduced_title.set_hexpand(true);
+    reduced_row.append(&reduced_title);
+    let reduced_switch = TupaiSwitch::with_active(theme.reduced_motion());
+    reduced_row.append(reduced_switch.widget());
+    card.add(&reduced_row);
+    card.add(&label(
+        "Disable open/close and geometry transitions across the compositor.",
+        Some("tupai-caption"),
+    ));
+    {
+        let theme = theme.clone();
+        let syncing = syncing.clone();
+        reduced_switch.connect_toggled(move |active| {
+            if syncing.get() {
+                return;
+            }
+            theme.set_reduced_motion(active);
+        });
+    }
+
+    let placeholder_row = row(8);
+    placeholder_row.set_halign(Align::Fill);
+    let placeholder_title = label("Window Launch Placeholders", None);
+    placeholder_title.set_wrap(false);
+    placeholder_title.set_hexpand(true);
+    placeholder_row.append(&placeholder_title);
+    let placeholder_switch = TupaiSwitch::with_active(theme.launch_placeholder());
+    placeholder_row.append(placeholder_switch.widget());
+    card.add(&placeholder_row);
+    card.add(&label(
+        "Show a placeholder card while an application is starting up.",
+        Some("tupai-caption"),
+    ));
+    {
+        let theme = theme.clone();
+        let syncing = syncing.clone();
+        placeholder_switch.connect_toggled(move |active| {
+            if syncing.get() {
+                return;
+            }
+            theme.set_launch_placeholder(active);
+        });
+    }
+
+    let reduced_widget = reduced_switch.widget().clone();
+    let placeholder_widget = placeholder_switch.widget().clone();
     let watched = theme.clone();
     theme.connect_appearance_changed(move || {
         for (style, radio) in &radios {
             radio.set_active(watched.window_animation() == *style);
+        }
+        let reduced = watched.reduced_motion();
+        if reduced_widget.is_active() != reduced {
+            syncing.set(true);
+            reduced_widget.set_active(reduced);
+            syncing.set(false);
+        }
+        let placeholder = watched.launch_placeholder();
+        if placeholder_widget.is_active() != placeholder {
+            syncing.set(true);
+            placeholder_widget.set_active(placeholder);
+            syncing.set(false);
         }
     });
     card
@@ -359,9 +424,8 @@ const UI_FONT_PRESETS: [&str; 5] = [
 ];
 
 /// Freedesktop icon theme candidates, in preference order.
-const ICON_THEME_CANDIDATES: [&str; 5] = [
+const ICON_THEME_CANDIDATES: [&str; 4] = [
     DEFAULT_ICON_THEME,
-    "delima-icons",
     "Papirus",
     "Adwaita",
     "hicolor",
@@ -2165,7 +2229,7 @@ mod tests {
         tupai::save_appearance(
             &isolated.path,
             tupai::Appearance {
-                icon_theme: "delima-icons".to_string(),
+                icon_theme: "Papirus".to_string(),
                 ..tupai::Appearance::default()
             },
         )
@@ -2174,7 +2238,7 @@ mod tests {
             eprintln!("no display; skipping the icon theme card test");
             return;
         };
-        assert_eq!(theme.icon_theme(), "delima-icons");
+        assert_eq!(theme.icon_theme(), "Papirus");
         let card = icon_theme_card(&theme);
         let dropdowns = dropdowns_in(&card);
         assert_eq!(dropdowns.len(), 1, "the card has one theme selector");
@@ -2185,11 +2249,11 @@ mod tests {
                 .is_some_and(|label| label.contains("Tupaicons") && label.contains("default")),
             "Tupaicons must lead the list: {labels:?}"
         );
-        let delima_index = labels
+        let alt_index = labels
             .iter()
-            .position(|label| label == "delima-icons")
+            .position(|label| label == "Papirus")
             .expect("the custom active theme is listed");
-        assert_eq!(dropdowns[0].selected(), delima_index as u32);
+        assert_eq!(dropdowns[0].selected(), alt_index as u32);
 
         // Selecting the default writes through and persists.
         dropdowns[0].set_selected(0);
@@ -2200,10 +2264,10 @@ mod tests {
         );
 
         // An external change moves the selector back.
-        theme.set_icon_theme("delima-icons");
-        assert_eq!(dropdowns[0].selected(), delima_index as u32);
+        theme.set_icon_theme("Papirus");
+        assert_eq!(dropdowns[0].selected(), alt_index as u32);
         let hint = first_caption(&card).expect("the card has a status hint");
-        assert!(hint.text().contains("delima-icons"), "{}", hint.text());
+        assert!(hint.text().contains("Papirus"), "{}", hint.text());
     }
 
     #[gtk::test]

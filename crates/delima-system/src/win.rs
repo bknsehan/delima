@@ -19,7 +19,7 @@ pub const PREFIXES_DIR: &str = "prefixes";
 /// Settings file inside the application data directory.
 pub const CONFIG_FILE: &str = "config.conf";
 
-/// Steam compatibility-tools directories searched for Proton builds under
+/// Steam and third-party launcher directories searched for Proton builds under
 /// `$HOME`, followed by the system-wide Steam directory.
 #[must_use]
 pub fn default_proton_roots(home: Option<&Path>) -> Vec<PathBuf> {
@@ -27,6 +27,10 @@ pub fn default_proton_roots(home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(home) = home {
         roots.push(home.join(".steam/root/compatibilitytools.d"));
         roots.push(home.join(".local/share/Steam/compatibilitytools.d"));
+        roots.push(home.join(".local/share/delima-win/runners"));
+        roots.push(home.join(".var/app/io.github.frostlinuxdev.Nadare/data/nadare/runners"));
+        roots.push(home.join(".local/share/lutris/runners/proton"));
+        roots.push(home.join(".config/heroic/tools/proton"));
     }
     roots.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
     roots
@@ -65,6 +69,8 @@ pub struct WinProbe {
     pub winetricks: Option<PathBuf>,
     /// `protontricks` binary resolved on `PATH`.
     pub protontricks: Option<PathBuf>,
+    /// `umu-run` launcher resolved on `PATH` (Steam Linux Runtime container for Proton).
+    pub umu_run: Option<PathBuf>,
     /// Proton builds found in the searched compatibility-tools roots.
     pub proton_builds: Vec<ProtonBuild>,
 }
@@ -128,6 +134,7 @@ pub fn probe_with(path: Option<&OsStr>, proton_roots: &[PathBuf]) -> WinProbe {
         wine64: find_on_path("wine64", path),
         winetricks: find_on_path("winetricks", path),
         protontricks: find_on_path("protontricks", path),
+        umu_run: find_on_path("umu-run", path),
         proton_builds,
     }
 }
@@ -469,6 +476,10 @@ mod tests {
             [
                 home.join(".steam/root/compatibilitytools.d"),
                 home.join(".local/share/Steam/compatibilitytools.d"),
+                home.join(".local/share/delima-win/runners"),
+                home.join(".var/app/io.github.frostlinuxdev.Nadare/data/nadare/runners"),
+                home.join(".local/share/lutris/runners/proton"),
+                home.join(".config/heroic/tools/proton"),
                 PathBuf::from("/usr/share/steam/compatibilitytools.d"),
             ]
         );

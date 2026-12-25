@@ -272,6 +272,7 @@ mod tests {
             wine64: Some(PathBuf::from("/usr/bin/wine64")),
             winetricks: None,
             protontricks: None,
+            umu_run: None,
             proton_builds: vec![
                 ProtonBuild {
                     name: "GE-Proton".to_string(),

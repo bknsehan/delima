@@ -2188,6 +2188,9 @@ flowbox.desktop-icons > flowboxchild:selected {
   background: alpha(@accent_bg_color, 0.68);
 }
 flowbox.desktop-icons image { -gtk-icon-shadow: 0 1px 4px rgba(0,0,0,0.7); }
+.desktop-marquee {
+  color: @cr_accent;
+}
 flowbox.desktop-icons label {
   color: white;
   background: rgba(12,16,24,0.62);

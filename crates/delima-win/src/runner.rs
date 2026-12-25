@@ -1032,11 +1032,37 @@ fn env_assignment(key: &str, value: impl AsRef<OsStr>) -> OsString {
     out
 }
 
+fn has_env_key(vars: &[(String, String)], key: &str) -> bool {
+    vars.iter().any(|(existing, _)| existing == key)
+}
+
+/// Resolves `STEAM_COMPAT_CLIENT_INSTALL_PATH` for Proton launches.
+///
+/// Prefers an existing Steam installation (`~/.steam/steam` or
+/// `~/.local/share/Steam`) and falls back to a dedicated `proton-client`
+/// directory under `paths.root` so Proton never fails when Steam is absent.
+#[must_use]
+pub fn resolve_steam_client_path(paths: &WinPaths, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
+        let dot_steam = home.join(".steam/steam");
+        if dot_steam.is_dir() {
+            return dot_steam;
+        }
+        let local_steam = home.join(".local/share/Steam");
+        if local_steam.is_dir() {
+            return local_steam;
+        }
+    }
+    paths.root.join("proton-client")
+}
+
 /// Builds the `env ...` command that launches `profile`.
 ///
 /// Wine runs `.exe` directly and routes `.msi` through `msiexec /i`. Proton
-/// runs through `proton run` with `STEAM_COMPAT_DATA_PATH` pointed at the
-/// isolated prefix directory.
+/// runs through `umu-run` (Steam Linux Runtime container) when installed, or
+/// directly through `<proton> waitforexitandrun` with `STEAM_COMPAT_DATA_PATH`,
+/// `STEAM_COMPAT_CLIENT_INSTALL_PATH`, and `STEAM_COMPAT_APP_ID=0` /
+/// `SteamAppId=0` so game launchers and ProtonFixes initialize properly.
 pub fn build_launch_command(
     profile: &LaunchProfile,
     probe: &WinProbe,
@@ -1076,26 +1102,56 @@ pub fn build_launch_command(
             args.push(profile.app_path.clone().into_os_string());
         }
         RunnerKind::Proton { launcher, .. } => {
+            let client_path = resolve_steam_client_path(paths, home);
             args.push(env_assignment("STEAM_COMPAT_DATA_PATH", &prefix));
-            if let Some(home) = home {
-                args.push(env_assignment(
-                    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-                    home.join(".steam/steam"),
-                ));
+            args.push(env_assignment(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                &client_path,
+            ));
+            if !has_env_key(&profile.custom_env, "PROTON_VERB") {
+                args.push(OsString::from("PROTON_VERB=waitforexitandrun"));
             }
-            for (key, value) in profile.toggles.env_vars() {
-                args.push(OsString::from(format!("{key}={value}")));
+            if let Some(umu_run) = probe.umu_run.as_ref() {
+                args.push(env_assignment("WINEPREFIX", prefix.join("pfx")));
+                if let Some(proton_dir) = launcher.parent() {
+                    args.push(env_assignment("PROTONPATH", proton_dir));
+                }
+                if !has_env_key(&profile.custom_env, "GAMEID") {
+                    args.push(OsString::from("GAMEID=umu-default"));
+                }
+                for (key, value) in profile.toggles.env_vars() {
+                    args.push(OsString::from(format!("{key}={value}")));
+                }
+                for (key, value) in &profile.custom_env {
+                    args.push(OsString::from(format!("{key}={value}")));
+                }
+                args.push(umu_run.clone().into_os_string());
+                if is_msi_path(&profile.app_path) {
+                    args.push(OsString::from("msiexec"));
+                    args.push(OsString::from("/i"));
+                }
+                args.push(profile.app_path.clone().into_os_string());
+            } else {
+                if !has_env_key(&profile.custom_env, "STEAM_COMPAT_APP_ID") {
+                    args.push(OsString::from("STEAM_COMPAT_APP_ID=0"));
+                }
+                if !has_env_key(&profile.custom_env, "SteamAppId") {
+                    args.push(OsString::from("SteamAppId=0"));
+                }
+                for (key, value) in profile.toggles.env_vars() {
+                    args.push(OsString::from(format!("{key}={value}")));
+                }
+                for (key, value) in &profile.custom_env {
+                    args.push(OsString::from(format!("{key}={value}")));
+                }
+                args.push(launcher.into_os_string());
+                args.push(OsString::from("waitforexitandrun"));
+                if is_msi_path(&profile.app_path) {
+                    args.push(OsString::from("msiexec"));
+                    args.push(OsString::from("/i"));
+                }
+                args.push(profile.app_path.clone().into_os_string());
             }
-            for (key, value) in &profile.custom_env {
-                args.push(OsString::from(format!("{key}={value}")));
-            }
-            args.push(launcher.into_os_string());
-            args.push(OsString::from("run"));
-            if is_msi_path(&profile.app_path) {
-                args.push(OsString::from("msiexec"));
-                args.push(OsString::from("/i"));
-            }
-            args.push(profile.app_path.clone().into_os_string());
         }
     }
     for argument in &profile.args {
@@ -1164,6 +1220,10 @@ pub fn spawn_profile_detached(
     home: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let command = build_launch_command(profile, probe, paths, home)?;
+    if let Some(prefix) = win::prefix_dir(paths, &profile.prefix) {
+        let _ = fs::create_dir_all(&prefix);
+    }
+    let _ = fs::create_dir_all(resolve_steam_client_path(paths, home));
     let log_path = launch_log_path(paths, profile);
     let _ = fs::create_dir_all(logs_dir(paths));
     let mut process = std::process::Command::new(&command.program);
@@ -1205,6 +1265,10 @@ where
     if mocked || mock() {
         return Ok(LaunchOutcome::Mocked { command: label });
     }
+    if let Some(prefix) = win::prefix_dir(paths, &profile.prefix) {
+        let _ = fs::create_dir_all(&prefix);
+    }
+    let _ = fs::create_dir_all(resolve_steam_client_path(paths, home));
     let log_path = launch_log_path(paths, profile);
     let _ = fs::create_dir_all(logs_dir(paths));
     let launcher = gtk::gio::SubprocessLauncher::new(gtk::gio::SubprocessFlags::STDERR_MERGE);
@@ -1416,6 +1480,7 @@ mod tests {
             wine64: Some(PathBuf::from("/usr/bin/wine64")),
             winetricks: Some(PathBuf::from("/usr/bin/winetricks")),
             protontricks: None,
+            umu_run: None,
             proton_builds: vec![ProtonBuild {
                 name: "GE-Proton9-20".to_string(),
                 path: PathBuf::from("/opt/proton/GE-Proton9-20"),
@@ -1520,10 +1585,27 @@ mod tests {
             "STEAM_COMPAT_DATA_PATH={}",
             paths.prefixes.join("steamified").display()
         )));
-        assert!(proton_display.contains("STEAM_COMPAT_CLIENT_INSTALL_PATH=/home/tester/.steam/steam"));
+        assert!(proton_display.contains(&format!(
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH={}",
+            paths.root.join("proton-client").display()
+        )));
+        assert!(proton_display.contains("STEAM_COMPAT_APP_ID=0"));
+        assert!(proton_display.contains("SteamAppId=0"));
+        assert!(proton_display.contains("PROTON_VERB=waitforexitandrun"));
         assert!(proton_display.contains("PROTON_ENABLE_NVAPI=1"));
-        assert!(proton_display.contains("/opt/proton/GE-Proton9-20/Proton run"));
+        assert!(proton_display.contains("/opt/proton/GE-Proton9-20/Proton waitforexitandrun"));
         assert!(proton_display.contains(&app.to_string_lossy().to_string()));
+
+        // When umu-run is installed, Proton launches route through the Steam Linux Runtime container.
+        let mut umu_probe = probe_with_wine_and_proton();
+        umu_probe.umu_run = Some(PathBuf::from("/usr/bin/umu-run"));
+        let umu_command =
+            build_launch_command(&proton_profile, &umu_probe, &paths, Some(home)).unwrap();
+        let umu_display = umu_command.display();
+        assert!(umu_display.contains("PROTONPATH=/opt/proton/GE-Proton9-20"));
+        assert!(umu_display.contains("GAMEID=umu-default"));
+        assert!(umu_display.contains("/usr/bin/umu-run"));
+        assert!(umu_display.contains(&app.to_string_lossy().to_string()));
 
         let missing_runner = LaunchProfile::new(&app, "wine", "play");
         let mut missing_probe = probe_with_wine_and_proton();

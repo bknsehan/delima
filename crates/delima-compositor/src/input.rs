@@ -1097,12 +1097,16 @@ pub fn pointer_button_event(
             consumed = state.handle_ssd_press(location, button);
             if !consumed {
                 handle_pointer_press_with_time(state, location, time);
-                let alt = allow_alt_grab
-                    && !state.focused_x11_game()
+                let alt_held = !state.focused_x11_game()
                     && state
                         .seat()
                         .get_keyboard()
                         .is_some_and(|keyboard| keyboard.modifier_state().alt);
+                if alt_held && button == BTN_MIDDLE && !state.grab_active() {
+                    state.snap_workspace_to_nearest();
+                    return true;
+                }
+                let alt = allow_alt_grab && alt_held;
                 if alt && !state.grab_active() {
                     state.set_pressed_button(button, true);
                     start_alt_grab(state, location, button);
@@ -1309,8 +1313,30 @@ pub fn dispatch_pointer_axis(
         .seat()
         .get_keyboard()
         .map(|keyboard| keyboard.modifier_state());
-    let super_or_alt = modifiers.is_some_and(|m| (m.alt && !state.focused_x11_game()) || m.logo);
+    let alt_held = modifiers.is_some_and(|m| m.alt && !state.focused_x11_game());
+    let super_or_alt = alt_held || modifiers.is_some_and(|m| m.logo);
     let ctrl = modifiers.is_some_and(|m| m.ctrl);
+
+    // Scrolling while dragging a window carries it across workspaces:
+    // plain scroll free-pans the strip; Alt+scroll snaps directly to the next
+    // workspace with focus.
+    if state.move_grab_window().is_some() {
+        let primary = if horizontal.abs() > vertical.abs() {
+            horizontal
+        } else {
+            vertical
+        };
+        if primary != 0.0 {
+            if alt_held || ctrl {
+                if let Some(step) = state.take_workspace_scroll_step(primary, discrete) {
+                    state.step_workspace(step);
+                }
+            } else {
+                state.pan_workspace(primary * WHEEL_PAN_STEP);
+            }
+        }
+        return;
+    }
 
     if super_or_alt || over_desktop {
         if modifiers.is_some_and(|m| m.logo) {

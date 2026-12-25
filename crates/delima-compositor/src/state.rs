@@ -1112,6 +1112,9 @@ pub struct State {
     layer_work_area_inputs: Option<LayerWorkAreaInputs>,
     /// Window currently owned by an interactive move grab, if any.
     move_grab_window: Option<usize>,
+    /// Screen-space X coordinate of the grabbed window so camera moves keep it
+    /// pinned under the pointer while carrying across workspaces.
+    move_grab_screen_x: Option<f64>,
     /// Window whose titlebar drag is previewing a maximize at the work area's
     /// top edge. Drawn by the scene; cleared on release or when the drag moves
     /// away from the edge.
@@ -1675,6 +1678,7 @@ impl State {
             layer_layout_states: HashMap::new(),
             layer_work_area_inputs: None,
             move_grab_window: None,
+            move_grab_screen_x: None,
             drag_maximize_preview: None,
             #[cfg(test)]
             layer_arrange_count: 0,
@@ -4753,6 +4757,9 @@ impl State {
     /// Launch placeholder cards to draw at `now`, in creation order.
     #[must_use]
     pub fn launch_placeholder_views(&self, now: Instant) -> Vec<LaunchPlaceholderView> {
+        if !self.appearance().launch_placeholder {
+            return Vec::new();
+        }
         let style = self.window_animation();
         let motion = style.animates() && !self.appearance().reduced_motion;
         let mut out = Vec::new();
@@ -4812,6 +4819,9 @@ impl State {
     /// Tokens whose rasterized cards should stay cached, for scene pruning.
     #[must_use]
     pub fn launch_placeholder_tokens(&self, now: Instant) -> Vec<u64> {
+        if !self.appearance().launch_placeholder {
+            return Vec::new();
+        }
         self.launches
             .iter()
             .filter_map(|entry| match entry.phase {
@@ -9282,16 +9292,19 @@ impl State {
         if let Some(closing) = self.closing.iter_mut().find(|closing| closing.id == id) {
             closing.animation = Some(animation);
             if closing.snapshot.is_none() {
-                closing.fallback = cached.map(|(buffer, _)| ClosingSnapshot {
+                // Promote the cached frame immediately so frame 0 after unmap
+                // never drops out for a single frame (eliminating close flicker).
+                // If `capture_closing_snapshots` succeeds with a fresher live
+                // frame, `finish_close_capture` upgrades `closing.snapshot`.
+                closing.snapshot = cached.map(|(buffer, _)| ClosingSnapshot {
                     buffer,
                     outer: closing.outer,
                 });
             }
         } else if let Some(outer) = outer {
-            // A client that closed itself: nothing was armed, so the entry is
-            // created here and the render loop captures it on the next frame.
-            // The cached frame rides along as the fallback for the case where
-            // the surface tree is already empty by then.
+            // A client that closed itself: install the cached frame immediately
+            // so there is no blank frame between unmap and snapshot capture.
+            let initial_snapshot = cached.map(|(buffer, _)| ClosingSnapshot { buffer, outer });
             self.closing.push(ClosingWindow {
                 id,
                 outer,
@@ -9301,8 +9314,8 @@ impl State {
                     0
                 },
                 pending: Some(entry.window.clone()),
-                snapshot: None,
-                fallback: cached.map(|(buffer, _)| ClosingSnapshot { buffer, outer }),
+                snapshot: initial_snapshot,
+                fallback: None,
                 animation: Some(animation),
                 armed_at: std::time::Instant::now(),
             });
@@ -10871,7 +10884,11 @@ impl State {
         self.sync_space_to_camera();
         self.broadcast_camera_pos();
         if changed {
-            self.focused = self.active_window_ids().last().copied();
+            if let Some(grab_id) = self.move_grab_window {
+                self.focused = Some(grab_id);
+            } else {
+                self.focused = self.active_window_ids().last().copied();
+            }
             self.apply_focus();
             self.mark_ipc_dirty();
         }
@@ -11133,6 +11150,17 @@ impl State {
     #[must_use]
     pub fn is_camera_animating(&self) -> bool {
         self.camera.is_animating()
+    }
+
+    /// Snaps the workspace camera to the nearest workspace center (same action
+    /// as middle-clicking the panel workspace indicator).
+    pub fn snap_workspace_to_nearest(&mut self) {
+        let nearest = crate::workspaces::nearest_workspace(
+            self.camera.camera_x(),
+            self.workspaces.count(),
+            self.output_width(),
+        );
+        self.switch_workspace(nearest);
     }
 
     /// Accumulates smooth scroll deltas for discrete workspace stepping.
@@ -11407,6 +11435,21 @@ impl State {
         let camera_x = self.camera.camera_x();
         let out_w = self.output_width();
         let strip_w = self.strip_width();
+        // If the user is actively dragging a window while the camera moves
+        // (Super+1..9 or drag+scroll), carry that window along with the camera
+        // so it stays pinned under the pointer and lands on the new workspace.
+        if let (Some(grab_id), Some(screen_x)) = (self.move_grab_window, self.move_grab_screen_x)
+            && let Some(entry) = self.windows.get_mut(&grab_id)
+            && !entry.fullscreen
+            && !entry.minimized
+        {
+            entry.world_x = crate::workspaces::normalize_x(camera_x + screen_x, strip_w);
+            let target_ws = crate::workspaces::nearest_workspace(camera_x, count, out_w);
+            if self.workspaces.workspace_of(grab_id as u64) != Some(target_ws) {
+                self.workspaces.assign(grab_id as u64, target_ws);
+                self.mark_ipc_dirty();
+            }
+        }
         let mut desired: Vec<(Window, Point<i32, Logical>)> = Vec::new();
         for &id in &self.z_order {
             let Some(entry) = self.windows.get(&id) else {
@@ -11532,6 +11575,7 @@ impl State {
         };
         if self.move_grab_window == Some(id) {
             self.move_grab_window = None;
+            self.move_grab_screen_x = None;
         }
         if self.drag_maximize_preview == Some(id) {
             self.drag_maximize_preview = None;
@@ -11655,14 +11699,27 @@ impl State {
         if dropped_transition {
             self.needs_redraw = true;
         }
+        let screen_x = self
+            .windows
+            .get(&id)
+            .and_then(|entry| self.space.element_location(&entry.window))
+            .map(|loc| f64::from(loc.x));
         self.move_grab_window = Some(id);
+        self.move_grab_screen_x = screen_x;
     }
 
     /// Clears move-grab ownership when a `MoveGrab` ends.
     pub(crate) fn end_move_grab_window(&mut self, id: usize) {
         if self.move_grab_window == Some(id) {
             self.move_grab_window = None;
+            self.move_grab_screen_x = None;
         }
+    }
+
+    /// Returns the window id currently owned by an interactive move grab, if any.
+    #[must_use]
+    pub(crate) fn move_grab_window(&self) -> Option<usize> {
+        self.move_grab_window
     }
 
     /// Whether an interactive move grab currently owns `id`.
@@ -11806,6 +11863,9 @@ impl State {
     /// Smithay holds the pointer mutex and calling `grab_active()` would
     /// re-entrantly deadlock.
     pub(crate) fn move_window_during_grab(&mut self, id: usize, location: Point<i32, Logical>) {
+        if self.move_grab_window == Some(id) {
+            self.move_grab_screen_x = Some(f64::from(location.x));
+        }
         self.move_window_inner(id, location, true);
     }
 
@@ -14576,6 +14636,41 @@ impl State {
         }
     }
 
+    /// Clamps a logical pointer location to the bounding box of all mapped
+    /// outputs (falling back to the primary output size), keeping gamepad
+    /// control-mode pointers inside the visible screen.
+    pub(crate) fn clamp_pointer_to_outputs(
+        &self,
+        location: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let mut bounds: Option<(f64, f64, f64, f64)> = None;
+        for output in self.space.outputs() {
+            if let Some(geo) = self.space.output_geometry(output)
+                && geo.size.w > 0
+                && geo.size.h > 0
+            {
+                let min_x = f64::from(geo.loc.x);
+                let min_y = f64::from(geo.loc.y);
+                let max_x = f64::from(geo.loc.x + geo.size.w - 1);
+                let max_y = f64::from(geo.loc.y + geo.size.h - 1);
+                bounds = Some(match bounds {
+                    Some((ax0, ay0, ax1, ay1)) => {
+                        (ax0.min(min_x), ay0.min(min_y), ax1.max(max_x), ay1.max(max_y))
+                    }
+                    None => (min_x, min_y, max_x, max_y),
+                });
+            }
+        }
+        let (min_x, min_y, max_x, max_y) = bounds.unwrap_or_else(|| {
+            let (w, h) = self.output_size();
+            (0.0, 0.0, f64::from((w - 1).max(0)), f64::from((h - 1).max(0)))
+        });
+        Point::from((
+            location.x.clamp(min_x, max_x),
+            location.y.clamp(min_y, max_y),
+        ))
+    }
+
     /// Applies one gamepad decision step to the compositor.
     ///
     /// Fractional motion accumulates in `gamepad_pointer_remainder`, so two
@@ -14600,8 +14695,17 @@ impl State {
             if whole_x.is_finite() && whole_y.is_finite() {
                 self.gamepad_pointer_remainder = (total_x - whole_x, total_y - whole_y);
                 if whole_x != 0.0 || whole_y != 0.0 {
-                    let location = self.pointer_location() + Point::from((whole_x, whole_y));
-                    crate::input::pointer_motion_with_relative(self, location, None);
+                    let raw = self.pointer_location() + Point::from((whole_x, whole_y));
+                    let clamped = self.clamp_pointer_to_outputs(raw);
+                    if (clamped.x - raw.x).abs() > f64::EPSILON {
+                        self.gamepad_pointer_remainder.0 = 0.0;
+                    }
+                    if (clamped.y - raw.y).abs() > f64::EPSILON {
+                        self.gamepad_pointer_remainder.1 = 0.0;
+                    }
+                    if clamped != self.pointer_location() {
+                        crate::input::pointer_motion_with_relative(self, clamped, None);
+                    }
                 }
             }
         }

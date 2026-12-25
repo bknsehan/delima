@@ -248,6 +248,8 @@ pub struct Appearance {
     pub window_animation: WindowAnimation,
     /// When true, geometry transitions land instantly without anticipation.
     pub reduced_motion: bool,
+    /// When true, show animated launch placeholder cards while apps start.
+    pub launch_placeholder: bool,
     /// Unified compositor window frame policy.
     pub window_shape: WindowShape,
     /// Whether managed non-fullscreen windows draw a unified 1px hairline.
@@ -264,6 +266,7 @@ impl Default for Appearance {
             glass_opacity: DEFAULT_GLASS_OPACITY,
             window_animation: WindowAnimation::Smooth,
             reduced_motion: false,
+            launch_placeholder: true,
             window_shape: WindowShape::Unified,
             window_border: true,
         }
@@ -329,6 +332,11 @@ impl Appearance {
                 "reduced_motion" | "reduced-motion" | "reduce_motion" | "reduce-motion" => {
                     if let Some(enabled) = parse_bool(value) {
                         appearance.reduced_motion = enabled;
+                    }
+                }
+                "launch_placeholder" | "launch-placeholder" => {
+                    if let Some(enabled) = parse_bool(value) {
+                        appearance.launch_placeholder = enabled;
                     }
                 }
                 _ => {}

@@ -181,6 +181,9 @@ pub struct DesktopIcons {
     dir: PathBuf,
     grid: gtk::FlowBox,
     scroll: gtk::ScrolledWindow,
+    marquee: gtk::DrawingArea,
+    marquee_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>>,
+    marquee_start: Cell<Option<(f64, f64)>>,
     paths: RefCell<Vec<PathBuf>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
     pending: Cell<Option<glib::SourceId>>,
@@ -197,7 +200,7 @@ impl DesktopIcons {
 
     fn for_dir(dir: PathBuf) -> Rc<Self> {
         let grid = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::Single)
+            .selection_mode(gtk::SelectionMode::Multiple)
             .activate_on_single_click(false)
             .valign(gtk::Align::Start)
             .min_children_per_line(1)
@@ -217,6 +220,40 @@ impl DesktopIcons {
             .overlay_scrolling(false)
             .visible(false)
             .build();
+        let marquee_rect: Rc<RefCell<Option<(f64, f64, f64, f64)>>> = Rc::new(RefCell::new(None));
+        let marquee = gtk::DrawingArea::new();
+        marquee.add_css_class("desktop-marquee");
+        marquee.set_can_target(false);
+        marquee.set_hexpand(true);
+        marquee.set_vexpand(true);
+        marquee.set_visible(false);
+        {
+            let rect_ref = Rc::clone(&marquee_rect);
+            marquee.set_draw_func(move |area, cr, _, _| {
+                let Some((x0, y0, x1, y1)) = *rect_ref.borrow() else {
+                    return;
+                };
+                let x = x0.min(x1);
+                let y = y0.min(y1);
+                let w = (x1 - x0).abs();
+                let h = (y1 - y0).abs();
+                if w < 2.0 || h < 2.0 {
+                    return;
+                }
+                let color = area.color();
+                let (r, g, b) = (
+                    f64::from(color.red()),
+                    f64::from(color.green()),
+                    f64::from(color.blue()),
+                );
+                cr.set_source_rgba(r, g, b, 0.20);
+                cr.rectangle(x, y, w, h);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(r, g, b, 0.78);
+                cr.set_line_width(1.25);
+                let _ = cr.stroke();
+            });
+        }
         let menu = surface_popover(context_menu::MENU_CLASS);
         let menu_body = context_menu::body();
         menu.set_child(Some(&menu_body));
@@ -225,6 +262,9 @@ impl DesktopIcons {
             dir,
             grid,
             scroll,
+            marquee,
+            marquee_rect,
+            marquee_start: Cell::new(None),
             paths: RefCell::default(),
             monitor: RefCell::default(),
             pending: Cell::default(),
@@ -246,6 +286,7 @@ impl DesktopIcons {
 
     pub fn mount(self: &Rc<Self>, background: &gtk::Overlay) {
         background.add_overlay(&self.scroll);
+        background.add_overlay(&self.marquee);
         self.menu.set_parent(background);
         let click = gtk::GestureClick::new();
         click.set_button(0);
@@ -275,6 +316,102 @@ impl DesktopIcons {
             }
         });
         background.add_controller(click);
+
+        // Hold left-click + drag on empty desktop space draws a rubber-band
+        // selection box when desktop icons are enabled.
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+        {
+            let weak = Rc::downgrade(self);
+            drag.connect_drag_begin(move |gesture, start_x, start_y| {
+                let Some(this) = weak.upgrade() else { return };
+                if !this.enabled.get() || !this.active.get() || this.menu.is_visible() {
+                    this.marquee_start.set(None);
+                    return;
+                }
+                let on_icon = gesture
+                    .widget()
+                    .and_then(|widget| {
+                        widget.compute_point(
+                            &this.grid,
+                            &gtk::graphene::Point::new(start_x as f32, start_y as f32),
+                        )
+                    })
+                    .and_then(|pt| this.grid.child_at_pos(pt.x() as i32, pt.y() as i32))
+                    .is_some();
+                if on_icon {
+                    this.marquee_start.set(None);
+                    return;
+                }
+                this.marquee_start.set(Some((start_x, start_y)));
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+                let Some(this) = weak.upgrade() else { return };
+                if !this.enabled.get() || !this.active.get() {
+                    this.clear_marquee();
+                    return;
+                }
+                let Some((sx, sy)) = this.marquee_start.get() else {
+                    return;
+                };
+                if offset_x.hypot(offset_y) < 6.0 {
+                    return;
+                }
+                let ex = sx + offset_x;
+                let ey = sy + offset_y;
+                *this.marquee_rect.borrow_mut() = Some((sx, sy, ex, ey));
+                this.marquee.set_visible(true);
+                this.marquee.queue_draw();
+                if let Some(widget) = gesture.widget() {
+                    this.select_in_marquee(&widget, sx, sy, ex, ey);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(this) = weak.upgrade() {
+                    this.clear_marquee();
+                }
+            });
+        }
+        background.add_controller(drag);
+    }
+
+    fn clear_marquee(&self) {
+        self.marquee_start.set(None);
+        if self.marquee_rect.borrow_mut().take().is_some() {
+            self.marquee.queue_draw();
+        }
+        self.marquee.set_visible(false);
+    }
+
+    fn select_in_marquee(&self, root: &gtk::Widget, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+        let mut child = self.grid.first_child();
+        while let Some(widget) = child {
+            if let Ok(item) = widget.clone().downcast::<gtk::FlowBoxChild>()
+                && let Some(bounds) = item.compute_bounds(root)
+            {
+                let bx0 = f64::from(bounds.x());
+                let by0 = f64::from(bounds.y());
+                let bx1 = bx0 + f64::from(bounds.width());
+                let by1 = by0 + f64::from(bounds.height());
+                let intersects = bx1 >= min_x && bx0 <= max_x && by1 >= min_y && by0 <= max_y;
+                if intersects {
+                    self.grid.select_child(&item);
+                } else {
+                    self.grid.unselect_child(&item);
+                }
+            }
+            child = widget.next_sibling();
+        }
     }
 
     fn stop(&self) {
@@ -288,6 +425,9 @@ impl DesktopIcons {
 
     pub fn configure(self: &Rc<Self>, enabled: bool, paused: bool, panel: i32) {
         self.enabled.set(enabled);
+        if !enabled || paused {
+            self.clear_marquee();
+        }
         if !paused {
             self.scroll.set_margin_bottom(panel + 24);
             self.scroll.set_visible(enabled);

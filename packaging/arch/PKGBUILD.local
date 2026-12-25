@@ -7,7 +7,7 @@
 #
 pkgname=delima-desktop
 pkgver=1.2.2
-pkgrel=1
+pkgrel=2
 pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
 arch=('x86_64')
 # GCC LTO objects from libspa-sys cannot be linked by rust-lld.
@@ -16,7 +16,7 @@ options=('!lto')
 url="https://github.com/bknsehan/delima"
 license=('MIT' 'Apache-2.0')
 provides=('cherry-desktop' 'org.freedesktop.secrets')
-conflicts=('cherry-desktop' 'gnome-keyring')
+conflicts=('cherry-desktop')
 replaces=('cherry-desktop')
 depends=(
   'bash'
@@ -65,6 +65,7 @@ optdepends=(
   'ddcutil: external monitor DDC/CI brightness control in Settings Display'
   'waydroid: Android app integration in delima-settings'
   'wine: Wine runtime for launching Windows applications in delima-win'
+  'umu-launcher: Steam Runtime container for running Proton games in delima-win'
   'winetricks: Wine prefix management in delima-win and delima-settings'
   'protontricks: Proton prefix management in delima-win and delima-settings'
   '7zip: archive inspection, creation, and extraction in delima-archive / delima-files'
@@ -164,7 +165,6 @@ package() {
   local bin="${DELIMA_CARGO_TARGET_DIR:-$srcdir/delima-target}/release"
   local data="$_delima_root/crates/delima-gtk-unity/data"
   local greeter_data="$_delima_root/crates/delima-greeter/data"
-  local icons_root="$_delima_root/assets/icons/delima-icons"
   local tupaicons_root="$_delima_root/assets/icons/tupaicons"
   local keyring_data="$_delima_root/crates/delima-keyring/data"
 
@@ -205,13 +205,15 @@ package() {
   done
   install -Dm755 "$srcdir/delima-migrate-cherry" "$pkgdir/usr/lib/delima/migrate-cherry"
 
-  # DELIMA Keyring: Secret Service daemon, prompt, PAM module and activation data.
+  # DELIMA Keyring: Secret Service daemon, prompt, PAM module and systemd unit.
+  # Do not ship `/usr/share/dbus-1/services/org.freedesktop.secrets.service` so
+  # `delima-desktop` can coexist with `gnome-keyring`; `delima-session` starts
+  # `delima-keyringd` directly at login so it owns `org.freedesktop.secrets` in
+  # DELIMA sessions without conflicting with other desktops.
   install -Dm755 "$bin/libpam_delima_keyring.so" \
     "$pkgdir/usr/lib/security/pam_delima_keyring.so"
   install -Dm644 "$keyring_data/delima-keyringd.service" \
     "$pkgdir/usr/lib/systemd/user/delima-keyringd.service"
-  install -Dm644 "$keyring_data/org.freedesktop.secrets.service" \
-    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.secrets.service"
   install -Dm644 "$keyring_data/delima-keyring.portal" \
     "$pkgdir/usr/share/xdg-desktop-portal/portals/delima-keyring.portal"
   install -Dm644 "$keyring_data/pam-delima-keyring.conf" \
@@ -264,17 +266,12 @@ package() {
   install -d "$pkgdir/usr/share/icons/tupaicons"
   cp -a "$tupaicons_root/." "$pkgdir/usr/share/icons/tupaicons/"
 
-  # DELIMA custom first-tier SVG application icons (both delima-icons theme and hicolor fallback).
-  install -Dm644 "$icons_root/index.theme" "$pkgdir/usr/share/icons/delima-icons/index.theme"
-  install -d "$pkgdir/usr/share/icons/delima-icons/scalable/apps"
+  # Install DELIMA app SVGs into hicolor fallback from Tupaicons (dereferencing symlinks).
   install -d "$pkgdir/usr/share/icons/hicolor/scalable/apps"
-  install -m644 "$icons_root"/scalable/apps/*.svg "$pkgdir/usr/share/icons/delima-icons/scalable/apps/"
-  install -m644 "$icons_root"/scalable/apps/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
-  ln -s delima-icons "$pkgdir/usr/share/icons/cherry-icons"
   local icon name
-  for icon in "$icons_root"/scalable/apps/delima-*.svg; do
+  for icon in "$tupaicons_root"/scalable/apps-color/delima-*.svg; do
     name="${icon##*/}"
-    ln -s "$name" "$pkgdir/usr/share/icons/delima-icons/scalable/apps/cherry-${name#delima-}"
+    install -m644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$name"
     ln -s "$name" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cherry-${name#delima-}"
   done
 

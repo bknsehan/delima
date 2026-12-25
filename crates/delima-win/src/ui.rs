@@ -2634,6 +2634,7 @@ mod tests {
             wine64: None,
             winetricks: winetricks.then(|| PathBuf::from("/definitely/not/installed/winetricks")),
             protontricks: None,
+            umu_run: None,
             proton_builds: Vec::new(),
         }
     }

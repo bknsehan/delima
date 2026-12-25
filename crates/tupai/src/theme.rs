@@ -898,6 +898,10 @@ pub struct Appearance {
     pub glass_opacity: u8,
     /// Window open/close animation style.
     pub window_animation: WindowAnimation,
+    /// When true, geometry transitions land instantly without extra motion.
+    pub reduced_motion: bool,
+    /// Whether the compositor shows launch placeholder cards while apps start.
+    pub launch_placeholder: bool,
     /// Unified compositor window frame policy.
     pub window_shape: WindowShape,
     /// Whether managed non-fullscreen windows draw a unified 1px hairline.
@@ -940,6 +944,8 @@ impl Default for Appearance {
             launcher_scale: Self::DEFAULT_LAUNCHER_SCALE,
             glass_opacity: Self::DEFAULT_GLASS_OPACITY,
             window_animation: WindowAnimation::Smooth,
+            reduced_motion: false,
+            launch_placeholder: true,
             window_shape: WindowShape::Unified,
             window_border: true,
             sound_enabled: true,
@@ -1175,6 +1181,16 @@ impl Appearance {
                         appearance.window_animation = style;
                     }
                 }
+                "reduced_motion" | "reduced-motion" | "reduce_motion" | "reduce-motion" => {
+                    if let Some(enabled) = parse_bool(value) {
+                        appearance.reduced_motion = enabled;
+                    }
+                }
+                "launch_placeholder" | "launch-placeholder" => {
+                    if let Some(enabled) = parse_bool(value) {
+                        appearance.launch_placeholder = enabled;
+                    }
+                }
                 "window_shape" | "window-shape" => {
                     if let Some(shape) = WindowShape::parse(value) {
                         appearance.window_shape = shape;
@@ -1245,6 +1261,7 @@ impl Appearance {
             "accent={}\nsurface_mode={}\ncolor_scheme={}\ntinted_surfaces={}\nwallpaper={}\n\
              {}wallpaper_interval_secs={}\nwallpaper_transition={}\ndesktop_icons_enabled={}\nwallpaper_tint={}\n\
              panel_size={}\n{}glass_opacity={}\nwindow_animation={}\n\
+             reduced_motion={}\nlaunch_placeholder={}\n\
              window_shape={}\nwindow_border={}\n\
              sound_enabled={}\nsound_theme={}\ngtk_unity={}\nclock_24h={}\n\
              ui_font_family={}\nui_font_size={}\nicon_theme={}\n",
@@ -1268,6 +1285,8 @@ impl Appearance {
             panel_overrides,
             self.glass_opacity,
             self.window_animation.as_str(),
+            self.reduced_motion,
+            self.launch_placeholder,
             self.window_shape.as_str(),
             self.window_border,
             self.sound_enabled,
@@ -1399,6 +1418,8 @@ struct State {
     panel_icon_size: Cell<Option<u8>>,
     launcher_scale: Cell<u8>,
     window_animation: Cell<WindowAnimation>,
+    reduced_motion: Cell<bool>,
+    launch_placeholder: Cell<bool>,
     window_shape: Cell<WindowShape>,
     window_border: Cell<bool>,
     sound_enabled: Cell<bool>,
@@ -1499,6 +1520,8 @@ impl ThemeManager {
                 loaded.launcher_scale,
             )),
             window_animation: Cell::new(loaded.window_animation),
+            reduced_motion: Cell::new(loaded.reduced_motion),
+            launch_placeholder: Cell::new(loaded.launch_placeholder),
             window_shape: Cell::new(loaded.window_shape),
             window_border: Cell::new(loaded.window_border),
             sound_enabled: Cell::new(loaded.sound_enabled),
@@ -1704,6 +1727,16 @@ impl ThemeManager {
         self.state.window_animation.get()
     }
 
+    /// Whether reduced-motion mode is enabled (disables compositor transitions).
+    pub fn reduced_motion(&self) -> bool {
+        self.state.reduced_motion.get()
+    }
+
+    /// Whether animated launch placeholder cards are shown while apps start.
+    pub fn launch_placeholder(&self) -> bool {
+        self.state.launch_placeholder.get()
+    }
+
     /// Active compositor window frame policy.
     pub fn window_shape(&self) -> WindowShape {
         self.state.window_shape.get()
@@ -1768,6 +1801,8 @@ impl ThemeManager {
             launcher_scale: self.state.launcher_scale.get(),
             glass_opacity: self.state.glass_opacity.get(),
             window_animation: self.state.window_animation.get(),
+            reduced_motion: self.state.reduced_motion.get(),
+            launch_placeholder: self.state.launch_placeholder.get(),
             window_shape: self.state.window_shape.get(),
             window_border: self.state.window_border.get(),
             sound_enabled: self.state.sound_enabled.get(),
@@ -1864,6 +1899,24 @@ impl ThemeManager {
     /// file and swaps its animation curves live.
     pub fn set_window_animation(&self, animation: WindowAnimation) {
         if self.state.window_animation.replace(animation) == animation {
+            return;
+        }
+        self.save();
+        self.notify_appearance();
+    }
+
+    /// Enables or disables reduced-motion mode across the compositor.
+    pub fn set_reduced_motion(&self, enabled: bool) {
+        if self.state.reduced_motion.replace(enabled) == enabled {
+            return;
+        }
+        self.save();
+        self.notify_appearance();
+    }
+
+    /// Enables or disables launch placeholder cards when apps start.
+    pub fn set_launch_placeholder(&self, enabled: bool) {
+        if self.state.launch_placeholder.replace(enabled) == enabled {
             return;
         }
         self.save();
@@ -2163,6 +2216,14 @@ impl ThemeManager {
         // wake the settings cards and the shell's cue player.
         if loaded.window_animation != self.state.window_animation.get() {
             self.state.window_animation.set(loaded.window_animation);
+            extras_changed = true;
+        }
+        if loaded.reduced_motion != self.state.reduced_motion.get() {
+            self.state.reduced_motion.set(loaded.reduced_motion);
+            extras_changed = true;
+        }
+        if loaded.launch_placeholder != self.state.launch_placeholder.get() {
+            self.state.launch_placeholder.set(loaded.launch_placeholder);
             extras_changed = true;
         }
         if loaded.window_shape != self.state.window_shape.get() {
@@ -2613,6 +2674,8 @@ mod tests {
             launcher_scale: 115,
             glass_opacity: Appearance::DEFAULT_GLASS_OPACITY,
             window_animation: WindowAnimation::Bouncy,
+            reduced_motion: true,
+            launch_placeholder: false,
             window_shape: WindowShape::Native,
             window_border: false,
             sound_enabled: false,
