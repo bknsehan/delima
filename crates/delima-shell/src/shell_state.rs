@@ -266,21 +266,7 @@ impl ShellState {
                 };
             }
             FullscreenEdgeLock(_) => return (self.mode, self.active_tray, self.side_panel_open),
-            IslandEdgeHover(true) => {
-                if self.mode == Fullscreen && !self.edge_locked {
-                    return (FullscreenPeek, None, false);
-                }
-                return (self.mode, self.active_tray, self.side_panel_open);
-            }
-            IslandEdgeHover(false) => {
-                if self.mode == FullscreenPeek
-                    && self.active_tray.is_none()
-                    && !self.side_panel_open
-                {
-                    return (Fullscreen, None, false);
-                }
-                return (self.mode, self.active_tray, self.side_panel_open);
-            }
+            IslandEdgeHover(_) => return (self.mode, self.active_tray, self.side_panel_open),
             CloseDrawer => {
                 let target = match self.mode {
                     Drawer => Normal,
@@ -697,17 +683,18 @@ mod tests {
         state.handle(ShellEvent::Escape);
         assert_eq!(state.mode(), ShellMode::Normal);
 
-        // Fullscreen -> hot-edge peek -> leave edge auto-hides unless tray/sidepanel open.
+        // Fullscreen -> Super shows peek, second Super opens launcher.
+        // Bottom-edge hover events neither reveal nor dismiss FullscreenPeek.
         state.handle(ShellEvent::EnterFullscreen);
         assert_eq!(state.mode(), ShellMode::Fullscreen);
         state.handle(ShellEvent::IslandEdgeHover(true));
+        assert_eq!(state.mode(), ShellMode::Fullscreen);
+        state.handle(ShellEvent::Super);
         assert_eq!(state.mode(), ShellMode::FullscreenPeek);
         state.handle(ShellEvent::IslandEdgeHover(false));
-        assert_eq!(state.mode(), ShellMode::Fullscreen);
+        assert_eq!(state.mode(), ShellMode::FullscreenPeek);
 
         // Outside click (`CloseDrawer`) dismisses FullscreenPeek without exiting Fullscreen.
-        state.handle(ShellEvent::IslandEdgeHover(true));
-        assert_eq!(state.mode(), ShellMode::FullscreenPeek);
         state.handle(ShellEvent::CloseDrawer);
         assert_eq!(state.mode(), ShellMode::Fullscreen);
 

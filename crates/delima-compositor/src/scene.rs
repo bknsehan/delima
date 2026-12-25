@@ -70,6 +70,22 @@ pub const SCENE_TEXTURE_TRANSFORM: Transform = Transform::Normal;
 pub type SurfaceElement =
     smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlesRenderer>;
 
+/// Answers pending frame callbacks for layer surfaces (and their popups) only.
+///
+/// Called mid-frame on KMS so shell chrome never stalls waiting for unrelated
+/// damage while keeping application and game window callbacks paced strictly
+/// to VBlank.
+pub fn deliver_layer_frame_callbacks(state: &mut State, elapsed: Duration) {
+    let now = elapsed.as_millis() as u32;
+    for surface in state.all_layer_surfaces() {
+        let root = surface.wl_surface();
+        send_frames(root, now);
+        for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(root) {
+            send_frames(popup.wl_surface(), now);
+        }
+    }
+}
+
 /// Answers every pending frame callback for the windows and layer surfaces.
 ///
 /// Runs once per loop iteration regardless of whether a frame is drawn, so a

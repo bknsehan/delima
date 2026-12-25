@@ -5608,7 +5608,8 @@ mod tests {
         let (view, appearance_path) = gtk_view();
 
         view.set_fullscreen(true);
-        view.apply(ShellEvent::IslandEdgeHover(true));
+        view.apply(ShellEvent::Super);
+        assert_eq!(view.state.borrow().mode(), ShellMode::FullscreenPeek);
         view.apply(ShellEvent::ToggleTray(TrayPage::Clipboard));
         view.apply(ShellEvent::FullscreenEdgeLock(true));
         assert_eq!(view.active_tray(), None);

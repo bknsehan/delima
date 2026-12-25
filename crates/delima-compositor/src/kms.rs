@@ -162,6 +162,8 @@ struct OutputState {
     /// Whether the last rendered fullscreen frame engaged direct scanout, for
     /// once-per-transition diagnostics.
     last_direct_scanout: bool,
+    /// Last logged reason direct scanout was unavailable during fullscreen.
+    last_scanout_block_reason: Option<&'static str>,
     /// Cursor plane element identity/location last committed to KMS.
     ///
     /// An async tearing page flip bypasses `DrmCompositor`'s plane commit, so
@@ -1303,6 +1305,7 @@ impl Kms {
                 pending_tearing: false,
                 vblank_seq: 0,
                 last_direct_scanout: false,
+                last_scanout_block_reason: None,
                 last_cursor_signature: None,
             },
         );
@@ -2125,26 +2128,22 @@ impl Kms {
             perf.max_mapped_age_ms = perf.max_mapped_age_ms.max(stats.max_mapped_age_ms);
         }
         self.maybe_flush_perf_log();
-        // Without a flip event, only idle outputs, async clients and clients
-        // with a queued frame callback need one. A pending callback that is
-        // skipped here can freeze a lower layer (the panel while the Overview
-        // is open) until unrelated damage wakes the loop again. Never deliver
-        // twice on the same dispatch.
+        // Without a flip event, only idle outputs and tearing clients get
+        // window frame callbacks; normal VSync windows/games MUST wait for
+        // VBlank so mouse motion or unrelated wakeups never break frame pacing.
+        // Layer surfaces with queued callbacks are flushed separately so shell
+        // chrome (e.g. the panel while Overview is open) never stalls. Never
+        // deliver twice on the same dispatch.
         let outputs_idle = self
             .outputs
             .values()
             .filter(|output| output.enabled)
             .all(|output| !output.submitted);
         let tearing = state.active_fullscreen_wants_tearing();
-        // Only walk every surface tree on the narrow path the old condition
-        // skipped; normal vblank frames already flushed their callbacks.
-        let pending_callbacks = !vblank_fired
-            && !outputs_idle
-            && !tearing
-            && crate::state::has_pending_frame_callbacks(state);
-        if needs_late_callbacks(vblank_fired, outputs_idle, tearing, pending_callbacks)
-        {
+        if needs_late_callbacks(vblank_fired, outputs_idle, tearing) {
             crate::scene::deliver_frame_callbacks(state, start.elapsed());
+        } else if !vblank_fired && crate::state::has_pending_layer_frame_callbacks(state) {
+            crate::scene::deliver_layer_frame_callbacks(state, start.elapsed());
         }
         let _ = display.flush_clients();
 
@@ -2435,6 +2434,11 @@ impl Kms {
             // modifiers, `DrmCompositor` can hand an opaque fullscreen client's
             // buffer straight to the primary plane. The flags are a permission
             // list, so they follow the capability instead of inverting it.
+            let scanout_block_reason = if self.capabilities.can_scanout_fullscreen() {
+                state.fullscreen_direct_scanout_block_reason()
+            } else {
+                Some("kms_unsupported")
+            };
             let clean_fullscreen = state.fullscreen_direct_scanout_ready();
             let can_scanout = self.capabilities.can_scanout_fullscreen() && clean_fullscreen;
             let flags = frame_flags(can_scanout, self.capabilities.cursor_without_redraw());
@@ -2491,8 +2495,17 @@ impl Kms {
                                     PrimaryPlaneElement::Element(_)
                                 );
                             if fullscreen_active {
-                                if scanout_engaged != output_state.last_direct_scanout {
+                                let block_reason = if scanout_engaged {
+                                    None
+                                } else {
+                                    Some(scanout_block_reason.unwrap_or("drm_rejected"))
+                                };
+                                if scanout_engaged != output_state.last_direct_scanout
+                                    || (!scanout_engaged
+                                        && block_reason != output_state.last_scanout_block_reason)
+                                {
                                     output_state.last_direct_scanout = scanout_engaged;
+                                    output_state.last_scanout_block_reason = block_reason;
                                     if scanout_engaged {
                                         info!(
                                             connector = %name,
@@ -2501,12 +2514,14 @@ impl Kms {
                                     } else {
                                         info!(
                                             connector = %name,
+                                            reason = block_reason.unwrap_or("unknown"),
                                             "fullscreen direct scanout fell back to swapchain composition"
                                         );
                                     }
                                 }
                             } else {
                                 output_state.last_direct_scanout = false;
+                                output_state.last_scanout_block_reason = None;
                             }
                             let presentation = state
                                 .take_presentation_feedback(&output_state.output, &result.states);
@@ -3224,19 +3239,11 @@ pub fn desired_vrr(
     }
 }
 
-/// VBlank callbacks were already flushed before rendering. Otherwise a
-/// synchronous submission must wait until the output retires its frame.
-///
-/// `pending` covers the layer surfaces a submitted flip does not wake: the
-/// panel can ask for a frame while the Overview owns the screen, and skipping
-/// it left the bar frozen until the overlay closed.
-fn needs_late_callbacks(
-    vblank: bool,
-    outputs_idle: bool,
-    tearing: bool,
-    pending: bool,
-) -> bool {
-    !vblank && (outputs_idle || tearing || pending)
+/// VBlank callbacks were already flushed before rendering. Otherwise
+/// window/game frame callbacks wait until the output retires its frame, except
+/// when outputs are idle or tearing is active.
+fn needs_late_callbacks(vblank: bool, outputs_idle: bool, tearing: bool) -> bool {
+    !vblank && (outputs_idle || tearing)
 }
 
 /// Presentation timing for one retired frame.
@@ -4194,21 +4201,15 @@ mod tests {
 
     #[test]
     fn frame_callbacks_wait_for_vblank_but_startup_and_tearing_fire() {
-        assert!(!needs_late_callbacks(false, false, false, false));
-        assert!(needs_late_callbacks(false, true, false, false));
-        assert!(needs_late_callbacks(false, false, true, false));
-        assert!(
-            needs_late_callbacks(false, false, false, true),
-            "a queued layer callback must not wait for unrelated damage"
-        );
+        assert!(!needs_late_callbacks(false, false, false));
+        assert!(needs_late_callbacks(false, true, false));
+        assert!(needs_late_callbacks(false, false, true));
         for idle in [false, true] {
             for tearing in [false, true] {
-                for pending in [false, true] {
-                    assert!(
-                        !needs_late_callbacks(true, idle, tearing, pending),
-                        "already flushed"
-                    );
-                }
+                assert!(
+                    !needs_late_callbacks(true, idle, tearing),
+                    "already flushed"
+                );
             }
         }
     }

@@ -4256,22 +4256,11 @@ impl State {
         // untouched, so bare metal can move the cursor plane without a full
         // composite, while `take_needs_redraw` still reports the frame needed.
         self.cursor_dirty = true;
-        // Pointer coordinates are global logical pixels. Only inspect
-        // fullscreen windows when inside the Island's activation strip.
-        let wants_edge = !self.fullscreen_edge_locked && {
-            let origin = self.output.current_location();
-            let (width, height) = self.output_logical_size();
-            let local = location - origin.to_f64();
-            let strip = if self.island_edge_hovered { 96 } else { 2 };
-            local.y >= f64::from((height - strip).max(0))
-                && local.y < f64::from(height)
-                && local.x >= 0.0
-                && local.x < f64::from(width)
-                && self.fullscreen_active()
-        };
-        if self.island_edge_hovered != wants_edge {
-            self.island_edge_hovered = wants_edge;
-            self.broadcast(&crate::ipc::Command::IslandEdgeHover(wants_edge));
+        // Fullscreen panel reveal is keyboard-only (`Super` -> peek, `Super`
+        // again -> launcher); bottom-edge cursor hover never opens the island.
+        if self.island_edge_hovered {
+            self.island_edge_hovered = false;
+            self.broadcast(&crate::ipc::Command::IslandEdgeHover(false));
         }
     }
 
@@ -5736,38 +5725,56 @@ impl State {
         })
     }
 
-    /// Whether a clean fullscreen window should bypass composition and reach
-    /// `DrmCompositor` as one opaque primary-plane element.
+    /// Reason a fullscreen window cannot currently bypass composition for
+    /// primary-plane direct scanout, or `None` when it is eligible.
     #[must_use]
-    pub fn fullscreen_direct_scanout_ready(&self) -> bool {
+    pub fn fullscreen_direct_scanout_block_reason(&self) -> Option<&'static str> {
         if self.session_lock.active {
-            return false;
+            return Some("session_lock");
         }
-        let Some(id) = self.active_fullscreen_window() else {
-            return false;
-        };
+        let id = self.active_fullscreen_window()?;
         // The FPS HUD must composite over fullscreen; while it is off this
         // check is a no-op and direct scanout behaves exactly as before.
         if self.overlay_config().mode != crate::fps_overlay::OverlayMode::Off {
-            return false;
+            return Some("fps_overlay");
         }
         let output = self.fullscreen_rect();
-        if self.alt_tab_active()
-            || self.shell_layer_gate.overlay
-            || self.shell_layer_gate.tray
-            || self.shell_layer_gate.sidepanel
-            || self.has_visible_shell_layers()
-            || self.camera.is_animating()
-            || self.is_window_animating()
-            || !self.closing.is_empty()
-            || !self.ime_popups.is_empty()
-            || self.dnd_icon.is_some()
-            || self
-                .override_redirect_windows
-                .values()
-                .any(|or| override_redirect_blocks_scanout(or.surface.geometry(), output))
+        if self.alt_tab_active() {
+            return Some("alt_tab");
+        }
+        if self.shell_layer_gate.overlay {
+            return Some("layer_gate_overlay");
+        }
+        if self.shell_layer_gate.tray {
+            return Some("layer_gate_tray");
+        }
+        if self.shell_layer_gate.sidepanel {
+            return Some("layer_gate_sidepanel");
+        }
+        if self.has_visible_shell_layers() {
+            return Some("visible_shell_layer");
+        }
+        if self.camera.is_animating() {
+            return Some("camera_animating");
+        }
+        if self.is_window_animating() {
+            return Some("window_animating");
+        }
+        if !self.closing.is_empty() {
+            return Some("closing_snapshot");
+        }
+        if !self.ime_popups.is_empty() {
+            return Some("ime_popup");
+        }
+        if self.dnd_icon.is_some() {
+            return Some("dnd_icon");
+        }
+        if self
+            .override_redirect_windows
+            .values()
+            .any(|or| override_redirect_blocks_scanout(or.surface.geometry(), output))
         {
-            return false;
+            return Some("override_redirect");
         }
         let strip_w = self.strip_width();
         let origin = crate::workspaces::normalize_x(
@@ -5777,9 +5784,22 @@ impl State {
         let offset =
             crate::workspaces::shortest_ring_delta(origin, self.camera.camera_x(), strip_w);
         if offset.abs() > 1.0 {
+            return Some("camera_offset");
+        }
+        if !self.windows.contains_key(&id) {
+            return Some("missing_window");
+        }
+        None
+    }
+
+    /// Whether a clean fullscreen window should bypass composition and reach
+    /// `DrmCompositor` as one opaque primary-plane element.
+    #[must_use]
+    pub fn fullscreen_direct_scanout_ready(&self) -> bool {
+        if self.active_fullscreen_window().is_none() {
             return false;
         }
-        self.windows.contains_key(&id)
+        self.fullscreen_direct_scanout_block_reason().is_none()
     }
 
     /// The presentation hint currently in effect for the active fullscreen
@@ -15167,50 +15187,60 @@ fn prepare_runtime_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+fn surface_tree_has_pending_frame_callback(surface: &WlSurface) -> bool {
+    use smithay::wayland::compositor::{
+        SurfaceAttributes, TraversalAction, with_surface_tree_downward,
+    };
+    let mut found = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |_, states, &()| {
+            if !states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .is_empty()
+            {
+                found = true;
+            }
+        },
+        |_, _, &()| true,
+    );
+    found
+}
+
+/// True when any mapped layer surface (or its popup) has a frame callback queued.
+///
+/// Used mid-frame on KMS so shell chrome (e.g. the panel while the Overview is
+/// open) never stalls waiting for unrelated damage, without flushing game or
+/// application window frame callbacks before VBlank.
+#[must_use]
+pub fn has_pending_layer_frame_callbacks(state: &State) -> bool {
+    state.all_layer_surfaces().iter().any(|surface| {
+        let root = surface.wl_surface();
+        surface_tree_has_pending_frame_callback(root)
+            || smithay::desktop::PopupManager::popups_for_surface(root)
+                .any(|(popup, _)| surface_tree_has_pending_frame_callback(popup.wl_surface()))
+    })
+}
+
 /// True when any mapped surface still has a frame callback queued.
 ///
 /// A client that has asked for a frame will not draw again until it is
 /// answered, so the loop must never go to sleep with one pending.
 #[must_use]
 pub fn has_pending_frame_callbacks(state: &State) -> bool {
-    use smithay::wayland::compositor::{
-        SurfaceAttributes, TraversalAction, with_surface_tree_downward,
-    };
-    fn pending(surface: &WlSurface) -> bool {
-        let mut found = false;
-        with_surface_tree_downward(
-            surface,
-            (),
-            |_, _, &()| TraversalAction::DoChildren(()),
-            |_, states, &()| {
-                if !states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .current()
-                    .frame_callbacks
-                    .is_empty()
-                {
-                    found = true;
-                }
-            },
-            |_, _, &()| true,
-        );
-        found
-    }
     let has_window_cb = state.space().elements().any(|window| {
         window.wl_surface().is_some_and(|surface| {
-            pending(&surface)
+            surface_tree_has_pending_frame_callback(&surface)
                 || smithay::desktop::PopupManager::popups_for_surface(&surface)
-                    .any(|(popup, _)| pending(popup.wl_surface()))
+                    .any(|(popup, _)| surface_tree_has_pending_frame_callback(popup.wl_surface()))
         })
     });
-    let has_layer_cb = state.all_layer_surfaces().iter().any(|surface| {
-        let root = surface.wl_surface();
-        pending(root)
-            || smithay::desktop::PopupManager::popups_for_surface(root)
-                .any(|(popup, _)| pending(popup.wl_surface()))
-    });
-    has_window_cb || has_layer_cb
+    has_window_cb || has_pending_layer_frame_callbacks(state)
 }
 
 /// Sends frame callbacks down a surface tree.
@@ -26509,24 +26539,25 @@ mod tests {
             Some(Scale::Fractional(1.25)),
             Some((100, 50).into()),
         );
-        // Logical bounds are [100, 2148) by [50, 1202).
-        for (x, y, hovered) in [
-            (99, 1201, false),
-            (100, 1199, false),
-            (100, 1200, true),
-            (100, 1106, true),
-            (100, 1105, false),
-            (2147, 1201, true),
-            (2148, 1201, false),
-            (100, 1202, false),
+        // Fullscreen bottom-edge cursor reveal is disabled: moving along any
+        // coordinate (including the bottom 2px strip) never arms IslandEdgeHover.
+        for (x, y) in [
+            (99, 1201),
+            (100, 1199),
+            (100, 1200),
+            (100, 1106),
+            (100, 1105),
+            (2147, 1201),
+            (2148, 1201),
+            (100, 1202),
         ] {
             state.set_pointer_location((f64::from(x), f64::from(y)).into());
-            assert_eq!(state.island_edge_hovered, hovered, "at ({x}, {y})");
+            assert!(!state.island_edge_hovered, "at ({x}, {y})");
         }
     }
 
-    /// `Super+Shift+I` and Waydroid-only `F3` toggle the fullscreen bottom-edge lock
-    /// and suppress the Island edge hover while locked.
+    /// `Super+Shift+I` and Waydroid-only `F3` toggle the fullscreen edge lock,
+    /// and bottom-edge cursor hover never arms `IslandEdgeHover(true)`.
     #[test]
     fn fullscreen_edge_lock_super_shift_i_f3_and_bottom_edge() {
         let mut session = harness::Session::spawn(1);
@@ -26552,7 +26583,7 @@ mod tests {
         assert!(!session.state.fullscreen_edge_locked());
 
         session.state.set_pointer_location(bottom);
-        assert!(session.state.island_edge_hovered);
+        assert!(!session.state.island_edge_hovered);
         let _ = drain_commands(&mut shell);
 
         {
@@ -26566,7 +26597,6 @@ mod tests {
         }
         assert!(session.state.fullscreen_edge_locked);
         let commands = drain_commands(&mut shell);
-        assert!(commands.contains(&crate::ipc::Command::IslandEdgeHover(false)));
         assert!(
             commands.contains(&crate::ipc::Command::FullscreenEdgeLockChanged { locked: true })
         );
