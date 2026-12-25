@@ -536,7 +536,7 @@ impl OutputCard {
             },
         };
         if let Some(volume) = volume {
-            self.adopt_volume(volume.percent());
+            self.adopt_volume(volume.amplified_percent());
         }
         if let Some(muted) = muted {
             self.adopt_mute(muted);

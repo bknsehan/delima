@@ -28,6 +28,15 @@ impl WpctlVolume {
     pub fn percent(&self) -> u8 {
         (self.volume * 100.0).round().clamp(0.0, 100.0) as u8
     }
+
+    /// Volume as a `0..=MAX_SINK_PERCENT` percentage, preserving output
+    /// over-amplification above unity when read back from PipeWire/PulseAudio.
+    #[must_use]
+    pub fn amplified_percent(&self) -> u8 {
+        (self.volume * 100.0)
+            .round()
+            .clamp(0.0, f64::from(MAX_SINK_PERCENT)) as u8
+    }
 }
 
 /// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@`.
@@ -1203,6 +1212,15 @@ PipeWire 'pipewire-0' [1.0.5, user@host, cookie:1234]
  │
  ├─ Streams:
 ";
+
+    #[test]
+    fn wpctl_volume_preserves_output_amplification() {
+        let parsed = parse_wpctl_volume("Volume: 1.50\n").expect("volume");
+        assert_eq!(parsed.percent(), 100);
+        assert_eq!(parsed.amplified_percent(), 150);
+        let over = parse_wpctl_volume("Volume: 2.00\n").expect("volume");
+        assert_eq!(over.amplified_percent(), MAX_SINK_PERCENT);
+    }
 
     #[test]
     fn wpctl_status_details_read_defaults_and_volumes() {
