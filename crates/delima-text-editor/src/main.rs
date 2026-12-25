@@ -32,7 +32,11 @@ fn main() -> gtk::glib::ExitCode {
 
     let theme = app.theme().clone();
     app.connect_activate(|application, theme| {
+        let already_open = WINDOW.with(|slot| slot.borrow().is_some());
         let window = ensure_window(application, theme);
+        if !already_open {
+            window.restore_session();
+        }
         window.present();
     });
     app.application().connect_open(move |application, files, _| {

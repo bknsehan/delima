@@ -31,6 +31,7 @@ depends=(
   'inter-font'
   'ttf-jetbrains-mono'
   'gtk4'
+  'gtksourceview5'
   'gtk4-layer-shell'
   'wayland'
   'mesa'
@@ -124,6 +125,7 @@ build() {
     --bin delima-viewer \
     --bin delima-archive \
     --bin delima-terminal \
+    --bin delima-text-editor \
     --bin delima-reader \
     --bin delima-calc \
     --bin delima-media \
@@ -177,6 +179,7 @@ package() {
     delima-viewer \
     delima-archive \
     delima-terminal \
+    delima-text-editor \
     delima-reader \
     delima-calc \
     delima-media \
@@ -233,6 +236,8 @@ package() {
   install -Dm644 "$srcdir/delima-files.desktop" "$pkgdir/usr/share/applications/delima-files.desktop"
   install -Dm644 "$srcdir/delima-settings.desktop" "$pkgdir/usr/share/applications/delima-settings.desktop"
   install -Dm644 "$srcdir/delima-terminal.desktop" "$pkgdir/usr/share/applications/delima-terminal.desktop"
+  install -Dm644 "$_delima_root/crates/delima-text-editor/delima-text-editor.desktop" \
+    "$pkgdir/usr/share/applications/delima-text-editor.desktop"
   install -Dm644 "$_delima_root/crates/delima-system-monitor/delima-system-monitor.desktop" \
     "$pkgdir/usr/share/applications/delima-system-monitor.desktop"
   install -Dm644 "$_delima_root/crates/delima-viewer/delima-viewer.desktop" \

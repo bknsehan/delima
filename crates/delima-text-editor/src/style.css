@@ -3,37 +3,164 @@
 .delima-editor-tab-strip {
   padding: 4px 6px 0 6px;
   border-bottom: 1px solid @cr_border;
-  background-color: @cr_surface;
+  background-color: @cr_chrome;
 }
 
 .delima-editor-tab {
-  padding: 4px 10px;
+  min-height: 28px;
+  padding: 2px 6px 2px 10px;
   border-radius: 6px 6px 0 0;
+  border: 1px solid transparent;
+  border-bottom: none;
   background-color: transparent;
 }
 
+.delima-editor-tab:hover {
+  background-color: @cr_hover;
+}
+
 .delima-editor-tab.active {
-  background-color: @cr_bg;
-  border: 1px solid @cr_border;
-  border-bottom: none;
+  background-color: @cr_content;
+  border-color: @cr_border;
+}
+
+.delima-editor-tab-label {
+  font-size: 12px;
+  color: @cr_text_muted;
+}
+
+.delima-editor-tab.active .delima-editor-tab-label {
+  color: @cr_text;
+  font-weight: 600;
+}
+
+.delima-editor-tab-dirty {
+  color: @cr_accent;
+  font-weight: bold;
+  font-size: 13px;
 }
 
 .delima-editor-tab-close {
-  min-width: 18px;
-  min-height: 18px;
+  min-width: 20px;
+  min-height: 20px;
   padding: 0;
+  border: none;
   border-radius: 4px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
 }
 
-.delima-editor-status {
-  padding: 3px 10px;
-  border-top: 1px solid @cr_border;
+.delima-editor-tab-close:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.delima-editor-tab-add {
+  min-width: 26px;
+  min-height: 26px;
+  margin-left: 4px;
+  margin-bottom: 3px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.delima-editor-sidebar {
+  background-color: @cr_surface;
+  border-right: 1px solid @cr_border;
+}
+
+.delima-editor-sidebar-tabs {
+  padding: 6px 6px 4px 6px;
+  border-bottom: 1px solid @cr_border;
+}
+
+.delima-editor-sidebar-tab {
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.delima-editor-sidebar-tab.active {
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+  font-weight: 600;
+}
+
+.delima-editor-sidebar-row {
+  min-height: 26px;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 5px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text;
+}
+
+.delima-editor-sidebar-row:hover {
+  background-color: @cr_hover;
+}
+
+.delima-editor-sidebar-row.active {
+  background-color: @cr_accent_soft;
+  color: @cr_accent;
+}
+
+.delima-editor-pane-header {
+  min-height: 24px;
+  padding: 2px 8px;
+  border-bottom: 1px solid @cr_border;
   background-color: @cr_surface;
   font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.delima-editor-pane.focused .delima-editor-pane-header {
+  color: @cr_text;
+  border-bottom-color: @cr_accent;
+}
+
+.delima-editor-minimap {
+  border-left: 1px solid @cr_border;
 }
 
 .delima-editor-findbar {
   padding: 6px 10px;
   border-top: 1px solid @cr_border;
   background-color: @cr_surface;
+}
+
+.delima-editor-find-count {
+  min-width: 68px;
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.delima-editor-status {
+  min-height: 24px;
+  padding: 2px 10px;
+  border-top: 1px solid @cr_border;
+  background-color: @cr_chrome;
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.delima-editor-status-btn {
+  min-height: 20px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 11px;
+  color: @cr_text_muted;
+}
+
+.delima-editor-status-btn:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
 }
