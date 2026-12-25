@@ -1,0 +1,39 @@
+/* DELIMA Text Editor styles scoped under .delima-editor-* using Tupai tokens. */
+
+.delima-editor-tab-strip {
+  padding: 4px 6px 0 6px;
+  border-bottom: 1px solid @cr_border;
+  background-color: @cr_surface;
+}
+
+.delima-editor-tab {
+  padding: 4px 10px;
+  border-radius: 6px 6px 0 0;
+  background-color: transparent;
+}
+
+.delima-editor-tab.active {
+  background-color: @cr_bg;
+  border: 1px solid @cr_border;
+  border-bottom: none;
+}
+
+.delima-editor-tab-close {
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-radius: 4px;
+}
+
+.delima-editor-status {
+  padding: 3px 10px;
+  border-top: 1px solid @cr_border;
+  background-color: @cr_surface;
+  font-size: 11px;
+}
+
+.delima-editor-findbar {
+  padding: 6px 10px;
+  border-top: 1px solid @cr_border;
+  background-color: @cr_surface;
+}
