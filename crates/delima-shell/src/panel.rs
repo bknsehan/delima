@@ -22,7 +22,7 @@ use crate::shell_ui::{
     wheel_step,
 };
 use crate::taskbar::{
-    Taskbar, TaskbarAction, TaskbarEntry, WindowPreviewItem, multi_window_badge,
+    Taskbar, TaskbarAction, TaskbarClick, TaskbarEntry, WindowPreviewItem, multi_window_badge,
     uses_multi_window_preview,
 };
 
@@ -203,6 +203,19 @@ struct PreviewInner {
     pending_app: Option<String>,
     button_hovered: bool,
     popup_hovered: bool,
+    /// True when the popover was opened by a slot click (or keyboard
+    /// activation) rather than by hover. A pinned popover stays open until
+    /// the slot is clicked again, the pointer leaves after hover, the user
+    /// clicks outside, or its anchor/window snapshot invalidates it.
+    pinned: bool,
+    /// App whose popover was just dismissed by an outside press, whether it
+    /// was click-pinned, and when.
+    ///
+    /// Shell-level outside-click handlers dismiss the preview in the Capture
+    /// phase before the slot button's `clicked` signal runs. Remembering the
+    /// app lets the same click toggle a pinned list off (or pin a hover-opened
+    /// list) instead of reopening/closing it immediately.
+    recently_dismissed: Option<(String, bool, Instant)>,
 }
 
 /// Hover state machine for the taskbar's multi-window preview popup.
@@ -241,6 +254,93 @@ impl WindowPreview {
         self.open_timer.is_pending() || self.close_timer.is_pending()
     }
 
+    /// Toggles the window list for a multi-window slot on click.
+    ///
+    /// Clicking the slot once opens and pins the same popover the hover
+    /// switcher uses; clicking it again (or clicking while the hover preview
+    /// is already up for that app) closes it. Returns `true` when the popover
+    /// was opened and `false` when it was toggled closed, so callers can tell
+    /// a pure UI toggle from a compositor action.
+    pub(crate) fn toggle(
+        &self,
+        app_id: &str,
+        button: &Button,
+        entry: &TaskbarEntry,
+        on_activate: &Rc<dyn Fn(&TaskbarAction)>,
+        icon: &str,
+        thumbnails: &PreviewThumbnails,
+    ) -> bool {
+        if !uses_multi_window_preview(entry) {
+            return false;
+        }
+        let already_open = {
+            let inner = self.inner.borrow();
+            inner
+                .active
+                .as_ref()
+                .is_some_and(|active| active.app_id == app_id)
+        };
+        if already_open {
+            let was_pinned = self.inner.borrow().pinned;
+            if was_pinned {
+                // Same slot clicked again: toggle the pinned list off. This
+                // is not a capture-phase dismissal, so forget any toggle-off
+                // memory immediately or a quick reopen click would be eaten.
+                self.dismiss();
+                self.clear_toggle_memory();
+                return false;
+            }
+            // Hover opened the list; the click pins it open instead of
+            // closing it in the user's face. Clear the toggle-off memory:
+            // this press is an open, not a toggle-off.
+            let mut inner = self.inner.borrow_mut();
+            inner.pinned = true;
+            inner.button_hovered = false;
+            inner.popup_hovered = false;
+            inner.recently_dismissed = None;
+            drop(inner);
+            self.open_timer.cancel();
+            self.close_timer.cancel();
+            return true;
+        }
+        let same_press = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.recently_dismissed.take() {
+                Some((recent_app, was_pinned, at))
+                    if recent_app == app_id
+                        && at.elapsed() <= std::time::Duration::from_millis(350) =>
+                {
+                    Some(was_pinned)
+                }
+                _ => None,
+            }
+        };
+        match same_press {
+            // A pinned list was closed by the capture-phase press on this
+            // very click: finish the toggle-off instead of reopening.
+            Some(true) => return false,
+            // A hover-opened list was dismissed by the press: the click pins
+            // it open rather than closing it in the user's face.
+            Some(false) => {
+                self.open_preview_now(
+                    app_id, button, entry, on_activate, icon, thumbnails, false, false, true,
+                );
+                return true;
+            }
+            None => {}
+        }
+        self.open_preview_now(
+            app_id, button, entry, on_activate, icon, thumbnails, false, false, true,
+        );
+        true
+    }
+
+    /// True when the active popover is pinned open by a click.
+    #[cfg(test)]
+    fn is_pinned(&self) -> bool {
+        self.inner.borrow().pinned
+    }
+
     /// Pointer entered a multi-window slot button.
     pub(crate) fn hover_enter(
         &self,
@@ -256,6 +356,15 @@ impl WindowPreview {
         }
         {
             let mut inner = self.inner.borrow_mut();
+            // A click-pinned list is owned by the click, not by hover: moving
+            // across other slots must not replace or close it.
+            if inner.pinned {
+                return;
+            }
+            // Entering a slot starts a new gesture; a previous press that
+            // dismissed its pinned list must not turn this hover into a
+            // toggle-off when the pointer is later clicked.
+            inner.recently_dismissed = None;
             if inner.active.as_ref().is_some_and(|a| a.app_id == app_id) {
                 inner.button_hovered = true;
                 drop(inner);
@@ -297,13 +406,19 @@ impl WindowPreview {
                 return;
             };
             this.open_preview_now(
-                &app, &button, &entry, &callback, &icon, &thumbs, true, false,
+                &app, &button, &entry, &callback, &icon, &thumbs, true, false, false,
             );
         });
     }
 
     /// Pointer left a slot button.
     pub(crate) fn hover_leave(&self, app_id: &str) {
+        // A click-pinned popover is not a hover surface: moving the pointer
+        // away must not schedule its close, or it would vanish while the user
+        // is still deciding which window to pick.
+        if self.inner.borrow().pinned {
+            return;
+        }
         let active = {
             let inner = self.inner.borrow();
             inner
@@ -372,6 +487,9 @@ impl WindowPreview {
             let mut inner = self.inner.borrow_mut();
             if inner.active.as_ref().is_some_and(|a| a.app_id == app_id) {
                 inner.popup_hovered = true;
+                // Pointer on the popover proves the click that opened it has
+                // landed; a later press is a fresh gesture.
+                inner.recently_dismissed = None;
                 true
             } else {
                 false
@@ -388,7 +506,7 @@ impl WindowPreview {
             let mut inner = self.inner.borrow_mut();
             if inner.active.as_ref().is_some_and(|a| a.app_id == app_id) {
                 inner.popup_hovered = false;
-                !inner.button_hovered
+                !inner.button_hovered && !inner.pinned
             } else {
                 false
             }
@@ -400,6 +518,7 @@ impl WindowPreview {
 
     /// A slot button is going away; cancel anything anchored to it.
     pub(crate) fn button_destroyed(&self, app_id: &str, button: &Button) {
+        self.inner.borrow_mut().recently_dismissed = None;
         let (cancel_open, dismiss) = {
             let mut inner = self.inner.borrow_mut();
             let cancel_open = inner.pending_app.as_deref() == Some(app_id);
@@ -430,12 +549,40 @@ impl WindowPreview {
             inner.pending_app = None;
             inner.button_hovered = false;
             inner.popup_hovered = false;
+            inner.pinned = false;
             inner.active.take()
         };
         if let Some(active) = active {
             active.popover.set_can_target(false);
             active.popover.popdown();
         }
+    }
+
+    /// Outside-press dismissal: closes the active popover (hover or pinned)
+    /// and remembers which app it belonged to.
+    ///
+    /// Capture-phase handlers run before the slot button's `clicked` signal
+    /// on the very same press. Remembering the app lets [`Self::toggle`] treat
+    /// that press as a toggle-off instead of reopening the list immediately.
+    pub(crate) fn dismiss_for_press(&self) {
+        let (app, was_pinned) = {
+            let inner = self.inner.borrow();
+            (
+                inner.active.as_ref().map(|active| active.app_id.clone()),
+                inner.pinned,
+            )
+        };
+        self.dismiss();
+        if let Some(app) = app {
+            self.inner.borrow_mut().recently_dismissed =
+                Some((app, was_pinned, Instant::now()));
+        }
+    }
+
+    /// Forgets a recorded toggle-off after a press that did not land on a
+    /// taskbar slot.
+    pub(crate) fn clear_toggle_memory(&self) {
+        self.inner.borrow_mut().recently_dismissed = None;
     }
 
     /// Synchronizes the active preview with a fresh taskbar snapshot without
@@ -447,6 +594,9 @@ impl WindowPreview {
         thumbnails: &PreviewThumbnails,
     ) {
         self.open_timer.cancel();
+        // A fresh compositor snapshot is a new user-visible state; a stale
+        // press memory must never swallow the next click on a slot.
+        self.inner.borrow_mut().recently_dismissed = None;
         let active = {
             let mut inner = self.inner.borrow_mut();
             if inner.pending_app.is_some() {
@@ -524,6 +674,7 @@ impl WindowPreview {
         if active.is_none() {
             inner.button_hovered = false;
             inner.popup_hovered = false;
+            inner.pinned = false;
         }
         active
     }
@@ -565,10 +716,10 @@ impl WindowPreview {
             active.preview_items = items;
         }
         active.shown_at = Instant::now();
-        let (button_hovered, popup_hovered) = {
+        let (button_hovered, popup_hovered, pinned) = {
             let mut inner = self.inner.borrow_mut();
             inner.active = Some(active);
-            (inner.button_hovered, inner.popup_hovered)
+            (inner.button_hovered, inner.popup_hovered, inner.pinned)
         };
         {
             let inner = self.inner.borrow();
@@ -577,7 +728,7 @@ impl WindowPreview {
                 active.popover.popup();
             }
         }
-        if !button_hovered && !popup_hovered {
+        if !pinned && !button_hovered && !popup_hovered {
             self.schedule_close();
         }
     }
@@ -589,6 +740,7 @@ impl WindowPreview {
         let mut inner = self.inner.borrow_mut();
         inner.button_hovered = false;
         inner.popup_hovered = false;
+        inner.pinned = false;
     }
 
     fn schedule_close(&self) {
@@ -596,7 +748,10 @@ impl WindowPreview {
         self.close_timer.schedule(WINDOW_PREVIEW_HIDE_MS, move || {
             let should_close = {
                 let inner = this.inner.borrow();
-                inner.active.is_some() && !inner.button_hovered && !inner.popup_hovered
+                inner.active.is_some()
+                    && !inner.pinned
+                    && !inner.button_hovered
+                    && !inner.popup_hovered
             };
             if should_close {
                 this.dismiss();
@@ -604,14 +759,19 @@ impl WindowPreview {
         });
     }
 
-    fn on_popup_closed(&self, app_id: &str) {
+    fn on_popup_closed(&self, app_id: &str, popover: &gtk::Popover) {
         let matched = {
             let mut inner = self.inner.borrow_mut();
-            if inner.active.as_ref().is_some_and(|a| a.app_id == app_id) {
+            if inner
+                .active
+                .as_ref()
+                .is_some_and(|a| a.app_id == app_id && a.popover == *popover)
+            {
                 inner.active = None;
                 inner.pending_app = None;
                 inner.button_hovered = false;
                 inner.popup_hovered = false;
+                inner.pinned = false;
                 true
             } else {
                 false
@@ -623,6 +783,7 @@ impl WindowPreview {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_preview_now(
         &self,
         app_id: &str,
@@ -633,6 +794,7 @@ impl WindowPreview {
         thumbnails: &PreviewThumbnails,
         button_hovered: bool,
         popup_hovered: bool,
+        pinned: bool,
     ) {
         if !uses_multi_window_preview(entry) {
             return;
@@ -653,10 +815,12 @@ impl WindowPreview {
             });
             inner.button_hovered = button_hovered;
             inner.popup_hovered = popup_hovered;
+            inner.pinned = pinned;
+            inner.recently_dismissed = None;
         }
         popup.popover.set_can_target(true);
         popup.popover.popup();
-        if !button_hovered && !popup_hovered {
+        if !pinned && !button_hovered && !popup_hovered {
             // Keep the restored preview from lingering if the pointer already
             // left while the snapshot update was in flight.
             self.schedule_close();
@@ -786,7 +950,7 @@ fn build_window_preview_popup(
     popover.connect_closed({
         let preview = preview.clone();
         let app_id = entry.app_id.clone();
-        move |_| preview.on_popup_closed(&app_id)
+        move |popover| preview.on_popup_closed(&app_id, popover)
     });
     WindowPreviewPopup {
         popover,
@@ -886,9 +1050,45 @@ fn window_preview_row(
         open.connect_clicked(move |_| {
             callback(&item.focus_action());
             preview.dismiss();
+            preview.clear_toggle_memory();
         });
     }
     row.append(&open);
+
+    // Per-row minimize/restore: toggles this exact window without touching
+    // the rest of the group. A minimized row restores through focus, matching
+    // the compositor's restore-on-focus contract.
+    let toggle = Button::new();
+    toggle.add_css_class("tupai-window-preview-minimize");
+    toggle.set_valign(Align::Center);
+    toggle.set_can_focus(false);
+    toggle.set_focus_on_click(false);
+    toggle.set_child(Some(&Image::from_icon_name(if item.minimized {
+        "window-restore-symbolic"
+    } else {
+        "window-minimize-symbolic"
+    })));
+    let toggle_label = if item.minimized {
+        format!("Restore {}", item.title)
+    } else {
+        format!("Minimize {}", item.title)
+    };
+    toggle.update_property(&[gtk::accessible::Property::Label(&toggle_label)]);
+    toggle.set_tooltip_text(Some(if item.minimized {
+        "Restore"
+    } else {
+        "Minimize"
+    }));
+    {
+        let item = item.clone();
+        let callback = on_activate.clone();
+        toggle.connect_clicked(move |_| {
+            // Keep the popup alive so the snapshot can rebuild the row's
+            // state; the popover closes itself if the group shrinks to one.
+            callback(&item.toggle_action());
+        });
+    }
+    row.append(&toggle);
 
     let close = Button::with_label("×");
     close.add_css_class("tupai-window-preview-close");
@@ -1802,10 +2002,24 @@ impl BottomPanel {
             // Autohide is off so mapping the popover cannot synthesize a
             // leave/enter loop on the hovered slot; dismiss outside clicks
             // from the panel surface without taking a grab or focus.
+            //
+            // A press on a taskbar slot is the slot's own toggle: keep the
+            // toggle-off memory so the same press closes the list instead of
+            // reopening it. Any other press forgets it.
             let preview = panel.preview.clone();
+            let panel_for_pick = panel.clone();
             let click = gtk::GestureClick::new();
             click.set_propagation_phase(gtk::PropagationPhase::Capture);
-            click.connect_pressed(move |_, _, _, _| preview.dismiss());
+            click.connect_pressed(move |gesture, _, x, y| {
+                preview.dismiss_for_press();
+                let on_slot = gesture
+                    .widget()
+                    .and_then(|root| root.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|picked| panel_for_pick.is_panel_content_trigger(&picked));
+                if !on_slot {
+                    preview.clear_toggle_memory();
+                }
+            });
             panel.root.add_controller(click);
         }
         panel
@@ -1821,7 +2035,9 @@ impl BottomPanel {
 
     /// Closes the hover window preview and cancels its pending timers.
     pub fn dismiss_window_preview(&self) {
-        self.preview.dismiss();
+        // Shell-level capture handlers call this on the same press that
+        // reaches a taskbar slot, so keep toggle-off memory for that press.
+        self.preview.dismiss_for_press();
     }
 
     /// True when `picked` belongs to the clock button or right-hand tray cluster.
@@ -2691,16 +2907,37 @@ fn build_taskbar_slot(
         let click_taskbar = taskbar.clone();
         let callback = on_activate.clone();
         let click_preview = preview.clone();
+        let click_thumbs = thumbnails.clone();
         let app_id = app_id.clone();
         let feedback = button.clone();
         button.connect_clicked(move |_| {
-            let action = click_taskbar.borrow().activate(&app_id);
-            click_preview.dismiss();
-            if let Some(action) = action {
-                if matches!(action, TaskbarAction::Launch(_)) {
-                    flash_taskbar_launch_feedback(&feedback);
+            let click = click_taskbar.borrow().click(&app_id);
+            match click {
+                Some(TaskbarClick::ToggleWindowList) => {
+                    // Multi-window groups open (or toggle off) the same
+                    // window-list popover the hover switcher uses. Never
+                    // minimize the focused member or guess a target here.
+                    let Some(entry) = taskbar_entry(&click_taskbar, &app_id) else {
+                        click_preview.dismiss();
+                        return;
+                    };
+                    click_preview.toggle(
+                        &entry.app_id,
+                        &feedback,
+                        &entry,
+                        &callback,
+                        &entry.icon,
+                        &click_thumbs,
+                    );
                 }
-                callback(&action);
+                Some(TaskbarClick::Activate(action)) => {
+                    click_preview.dismiss();
+                    if matches!(action, TaskbarAction::Launch(_)) {
+                        flash_taskbar_launch_feedback(&feedback);
+                    }
+                    callback(&action);
+                }
+                None => click_preview.dismiss(),
             }
         });
     }
@@ -3135,33 +3372,67 @@ fn build_slot_menu(
     title.set_margin_bottom(4);
     content.append(&title);
 
-    let activate_label = if entry.focused() {
-        "Minimize"
-    } else if entry.running() {
-        "Focus"
-    } else {
-        "Launch"
-    };
-    let activate_icon = if entry.focused() {
-        "window-minimize-symbolic"
-    } else {
-        "focus-windows-symbolic"
-    };
-    let activate = menu_button(activate_label, activate_icon);
-    {
-        let taskbar = taskbar.clone();
-        let on_activate = on_activate.clone();
-        let app_id = entry.app_id.clone();
-        let popover = popover.clone();
-        activate.connect_clicked(move |_| {
-            let action = taskbar.borrow().activate(&app_id);
-            if let Some(action) = action {
-                on_activate(&action);
+    if uses_multi_window_preview(entry) {
+        // One menu row per window so a right-click on a multi-window slot can
+        // target a specific window instead of only the guessed primary one.
+        let heading = label(
+            &format!("{} windows", entry.windows.len()),
+            Some("tupai-caption"),
+        );
+        heading.set_margin_top(4);
+        content.append(&heading);
+        for item in entry.preview_items().unwrap_or_default() {
+            let row = menu_button(
+                &format!("{} · {}", item.title, item.workspace_tag),
+                if item.focused {
+                    "window-restore-symbolic"
+                } else {
+                    "focus-windows-symbolic"
+                },
+            );
+            row.add_css_class("tupai-window-list-item");
+            if item.focused {
+                row.add_css_class("tupai-window-list-focused");
             }
-            popover.popdown();
-        });
+            {
+                let on_activate = on_activate.clone();
+                let popover = popover.clone();
+                row.connect_clicked(move |_| {
+                    on_activate(&item.focus_action());
+                    popover.popdown();
+                });
+            }
+            content.append(&row);
+        }
+    } else {
+        let activate_label = if entry.focused() {
+            "Minimize"
+        } else if entry.running() {
+            "Focus"
+        } else {
+            "Launch"
+        };
+        let activate_icon = if entry.focused() {
+            "window-minimize-symbolic"
+        } else {
+            "focus-windows-symbolic"
+        };
+        let activate = menu_button(activate_label, activate_icon);
+        {
+            let taskbar = taskbar.clone();
+            let on_activate = on_activate.clone();
+            let app_id = entry.app_id.clone();
+            let popover = popover.clone();
+            activate.connect_clicked(move |_| {
+                let action = taskbar.borrow().activate(&app_id);
+                if let Some(action) = action {
+                    on_activate(&action);
+                }
+                popover.popdown();
+            });
+        }
+        content.append(&activate);
     }
-    content.append(&activate);
 
     if let Some(window) = entry.primary_window() {
         let targets = workspace_move_targets(window.workspace, pins.workspace_count());
@@ -4555,6 +4826,355 @@ mod tests {
             (PREVIEW_SHEET_WIDTH..=PREVIEW_SHEET_WIDTH + 32).contains(&sheet_w),
             "preview sheet natural width {nat_w}/{sheet_w} escaped compact range"
         );
+    }
+
+    #[gtk::test]
+    fn window_list_rows_expose_focus_minimize_and_close_controls() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let mut focused = run_window(1, "First", 1);
+        focused.focused = true;
+        let mut minimized = run_window(2, "Second", 2);
+        minimized.minimized = true;
+        minimized.visible = false;
+        let entry = TaskbarEntry {
+            app_id: "foot".into(),
+            name: "Foot".into(),
+            icon: "foot".into(),
+            pinned: false,
+            windows: vec![focused, minimized],
+        };
+        let actions: Rc<RefCell<Vec<TaskbarAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let log = actions.clone();
+        let on_activate: Rc<dyn Fn(&TaskbarAction)> =
+            Rc::new(move |action| log.borrow_mut().push(action.clone()));
+        let anchor = Button::new();
+        let thumbnails: PreviewThumbnails = Rc::new(RefCell::new(None));
+        let preview = WindowPreview::new();
+        let popup = build_window_preview_popup(
+            &anchor,
+            &entry,
+            "foot",
+            &on_activate,
+            &thumbnails,
+            &preview,
+        );
+        let rows = descendant_buttons(&popup.rows.clone().upcast());
+        // Each row contributes an open button, a minimize/restore button and a
+        // close button.
+        assert_eq!(rows.len(), 6);
+        let opens: Vec<&Button> = rows
+            .iter()
+            .filter(|b| b.has_css_class("tupai-window-preview-open"))
+            .collect();
+        let toggles: Vec<&Button> = rows
+            .iter()
+            .filter(|b| b.has_css_class("tupai-window-preview-minimize"))
+            .collect();
+        let closes: Vec<&Button> = rows
+            .iter()
+            .filter(|b| b.has_css_class("tupai-window-preview-close"))
+            .collect();
+        assert_eq!((opens.len(), toggles.len(), closes.len()), (2, 2, 2));
+
+        // Focus the second window from its row.
+        opens[1].emit_by_name::<()>("clicked", &[]);
+        // Minimize the focused first window from its row.
+        toggles[0].emit_by_name::<()>("clicked", &[]);
+        // Restore the minimized second window from its row.
+        toggles[1].emit_by_name::<()>("clicked", &[]);
+        // Close the first window from its row.
+        closes[0].emit_by_name::<()>("clicked", &[]);
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[
+                TaskbarAction::Focus(2),
+                TaskbarAction::Minimize(1),
+                TaskbarAction::Focus(2),
+                TaskbarAction::CloseWindow(1),
+            ]
+        );
+        assert_eq!(
+            toggles[1].tooltip_text().as_deref(),
+            Some("Restore"),
+            "a minimized row offers restore"
+        );
+        assert_eq!(toggles[0].tooltip_text().as_deref(), Some("Minimize"));
+        popup.popover.unparent();
+    }
+
+    #[gtk::test]
+    fn slot_menu_lists_each_window_for_multi_window_groups() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let mut focused = run_window(1, "First", 1);
+        focused.focused = true;
+        let entry = TaskbarEntry {
+            app_id: "foot".into(),
+            name: "Foot".into(),
+            icon: "foot".into(),
+            pinned: false,
+            windows: vec![focused, run_window(2, "Second", 2)],
+        };
+        let app = app("foot");
+        let taskbar = Rc::new(RefCell::new(crate::taskbar::Taskbar::new(vec![app.clone()])));
+        let pins = PinState::new(vec![app.clone()]);
+        let apps = vec![app.clone()];
+        let actions: Rc<RefCell<Vec<TaskbarAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let log = actions.clone();
+        let on_activate: Rc<dyn Fn(&TaskbarAction)> =
+            Rc::new(move |action| log.borrow_mut().push(action.clone()));
+        let anchor: gtk::Widget = Button::new().upcast();
+        let (popover, content) = build_slot_menu(
+            &anchor,
+            &entry,
+            &taskbar,
+            &on_activate,
+            &pins,
+            &apps,
+            Some(&app),
+        );
+        let buttons = descendant_buttons(&content.clone().upcast());
+        let window_rows: Vec<&Button> = buttons
+            .iter()
+            .filter(|b| b.has_css_class("tupai-window-list-item"))
+            .collect();
+        assert_eq!(window_rows.len(), 2, "one menu row per window");
+        assert!(window_rows[0].has_css_class("tupai-window-list-focused"));
+        assert!(!window_rows[1].has_css_class("tupai-window-list-focused"));
+
+        window_rows[1].emit_by_name::<()>("clicked", &[]);
+        assert_eq!(actions.borrow().as_slice(), &[TaskbarAction::Focus(2)]);
+        // The single-window menu keeps its classic activate row.
+        let single = TaskbarEntry {
+            app_id: "foot".into(),
+            name: "Foot".into(),
+            icon: "foot".into(),
+            pinned: false,
+            windows: vec![run_window(3, "Only", 1)],
+        };
+        let (popover_single, content_single) = build_slot_menu(
+            &anchor,
+            &single,
+            &taskbar,
+            &on_activate,
+            &pins,
+            &apps,
+            Some(&app),
+        );
+        let single_buttons = descendant_buttons(&content_single.clone().upcast());
+        assert!(
+            single_buttons
+                .iter()
+                .all(|b| !b.has_css_class("tupai-window-list-item")),
+            "single-window menus keep the direct activate row"
+        );
+        popover.unparent();
+        popover_single.unparent();
+    }
+
+    #[gtk::test]
+    fn multi_window_click_toggles_the_window_list_and_pins_it() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let window = gtk::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let pins = PinState::new(vec![app("foot")]);
+        panel.set_pins(pins.clone(), vec![app("foot")]);
+        panel.set_taskbar(&pins.pinned(), |_| {});
+        panel.set_windows(vec![
+            run_window(1, "First", 1),
+            run_window(2, "Second", 2),
+        ]);
+        assert!(pump_until(|| panel.widget().is_mapped()));
+        let button = taskbar_slot_button(&panel, 0);
+        button.emit_by_name::<()>("clicked", &[]);
+        let preview = panel.preview.clone();
+        assert_eq!(
+            preview.active_app().as_deref(),
+            Some("foot"),
+            "first click opens the window list"
+        );
+        assert!(preview.is_pinned(), "click-opened list stays pinned");
+        assert!(!preview.has_pending_timers());
+
+        // Hover leave must not schedule a close for a click-pinned list.
+        preview.hover_leave("foot");
+        assert!(!preview.has_pending_timers());
+
+        // Clicking the same slot again toggles it off.
+        button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(preview.active_app(), None);
+        assert!(!preview.is_pinned());
+
+        // A third click opens it again immediately (toggle memory cleared).
+        button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(preview.active_app().as_deref(), Some("foot"));
+        panel.dismiss_window_preview();
+        assert_eq!(preview.active_app(), None);
+        window.destroy();
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn multi_window_slot_click_never_minimizes_or_focuses_a_guess() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let window = gtk::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let actions: Rc<RefCell<Vec<TaskbarAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let log = actions.clone();
+        let pins = PinState::new(vec![app("foot")]);
+        panel.set_pins(pins.clone(), vec![app("foot")]);
+        panel.set_taskbar(&pins.pinned(), move |action| log.borrow_mut().push(action.clone()));
+        let mut focused = run_window(1, "First", 1);
+        focused.focused = true;
+        panel.set_windows(vec![focused, run_window(2, "Second", 2)]);
+        assert!(pump_until(|| panel.widget().is_mapped()));
+        let button = taskbar_slot_button(&panel, 0);
+        button.emit_by_name::<()>("clicked", &[]);
+        assert!(
+            actions.borrow().is_empty(),
+            "a multi-window slot click opens the list instead of minimizing"
+        );
+        assert_eq!(panel.preview.active_app().as_deref(), Some("foot"));
+        panel.dismiss_window_preview();
+        window.destroy();
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn single_window_slot_click_still_minimizes_and_closes_preview() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let window = gtk::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let actions: Rc<RefCell<Vec<TaskbarAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let log = actions.clone();
+        let pins = PinState::new(vec![app("foot")]);
+        panel.set_pins(pins.clone(), vec![app("foot")]);
+        panel.set_taskbar(&pins.pinned(), move |action| log.borrow_mut().push(action.clone()));
+        let mut focused = run_window(1, "Only", 1);
+        focused.focused = true;
+        panel.set_windows(vec![focused]);
+        assert!(pump_until(|| panel.widget().is_mapped()));
+        let button = taskbar_slot_button(&panel, 0);
+        button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(actions.borrow().as_slice(), &[TaskbarAction::Minimize(1)]);
+        assert_eq!(panel.preview.active_app(), None);
+        window.destroy();
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn multi_window_list_closes_when_the_group_shrinks_or_changes() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let window = gtk::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let pins = PinState::new(vec![app("foot")]);
+        panel.set_pins(pins.clone(), vec![app("foot")]);
+        panel.set_taskbar(&pins.pinned(), |_| {});
+        panel.set_windows(vec![
+            run_window(1, "First", 1),
+            run_window(2, "Second", 2),
+        ]);
+        assert!(pump_until(|| panel.widget().is_mapped()));
+        let button = taskbar_slot_button(&panel, 0);
+        button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(panel.preview.active_app().as_deref(), Some("foot"));
+
+        // A focus change inside the group updates rows in place; the list
+        // stays open and the new state is reflected.
+        let mut focused = run_window(1, "First", 1);
+        focused.focused = true;
+        panel.set_windows(vec![focused, run_window(2, "Second", 2)]);
+        assert_eq!(panel.preview.active_app().as_deref(), Some("foot"));
+        let items = panel.preview.inner.borrow().active.as_ref().unwrap().preview_items.clone();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].focused);
+        assert!(!items[1].focused);
+
+        // Closing one window leaves a single-window slot: the list must close.
+        panel.set_windows(vec![run_window(1, "First", 1)]);
+        assert_eq!(panel.preview.active_app(), None);
+        window.destroy();
+        clock.stop();
+    }
+
+    #[gtk::test]
+    fn multi_window_list_pins_hover_opened_list_and_switches_slots_cleanly() {
+        let _gtk = crate::gtk_test_lock::lock();
+        let clock = Clock::new();
+        let panel = BottomPanel::new(&clock);
+        let window = gtk::Window::new();
+        window.set_child(Some(panel.widget()));
+        window.present();
+        let pins = PinState::new(vec![app("foot"), app("other")]);
+        panel.set_pins(pins.clone(), pins.pinned());
+        panel.set_taskbar(&pins.pinned(), |_| {});
+        let mut other = run_window(3, "Other 1", 1);
+        other.app_id = "other".into();
+        let mut other2 = run_window(4, "Other 2", 1);
+        other2.app_id = "other".into();
+        panel.set_windows(vec![
+            run_window(1, "First", 1),
+            run_window(2, "Second", 2),
+            other,
+            other2,
+        ]);
+        assert!(pump_until(|| panel.widget().is_mapped()));
+        let preview = panel.preview.clone();
+        let foot_button = taskbar_slot_button(&panel, 0);
+        let other_button = taskbar_slot_button(&panel, 1);
+        let foot_entry = panel.taskbar.borrow().entries()[0].clone();
+        let _other_entry = panel.taskbar.borrow().entries()[1].clone();
+        let on_activate = panel.on_activate.borrow().clone().expect("callback");
+        let thumbs = panel.thumbnails.clone();
+
+        // Hover-open then click: the list becomes pinned instead of closing.
+        preview.hover_enter(
+            &foot_entry.app_id,
+            &foot_button,
+            &foot_entry,
+            &on_activate,
+            &foot_entry.icon,
+            &thumbs,
+        );
+        assert!(pump_until(|| preview.active_app().is_some()));
+        assert!(!preview.is_pinned());
+        foot_button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(preview.active_app().as_deref(), Some("foot"));
+        assert!(preview.is_pinned(), "clicking a hover-opened list pins it");
+
+        // Clicking the other slot switches the list without lingering state.
+        other_button.emit_by_name::<()>("clicked", &[]);
+        assert_eq!(preview.active_app().as_deref(), Some("other"));
+        assert!(preview.is_pinned());
+
+        // Hover must not replace a click-pinned list.
+        preview.hover_enter(
+            &foot_entry.app_id,
+            &foot_button,
+            &foot_entry,
+            &on_activate,
+            &foot_entry.icon,
+            &thumbs,
+        );
+        assert_eq!(
+            preview.active_app().as_deref(),
+            Some("other"),
+            "hover must not replace a click-pinned list"
+        );
+        panel.dismiss_window_preview();
+        window.destroy();
+        clock.stop();
     }
 
     #[gtk::test]

@@ -1248,6 +1248,10 @@ popover.tupai-window-preview > contents {
   opacity: 0.62;
 }
 
+.tupai-window-preview-row.tupai-window-preview-minimized .tupai-window-preview-minimize {
+  opacity: 0.62;
+}
+
 .tupai-window-preview-scroller {
   background-color: transparent;
 }
@@ -1286,6 +1290,30 @@ popover.tupai-window-preview > contents {
 .tupai-window-preview-state.tupai-window-preview-state-minimized {
   background-color: alpha(@cr_text, 0.12);
   color: @cr_text_muted;
+}
+
+.tupai-window-preview-minimize {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @cr_text_muted;
+}
+
+.tupai-window-preview-minimize:hover {
+  background-color: @cr_hover;
+  color: @cr_text;
+}
+
+.tupai-window-preview-minimize:focus,
+.tupai-window-preview-minimize:focus-visible {
+  background-color: transparent;
+  outline: none;
+  box-shadow: none;
 }
 
 .tupai-window-preview-close {

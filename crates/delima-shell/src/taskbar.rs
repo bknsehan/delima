@@ -577,11 +577,38 @@ impl WindowPreviewItem {
         TaskbarAction::Focus(self.id)
     }
 
+    /// The per-row minimize/restore button.
+    ///
+    /// A minimized window is restored through focus, matching the compositor's
+    /// restore-on-focus contract; any other row minimizes that exact window
+    /// without first stealing focus.
+    #[must_use]
+    pub fn toggle_action(&self) -> TaskbarAction {
+        if self.minimized {
+            TaskbarAction::Focus(self.id)
+        } else {
+            TaskbarAction::Minimize(self.id)
+        }
+    }
+
     /// The per-row close button asks the compositor to close this window.
     #[must_use]
     pub fn close_action(&self) -> TaskbarAction {
         TaskbarAction::CloseWindow(self.id)
     }
+}
+
+/// What a taskbar slot click asks the panel to do.
+///
+/// Single-window slots keep the classic launch/focus/minimize rules. A group
+/// with more than one window asks the panel to toggle its window list instead
+/// of immediately minimizing the focused member or guessing a target window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskbarClick {
+    /// Run the direct single-window action.
+    Activate(TaskbarAction),
+    /// Open or toggle the slot's window list popover.
+    ToggleWindowList,
 }
 
 /// What a click on a taskbar slot asks for.
@@ -743,10 +770,45 @@ impl Taskbar {
         Some(Self::action_for(&entry, self.active_workspace))
     }
 
-    /// Windows-style click rules for one slot.
+    /// Resolves the panel click behaviour for the slot keyed by `app_id`.
+    #[must_use]
+    pub fn click(&self, app_id: &str) -> Option<TaskbarClick> {
+        let entry = self
+            .entries()
+            .into_iter()
+            .find(|entry| entry.app_id == app_id)?;
+        Some(Self::click_for(&entry, self.active_workspace))
+    }
+
+    /// Click rule for one slot.
+    ///
+    /// Single-window slots keep the classic launch/focus/minimize toggle.
+    /// Multi-window groups open their window list instead: minimizing the
+    /// focused member would bury the other windows and focusing one blindly
+    /// would ignore the user's intent to pick. The list rows then expose exact
+    /// focus, minimize/restore and close actions for every window, including
+    /// groups where nothing is focused or every window is minimized.
+    ///
+    /// Transient-child priority stays in [`Self::action_for`] for direct
+    /// actions (context menu, DnD hover, keyboard activation), so a focused
+    /// parent with an active dialog never gets minimized over the dialog.
+    #[must_use]
+    pub fn click_for(entry: &TaskbarEntry, active_workspace: usize) -> TaskbarClick {
+        if uses_multi_window_preview(entry) {
+            TaskbarClick::ToggleWindowList
+        } else {
+            TaskbarClick::Activate(Self::action_for(entry, active_workspace))
+        }
+    }
+
+    /// Direct activation rules for one slot.
+    ///
+    /// This is the action used by explicit menu rows and other callers that
+    /// already chose a window. Panel slot clicks go through [`Self::click_for`]
+    /// so multi-window groups get the window list instead.
     ///
     /// A transient child always wins over its parent: while the app group is
-    /// active, clicking the slot focuses the topmost child dialog instead of
+    /// active, activating the slot focuses the topmost child dialog instead of
     /// minimizing the parent and burying the dialog behind it.
     #[must_use]
     pub fn action_for(entry: &TaskbarEntry, active_workspace: usize) -> TaskbarAction {
@@ -1323,6 +1385,105 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_single_window_keeps_launch_focus_and_minimize_rules() {
+        let idle = taskbar(vec![app("foot", "Foot")], Vec::new());
+        assert_eq!(
+            idle.click("foot"),
+            Some(TaskbarClick::Activate(TaskbarAction::Launch(
+                "foot".into()
+            )))
+        );
+
+        let background = taskbar(vec![app("foot", "Foot")], vec![window(4, "foot", 1)]);
+        assert_eq!(
+            background.click("foot"),
+            Some(TaskbarClick::Activate(TaskbarAction::Focus(4)))
+        );
+
+        let mut focused = window(4, "foot", 1);
+        focused.focused = true;
+        let focused = taskbar(vec![app("foot", "Foot")], vec![focused]);
+        assert_eq!(
+            focused.click("foot"),
+            Some(TaskbarClick::Activate(TaskbarAction::Minimize(4)))
+        );
+
+        let mut minimized = window(9, "foot", 2);
+        minimized.minimized = true;
+        minimized.visible = false;
+        let minimized = taskbar(vec![app("foot", "Foot")], vec![minimized]);
+        assert_eq!(
+            minimized.click("foot"),
+            Some(TaskbarClick::Activate(TaskbarAction::Focus(9)))
+        );
+        assert_eq!(minimized.click("missing"), None);
+    }
+
+    #[test]
+    fn clicking_a_multi_window_group_toggles_the_window_list() {
+        // Focused, unfocused, and all-minimized groups all open the list; the
+        // focused member is never minimized by the slot click itself.
+        let mut focused = window(4, "foot", 1);
+        focused.focused = true;
+        let group = taskbar(
+            vec![app("foot", "Foot")],
+            vec![focused.clone(), window(5, "foot", 2)],
+        );
+        assert_eq!(group.click("foot"), Some(TaskbarClick::ToggleWindowList));
+
+        let unfocused = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(4, "foot", 1), window(5, "foot", 2)],
+        );
+        assert_eq!(
+            unfocused.click("foot"),
+            Some(TaskbarClick::ToggleWindowList)
+        );
+
+        let mut minimized_a = window(4, "foot", 1);
+        minimized_a.minimized = true;
+        minimized_a.visible = false;
+        let mut minimized_b = window(5, "foot", 2);
+        minimized_b.minimized = true;
+        minimized_b.visible = false;
+        let minimized = taskbar(
+            vec![app("foot", "Foot")],
+            vec![minimized_a, minimized_b],
+        );
+        assert_eq!(
+            minimized.click("foot"),
+            Some(TaskbarClick::ToggleWindowList)
+        );
+
+        // The active workspace never changes the click intent for a group.
+        let mut cross = taskbar(
+            vec![app("foot", "Foot")],
+            vec![window(4, "foot", 1), window(5, "foot", 2)],
+        );
+        cross.set_active_workspace(2);
+        assert_eq!(cross.click("foot"), Some(TaskbarClick::ToggleWindowList));
+    }
+
+    #[test]
+    fn transient_child_priority_is_preserved_for_direct_actions_and_safe_on_click() {
+        let mut parent = window(1, "io.delima.DelimaFiles", 1);
+        parent.focused = true;
+        let group = taskbar(Vec::new(), vec![parent, child(2, 1, "", 1)]);
+        // Direct activation still hands focus to the dialog instead of
+        // minimizing the focused parent over it.
+        assert_eq!(
+            group.activate("io.delima.DelimaFiles"),
+            Some(TaskbarAction::Focus(2))
+        );
+        // A slot click opens the list without minimizing anything, so the
+        // active dialog cannot be buried behind its parent.
+        assert_eq!(
+            group.click("io.delima.DelimaFiles"),
+            Some(TaskbarClick::ToggleWindowList)
+        );
+    }
+
+    #[test]
     fn focus_prefers_windows_on_the_active_workspace() {
         let mut taskbar = taskbar(
             vec![app("foot", "Foot")],
@@ -1593,20 +1754,68 @@ mod tests {
 
     #[test]
     fn preview_rows_select_focus_and_close_actions_for_their_window() {
+        let mut focused = window(7, "foot", 1);
+        focused.focused = true;
+        let mut minimized = window(8, "foot", 2);
+        minimized.minimized = true;
+        minimized.visible = false;
         let entry = taskbar(
             vec![app("foot", "Foot")],
-            vec![window(7, "foot", 1), window(8, "foot", 2)],
+            vec![focused, minimized],
         )
         .entries()[0]
             .clone();
         let items = entry.preview_items().expect("multi-window preview");
         assert_eq!(items[0].focus_action(), TaskbarAction::Focus(7));
+        assert_eq!(items[0].toggle_action(), TaskbarAction::Minimize(7));
         assert_eq!(items[0].close_action(), TaskbarAction::CloseWindow(7));
         assert_eq!(items[1].focus_action(), TaskbarAction::Focus(8));
+        assert_eq!(
+            items[1].toggle_action(),
+            TaskbarAction::Focus(8),
+            "a minimized row restores through focus"
+        );
         assert_eq!(items[1].close_action(), TaskbarAction::CloseWindow(8));
         assert_eq!(entry.accessible_label(), "Foot — 2 windows");
         // Single-window slots keep the plain tooltip label.
         let single = taskbar(vec![app("foot", "Foot")], vec![window(9, "foot", 1)]).entries();
         assert_eq!(single[0].accessible_label(), "foot #9\nFoot");
+    }
+
+    #[test]
+    fn cross_workspace_multi_window_state_and_indicators_stay_accurate() {
+        let mut active = window(1, "foot", 1);
+        active.focused = true;
+        active.visible = true;
+        let mut elsewhere = window(2, "foot", 2);
+        elsewhere.visible = false;
+        let mut minimized = window(3, "foot", 3);
+        minimized.minimized = true;
+        minimized.visible = false;
+        let taskbar = taskbar(
+            vec![app("foot", "Foot")],
+            vec![active, elsewhere, minimized],
+        );
+        let entry = taskbar.entries()[0].clone();
+        assert!(entry.focused());
+        assert!(!entry.minimized());
+        assert!(!entry.hidden());
+        assert_eq!(taskbar.click("foot"), Some(TaskbarClick::ToggleWindowList));
+
+        let items = entry.preview_items().expect("three windows");
+        assert_eq!(items[0].workspace_tag, "WS 1");
+        assert_eq!(items[0].state_label, Some("Focused"));
+        assert!(items[0].focused);
+        assert!(!items[0].minimized);
+
+        assert_eq!(items[1].workspace_tag, "WS 2");
+        assert_eq!(items[1].state_label, Some("Other workspace"));
+        assert!(!items[1].focused);
+        assert!(!items[1].minimized);
+
+        assert_eq!(items[2].workspace_tag, "WS 3");
+        assert_eq!(items[2].state_label, Some("Minimized"));
+        assert!(!items[2].focused);
+        assert!(items[2].minimized);
     }
 }
