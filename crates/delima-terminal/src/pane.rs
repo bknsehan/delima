@@ -2290,9 +2290,18 @@ impl TerminalPane {
                 button.add_css_class("tupai-popover-row");
                 button.set_sensitive(enabled);
                 let popover = popover.clone();
+                let run_before_popdown = matches!(label, "Copy" | "Copy Link" | "Copy Path");
                 button.connect_clicked(move |_| {
-                    popover.popdown();
-                    action();
+                    if run_before_popdown {
+                        // Publish CLIPBOARD while the popup surface still holds
+                        // keyboard focus, otherwise Wayland rejects SetSelection
+                        // while GTK keeps the text locally.
+                        action();
+                        popover.popdown();
+                    } else {
+                        popover.popdown();
+                        action();
+                    }
                 });
                 body.append(&button);
             }

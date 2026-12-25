@@ -1241,21 +1241,14 @@ impl TerminalWindow {
                 None => return,
             }
         };
-        // A split pane whose shell exits is collapsed away cleanly so the
-        // surviving sibling takes its place. A lone pane stays visible so its
-        // final output is readable; the tab title marks it.
+        // A split pane whose shell exits collapses away cleanly so the
+        // surviving sibling takes its place; the last pane in a tab closes
+        // that tab, and the last tab closes the window.
         if count > 1 {
             self.close_pane(id);
             return;
         }
-        {
-            let mut tabs = self.inner.tabs.borrow_mut();
-            if let Some(state) = tabs.get_mut(index) {
-                let title = state.tab.title().to_owned();
-                state.tab.set_title(format!("{title} [exited]"));
-            }
-        }
-        self.render_tabstrip();
+        self.close_tab_now(index);
     }
 
     /// Rebuilds the widget tree for tab `index` from its pane tree.
