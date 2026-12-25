@@ -5,6 +5,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use std::path::PathBuf;
+
+use delima_system::{mock, win};
+use delima_win::runner;
 use delima_win::ui::WinWindow;
 use delima_win::{
     APP_ID, APP_NAME, ICON_NAME, CliOptions, LaunchRequest, application_run_args, usage,
@@ -32,10 +36,60 @@ fn activate(application: &gtk::Application, request: Option<LaunchRequest>) {
     window.present();
 }
 
+fn try_direct_launch(request: &LaunchRequest) -> bool {
+    if mock() {
+        return false;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(glib::home_dir);
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let paths = win::paths_with(xdg.as_deref(), Some(&home)).unwrap_or_else(|| {
+        let root = home.join(".local/share/delima-win");
+        win::WinPaths {
+            prefixes: root.join("prefixes"),
+            config: root.join("config.conf"),
+            root,
+        }
+    });
+    let config = runner::load_config(&paths.config);
+    let app_path = runner::normalize_app_path(&request.path);
+    let Some(profile) = config.profile(&app_path) else {
+        return false;
+    };
+    let prefix_matches = request
+        .prefix
+        .as_deref()
+        .is_none_or(|prefix| prefix == profile.prefix);
+    let runner_matches = request
+        .runner
+        .as_deref()
+        .is_none_or(|runner_id| runner_id == profile.runner);
+    if !prefix_matches || !runner_matches {
+        return false;
+    }
+    let probe = win::probe();
+    if runner::resolve_runner(&probe, &profile.runner).is_none() {
+        return false;
+    }
+    if runner::ensure_prefix(&paths, &profile.prefix).is_err() {
+        return false;
+    }
+    runner::spawn_profile_detached(profile, &probe, &paths, Some(&home)).is_ok()
+}
+
 fn main() -> glib::ExitCode {
     let options = CliOptions::parse(std::env::args_os().skip(1));
     if options.help {
         print!("{}", usage());
+        return glib::ExitCode::SUCCESS;
+    }
+
+    // Launching a saved game/app shortcut starts the process directly without
+    // opening the Windows Apps manager window.
+    if let Some(request) = options.request()
+        && try_direct_launch(&request)
+    {
         return glib::ExitCode::SUCCESS;
     }
 

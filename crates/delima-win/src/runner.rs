@@ -122,6 +122,18 @@ pub fn default_runner_id(probe: &WinProbe) -> Option<String> {
     detected_runners(probe).into_iter().next().map(|runner| runner.id)
 }
 
+/// Preferred global default runner from `config` when installed, otherwise
+/// falls back to [`default_runner_id`].
+#[must_use]
+pub fn default_runner_id_for(probe: &WinProbe, config: &WinConfig) -> Option<String> {
+    if let Some(saved) = config.default_runner.as_deref()
+        && resolve_runner(probe, saved).is_some()
+    {
+        return Some(saved.to_string());
+    }
+    default_runner_id(probe)
+}
+
 /// Validates a named prefix using the same rules as
 /// [`delima_system::win::prefix_dir`].
 #[must_use]
@@ -389,6 +401,12 @@ pub struct LaunchProfile {
     pub toggles: LaunchToggles,
     /// Extra arguments passed to the application.
     pub args: Vec<String>,
+    /// Custom `KEY=VALUE` environment overrides (e.g. `WINEDLLOVERRIDES`).
+    pub custom_env: Vec<(String, String)>,
+    /// Optional extracted or user-chosen icon path (`.png`, `.ico`, `.svg`).
+    pub icon_path: Option<PathBuf>,
+    /// Whether this profile is categorized as a game (`Categories=Game;`).
+    pub is_game: bool,
 }
 
 impl LaunchProfile {
@@ -403,8 +421,50 @@ impl LaunchProfile {
             prefix: prefix.into(),
             toggles: LaunchToggles::default(),
             args: Vec::new(),
+            custom_env: Vec::new(),
+            icon_path: None,
+            is_game: false,
         }
     }
+}
+
+/// Validates an environment variable key name.
+fn valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Parses `KEY=VALUE` entries separated by newlines or semicolons.
+pub fn parse_env_vars(input: &str) -> Result<Vec<(String, String)>, String> {
+    let mut vars = Vec::new();
+    for raw in input.split(['\n', ';']) {
+        let entry = raw.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("Invalid environment entry \"{entry}\" (expected KEY=VALUE)."));
+        };
+        let key = key.trim();
+        if !valid_env_key(key) {
+            return Err(format!("Invalid environment variable name \"{key}\"."));
+        }
+        vars.push((key.to_string(), value.trim().to_string()));
+    }
+    Ok(vars)
+}
+
+/// Formats custom environment entries for the UI form.
+#[must_use]
+pub fn format_env_vars(vars: &[(String, String)]) -> String {
+    vars.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Parses a shell-style argument string supporting single and double quotes.
@@ -488,9 +548,12 @@ pub fn format_arguments(arguments: &[String]) -> String {
         .join(" ")
 }
 
-/// Persistent profiles keyed by normalized application path.
+/// Persistent profiles and global runner preference keyed by normalized path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WinConfig {
+    /// Optional global default runner (`wine`, `wine64`, `proton:<build>`),
+    /// shared with `delima-settings` via the `default_runner=` key.
+    pub default_runner: Option<String>,
     /// Saved launch profiles.
     pub profiles: BTreeMap<PathBuf, LaunchProfile>,
 }
@@ -529,8 +592,29 @@ fn decode_text(encoded: &str) -> Option<String> {
 #[must_use]
 pub fn serialize_config(config: &WinConfig) -> String {
     let mut text = String::from("# delima-win profiles v1\n");
+    if let Some(default_runner) = config
+        .default_runner
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        text.push_str("default_runner=");
+        text.push_str(default_runner);
+        text.push('\n');
+    }
     for profile in config.profiles.values() {
         let args = profile.args.join("\u{1f}");
+        let custom_env = profile
+            .custom_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let icon = profile
+            .icon_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         text.push_str("profile=");
         text.push_str(&encode_text(&profile.app_path.to_string_lossy()));
         text.push('|');
@@ -543,6 +627,12 @@ pub fn serialize_config(config: &WinConfig) -> String {
         text.push_str(&profile.toggles.flags());
         text.push('|');
         text.push_str(&encode_text(&args));
+        text.push('|');
+        text.push_str(&encode_text(&custom_env));
+        text.push('|');
+        text.push_str(&encode_text(&icon));
+        text.push('|');
+        text.push(if profile.is_game { '1' } else { '0' });
         text.push('\n');
     }
     text
@@ -557,11 +647,18 @@ pub fn parse_config(text: &str) -> WinConfig {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some(default_runner) = trimmed.strip_prefix("default_runner=") {
+            let value = default_runner.trim();
+            if !value.is_empty() {
+                config.default_runner = Some(value.to_string());
+            }
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix("profile=") else {
             continue;
         };
         let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() != 6 {
+        if parts.len() < 6 {
             continue;
         }
         let Some(path_text) = decode_text(parts[0]) else {
@@ -592,6 +689,25 @@ pub fn parse_config(text: &str) -> WinConfig {
                 .map(ToString::to_string)
                 .collect()
         };
+        let custom_env = parts
+            .get(6)
+            .and_then(|encoded| decode_text(encoded))
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                text.split('\u{1f}')
+                    .filter_map(|entry| {
+                        let (k, v) = entry.split_once('=')?;
+                        valid_env_key(k).then(|| (k.to_string(), v.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let icon_path = parts
+            .get(7)
+            .and_then(|encoded| decode_text(encoded))
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from);
+        let is_game = parts.get(8).is_some_and(|flag| *flag == "1");
         let profile = LaunchProfile {
             app_path: path.clone(),
             name,
@@ -599,6 +715,9 @@ pub fn parse_config(text: &str) -> WinConfig {
             prefix,
             toggles,
             args,
+            custom_env,
+            icon_path,
+            is_game,
         };
         config.profiles.insert(path, profile);
     }
@@ -704,6 +823,208 @@ pub fn ensure_prefix(paths: &WinPaths, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Effective `WINEPREFIX` directory for `prefix`.
+///
+/// Proton prefixes nest the real Windows tree under `<prefix>/pfx`, so
+/// `winetricks` must target that subdirectory instead of creating a parallel
+/// empty Wine prefix at `<prefix>`.
+#[must_use]
+pub fn effective_wineprefix(paths: &WinPaths, prefix: &str) -> Option<PathBuf> {
+    let dir = win::prefix_dir(paths, prefix)?;
+    let pfx = dir.join("pfx");
+    if pfx.is_dir() {
+        Some(pfx)
+    } else {
+        Some(dir)
+    }
+}
+
+/// Resolves the Wine/Proton `dosdevices` directory for `prefix`.
+///
+/// Prefers `<prefix>/pfx/dosdevices` for Proton prefixes when present, falling
+/// back to `<prefix>/dosdevices` for standard Wine prefixes.
+#[must_use]
+pub fn dosdevices_dir(paths: &WinPaths, prefix: &str) -> Option<PathBuf> {
+    let dir = win::prefix_dir(paths, prefix)?;
+    let pfx_dos = dir.join("pfx/dosdevices");
+    if pfx_dos.is_dir() || dir.join("pfx").is_dir() {
+        Some(pfx_dos)
+    } else {
+        Some(dir.join("dosdevices"))
+    }
+}
+
+/// Reserved Windows drive letters that must not be overwritten or removed.
+#[must_use]
+pub fn is_reserved_drive(letter: char) -> bool {
+    matches!(letter.to_ascii_lowercase(), 'c' | 'z')
+}
+
+/// Lists mapped drive symlinks (`A:`..=`Z:`) inside `prefix`'s `dosdevices`.
+#[must_use]
+pub fn list_drive_mappings(paths: &WinPaths, prefix: &str) -> Vec<(char, PathBuf)> {
+    let Some(dos) = dosdevices_dir(paths, prefix) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dos) else {
+        return Vec::new();
+    };
+    let mut drives = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let bytes = name.as_bytes();
+        if bytes.len() != 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(entry.path()) {
+            drives.push(((bytes[0] as char).to_ascii_uppercase(), target));
+        }
+    }
+    drives.sort_by_key(|(letter, _)| *letter);
+    drives
+}
+
+/// Picks the first unused drive letter in `'D'..='Y'`.
+#[must_use]
+pub fn next_free_drive_letter(existing: &[(char, PathBuf)]) -> Option<char> {
+    ('D'..='Y').find(|candidate| !existing.iter().any(|(letter, _)| *letter == *candidate))
+}
+
+/// Creates or replaces a `dosdevices/<letter>:` symlink pointing at `target`.
+///
+/// Refuses reserved letters (`C:`, `Z:`), non-directory targets, and
+/// non-symlink collisions.
+pub fn set_drive_mapping(
+    paths: &WinPaths,
+    prefix: &str,
+    letter: char,
+    target: &Path,
+) -> Result<PathBuf, String> {
+    if !letter.is_ascii_alphabetic() {
+        return Err(format!("Invalid drive letter \"{letter}\"."));
+    }
+    if is_reserved_drive(letter) {
+        return Err(format!(
+            "Drive {}: is managed by Wine/Proton and cannot be replaced.",
+            letter.to_ascii_uppercase()
+        ));
+    }
+    if !target.is_dir() {
+        return Err(format!("Target path is not a directory: {}", target.display()));
+    }
+    let dos = dosdevices_dir(paths, prefix)
+        .ok_or_else(|| format!("Invalid prefix name \"{prefix}\"."))?;
+    fs::create_dir_all(&dos)
+        .map_err(|error| format!("Could not create {}: {error}", dos.display()))?;
+    let link = dos.join(format!("{}:", letter.to_ascii_lowercase()));
+    if let Ok(meta) = fs::symlink_metadata(&link) {
+        if !meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to replace non-symlink entry: {}",
+                link.display()
+            ));
+        }
+        fs::remove_file(&link)
+            .map_err(|error| format!("Could not replace {}: {error}", link.display()))?;
+    }
+    std::os::unix::fs::symlink(target, &link)
+        .map_err(|error| format!("Could not map {}: to {}: {error}", letter.to_ascii_uppercase(), target.display()))?;
+    Ok(link)
+}
+
+/// Removes a custom `dosdevices/<letter>:` symlink without touching its target.
+pub fn remove_drive_mapping(
+    paths: &WinPaths,
+    prefix: &str,
+    letter: char,
+) -> Result<bool, String> {
+    if !letter.is_ascii_alphabetic() || is_reserved_drive(letter) {
+        return Err(format!(
+            "Drive {}: cannot be removed.",
+            letter.to_ascii_uppercase()
+        ));
+    }
+    let dos = dosdevices_dir(paths, prefix)
+        .ok_or_else(|| format!("Invalid prefix name \"{prefix}\"."))?;
+    let link = dos.join(format!("{}:", letter.to_ascii_lowercase()));
+    let Ok(meta) = fs::symlink_metadata(&link) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to remove non-symlink entry: {}",
+            link.display()
+        ));
+    }
+    fs::remove_file(&link)
+        .map_err(|error| format!("Could not remove {}: {error}", link.display()))?;
+    Ok(true)
+}
+
+/// Discovers mounted Linux directories under `/mnt`, `/run/media/$USER`, and
+/// `/media/$USER` for quick one-click drive mapping.
+#[must_use]
+pub fn detected_mount_paths() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/mnt")];
+    if let Some(user) = std::env::var_os("USER").filter(|u| !u.is_empty()) {
+        roots.push(PathBuf::from("/run/media").join(&user));
+        roots.push(PathBuf::from("/media").join(&user));
+    }
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Whether any saved profile other than `excluding` uses `prefix`.
+#[must_use]
+pub fn is_prefix_shared(config: &WinConfig, prefix: &str, excluding: &Path) -> bool {
+    let target = normalize_app_path(excluding);
+    config
+        .profiles
+        .values()
+        .any(|profile| profile.prefix == prefix && normalize_app_path(&profile.app_path) != target)
+}
+
+/// Deletes a named isolated prefix directory strictly under `paths.prefixes`.
+///
+/// Returns `Ok(false)` if the directory does not exist.
+pub fn remove_prefix(paths: &WinPaths, name: &str) -> Result<bool, String> {
+    let dir = win::prefix_dir(paths, name)
+        .ok_or_else(|| format!("Invalid prefix name \"{name}\"."))?;
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let canon_root = fs::canonicalize(&paths.prefixes)
+        .map_err(|error| format!("Could not inspect {}: {error}", paths.prefixes.display()))?;
+    let canon_dir = fs::canonicalize(&dir)
+        .map_err(|error| format!("Could not inspect {}: {error}", dir.display()))?;
+    if canon_dir.parent() != Some(canon_root.as_path()) || !canon_dir.is_dir() {
+        return Err(format!(
+            "Refusing to remove prefix outside {}: {}",
+            paths.prefixes.display(),
+            dir.display()
+        ));
+    }
+    fs::remove_dir_all(&canon_dir)
+        .map_err(|error| format!("Could not remove prefix {}: {error}", canon_dir.display()))?;
+    Ok(true)
+}
+
 fn env_assignment(key: &str, value: impl AsRef<OsStr>) -> OsString {
     let mut out = OsString::from(key);
     out.push("=");
@@ -744,6 +1065,9 @@ pub fn build_launch_command(
             for (key, value) in profile.toggles.env_vars() {
                 args.push(OsString::from(format!("{key}={value}")));
             }
+            for (key, value) in &profile.custom_env {
+                args.push(OsString::from(format!("{key}={value}")));
+            }
             args.push(binary.into_os_string());
             if is_msi_path(&profile.app_path) {
                 args.push(OsString::from("msiexec"));
@@ -760,6 +1084,9 @@ pub fn build_launch_command(
                 ));
             }
             for (key, value) in profile.toggles.env_vars() {
+                args.push(OsString::from(format!("{key}={value}")));
+            }
+            for (key, value) in &profile.custom_env {
                 args.push(OsString::from(format!("{key}={value}")));
             }
             args.push(launcher.into_os_string());
@@ -792,7 +1119,25 @@ pub enum LaunchOutcome {
     },
 }
 
-/// Spawns `profile` unless mocked.
+/// Directory storing per-app launch logs (`$XDG_DATA_HOME/delima-win/logs`).
+#[must_use]
+pub fn logs_dir(paths: &WinPaths) -> PathBuf {
+    paths.root.join("logs")
+}
+
+/// Log file path for a profile's stdout/stderr output.
+#[must_use]
+pub fn launch_log_path(paths: &WinPaths, profile: &LaunchProfile) -> PathBuf {
+    let source = if profile.name.trim().is_empty() {
+        app_name(&profile.app_path)
+    } else {
+        profile.name.clone()
+    };
+    logs_dir(paths).join(format!("{}.log", slugify(&source)))
+}
+
+/// Spawns `profile` unless mocked, setting working directory to the executable's
+/// parent directory and logging stdout/stderr to [`launch_log_path`].
 ///
 /// The live spawn is always gated behind [`delima_system::mock`] as well as the
 /// explicit `mocked` flag, so tests and self-test runs never start real Wine or
@@ -804,16 +1149,81 @@ pub fn launch_profile(
     home: Option<&Path>,
     mocked: bool,
 ) -> Result<LaunchOutcome, String> {
+    launch_profile_monitored(profile, probe, paths, home, mocked, |_, _| {})
+}
+
+/// Spawns `profile` detached using `std::process::Command`, without requiring
+/// a GTK/GApplication main loop.
+///
+/// Used by `delima-win`'s direct shortcut path so clicking a game launcher
+/// starts the game immediately without opening the Windows Apps manager window.
+pub fn spawn_profile_detached(
+    profile: &LaunchProfile,
+    probe: &WinProbe,
+    paths: &WinPaths,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let command = build_launch_command(profile, probe, paths, home)?;
+    let log_path = launch_log_path(paths, profile);
+    let _ = fs::create_dir_all(logs_dir(paths));
+    let mut process = std::process::Command::new(&command.program);
+    process.args(&command.args);
+    if let Some(parent) = profile.app_path.parent().filter(|p| p.is_dir()) {
+        process.current_dir(parent);
+    }
+    if let Ok(file) = fs::File::create(&log_path) {
+        if let Ok(err_file) = file.try_clone() {
+            process.stderr(std::process::Stdio::from(err_file));
+        }
+        process.stdout(std::process::Stdio::from(file));
+    } else {
+        process.stdout(std::process::Stdio::null());
+        process.stderr(std::process::Stdio::null());
+    }
+    process.stdin(std::process::Stdio::null());
+    process
+        .spawn()
+        .map_err(|error| format!("Could not launch {}: {error}", command.display()))?;
+    Ok(log_path)
+}
+
+/// Same as [`launch_profile`], calling `on_exit(status, log_path)` asynchronously
+/// when the spawned process terminates.
+pub fn launch_profile_monitored<F>(
+    profile: &LaunchProfile,
+    probe: &WinProbe,
+    paths: &WinPaths,
+    home: Option<&Path>,
+    mocked: bool,
+    on_exit: F,
+) -> Result<LaunchOutcome, String>
+where
+    F: FnOnce(i32, PathBuf) + 'static,
+{
     let command = build_launch_command(profile, probe, paths, home)?;
     let label = command.display();
     if mocked || mock() {
         return Ok(LaunchOutcome::Mocked { command: label });
     }
+    let log_path = launch_log_path(paths, profile);
+    let _ = fs::create_dir_all(logs_dir(paths));
+    let launcher = gtk::gio::SubprocessLauncher::new(gtk::gio::SubprocessFlags::STDERR_MERGE);
+    if let Some(parent) = profile.app_path.parent().filter(|p| p.is_dir()) {
+        launcher.set_cwd(parent);
+    }
+    launcher.set_stdout_file_path(Some(&log_path));
     let mut argv: Vec<OsString> = vec![OsString::from(command.program)];
     argv.extend(command.args.iter().cloned());
     let borrowed: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
-    gtk::gio::Subprocess::newv(&borrowed, gtk::gio::SubprocessFlags::NONE)
+    let subprocess = launcher
+        .spawn(&borrowed)
         .map_err(|error| format!("Could not launch {label}: {error}"))?;
+    let wait_process = subprocess.clone();
+    subprocess.wait_async(gtk::gio::Cancellable::NONE, move |result| {
+        if result.is_ok() {
+            on_exit(wait_process.exit_status(), log_path);
+        }
+    });
     Ok(LaunchOutcome::Launched { command: label })
 }
 
@@ -884,6 +1294,17 @@ pub fn desktop_shortcut_contents(profile: &LaunchProfile) -> String {
         desktop_exec_quote(&profile.runner),
         desktop_exec_quote(&profile.app_path.to_string_lossy())
     );
+    let icon = profile
+        .icon_path
+        .as_ref()
+        .map(|path| desktop_text(&path.to_string_lossy()))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "delima-win".to_string());
+    let categories = if profile.is_game {
+        "Game;"
+    } else {
+        "System;Utility;"
+    };
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
@@ -891,14 +1312,22 @@ Version=1.0\n\
 Name={}\n\
 Comment=Launch {} with DELIMA Windows Apps\n\
 Exec={}\n\
-Icon=delima-win\n\
+Icon={}\n\
 Terminal=false\n\
-Categories=System;Utility;\n\
+Categories={}\n\
 StartupNotify=true\n",
         desktop_text(&name),
         desktop_text(&name),
-        exec
+        exec,
+        icon,
+        categories
     )
+}
+
+/// Directory storing icons extracted from Windows executables.
+#[must_use]
+pub fn icons_dir(paths: &WinPaths) -> PathBuf {
+    paths.root.join("icons")
 }
 
 /// Writes `.local/share/applications/delima-win-<slug>.desktop` for `profile`.
@@ -906,6 +1335,39 @@ pub fn write_desktop_shortcut(home: &Path, profile: &LaunchProfile) -> Result<Pa
     let path = desktop_shortcut_path(home, profile);
     atomic_write(&path, desktop_shortcut_contents(profile).as_bytes())?;
     Ok(path)
+}
+
+/// Extracts an icon from `profile.app_path` when `profile.icon_path` is unset,
+/// then writes the `.desktop` shortcut referencing it.
+pub fn write_desktop_shortcut_with_icon(
+    home: &Path,
+    paths: &WinPaths,
+    profile: &mut LaunchProfile,
+) -> Result<PathBuf, String> {
+    if profile.icon_path.is_none() {
+        let slug = slugify(if profile.name.trim().is_empty() {
+            "app"
+        } else {
+            &profile.name
+        });
+        profile.icon_path = crate::icon::extract_exe_icon(
+            &profile.app_path,
+            &icons_dir(paths),
+            &slug,
+        );
+    }
+    write_desktop_shortcut(home, profile)
+}
+
+/// Removes the `.desktop` shortcut for `profile` if present.
+pub fn remove_desktop_shortcut(home: &Path, profile: &LaunchProfile) -> Result<bool, String> {
+    let path = desktop_shortcut_path(home, profile);
+    if !path.exists() {
+        return Ok(false);
+    }
+    fs::remove_file(&path)
+        .map_err(|error| format!("Could not remove {}: {error}", path.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1176,5 +1638,102 @@ mod tests {
         assert!(is_msi_path(Path::new("/tmp/A.msi")));
         assert!(is_supported_windows_app(Path::new("/tmp/A.Msi")));
         assert!(!is_supported_windows_app(Path::new("/tmp/A.zip")));
+    }
+
+    #[test]
+    fn custom_env_icon_game_and_default_runner_round_trip() {
+        let mut config = WinConfig {
+            default_runner: Some("proton:GE-Proton10-4".into()),
+            profiles: BTreeMap::new(),
+        };
+        let app = PathBuf::from("/games/silver/SilverPalace.exe");
+        let mut profile = LaunchProfile::new(&app, "proton:GE-Proton10-4", "silver");
+        profile.name = "Silver Palace".into();
+        profile.custom_env = parse_env_vars("WINEDLLOVERRIDES=dinput8=n,b; PROTON_LOG=1").unwrap();
+        profile.icon_path = Some(PathBuf::from("/home/u/.local/share/delima-win/icons/silver.png"));
+        profile.is_game = true;
+        config.upsert(profile.clone());
+
+        let parsed = parse_config(&serialize_config(&config));
+        assert_eq!(parsed.default_runner.as_deref(), Some("proton:GE-Proton10-4"));
+        let loaded = parsed.profile(&app).expect("profile round-trip");
+        assert_eq!(loaded, &profile);
+
+        let desktop = desktop_shortcut_contents(loaded);
+        assert!(desktop.contains("Icon=/home/u/.local/share/delima-win/icons/silver.png"));
+        assert!(desktop.contains("Categories=Game;"));
+        assert_eq!(
+            format_env_vars(&loaded.custom_env),
+            "WINEDLLOVERRIDES=dinput8=n,b; PROTON_LOG=1"
+        );
+        assert!(parse_env_vars("BAD_ENTRY").is_err());
+        assert!(parse_env_vars("1BAD=value").is_err());
+    }
+
+    #[test]
+    fn drive_mappings_work_for_proton_and_protect_reserved_letters() {
+        let fixture = Fixture::new("drives");
+        let paths = fixture.paths();
+        let target = fixture.root.join("second-drive");
+        fs::create_dir_all(&target).unwrap();
+        let prefix_dir = ensure_prefix(&paths, "sp").unwrap();
+        fs::create_dir_all(prefix_dir.join("pfx/dosdevices")).unwrap();
+        let dos = dosdevices_dir(&paths, "sp").unwrap();
+        assert_eq!(dos, prefix_dir.join("pfx/dosdevices"));
+        assert_eq!(effective_wineprefix(&paths, "sp").unwrap(), prefix_dir.join("pfx"));
+        let wine_dir = ensure_prefix(&paths, "plain-wine").unwrap();
+        assert_eq!(effective_wineprefix(&paths, "plain-wine").unwrap(), wine_dir);
+
+        assert!(set_drive_mapping(&paths, "sp", 'C', &target).is_err());
+        assert!(set_drive_mapping(&paths, "sp", 'z', &target).is_err());
+        assert!(remove_drive_mapping(&paths, "sp", 'c').is_err());
+        assert!(set_drive_mapping(&paths, "sp", 'D', &fixture.root.join("missing")).is_err());
+
+        set_drive_mapping(&paths, "sp", 'D', &target).unwrap();
+        let list = list_drive_mappings(&paths, "sp");
+        assert_eq!(list, vec![('D', target.clone())]);
+        assert_eq!(next_free_drive_letter(&list), Some('E'));
+
+        assert!(remove_drive_mapping(&paths, "sp", 'D').unwrap());
+        assert!(list_drive_mappings(&paths, "sp").is_empty());
+        assert!(target.is_dir(), "removing mapping must never delete target");
+        assert!(!remove_drive_mapping(&paths, "sp", 'D').unwrap());
+    }
+
+    #[test]
+    fn prefix_removal_checks_sharing_and_bounds() {
+        let fixture = Fixture::new("rm-prefix");
+        let paths = fixture.paths();
+        let a = fixture.root.join("a.exe");
+        let b = fixture.root.join("b.exe");
+        let mut config = WinConfig::default();
+        config.upsert(LaunchProfile::new(&a, "wine", "shared"));
+        config.upsert(LaunchProfile::new(&b, "wine", "shared"));
+        assert!(is_prefix_shared(&config, "shared", &a));
+        config.remove(&b);
+        assert!(!is_prefix_shared(&config, "shared", &a));
+
+        let dir = ensure_prefix(&paths, "shared").unwrap();
+        assert!(dir.is_dir());
+        assert!(remove_prefix(&paths, "../escape").is_err());
+        assert!(remove_prefix(&paths, "shared").unwrap());
+        assert!(!dir.exists());
+        assert!(!remove_prefix(&paths, "shared").unwrap());
+    }
+
+    #[test]
+    fn legacy_six_field_config_line_still_parses() {
+        let path = encode_text("/tmp/old.exe");
+        let name = encode_text("Old App");
+        let runner = encode_text("wine");
+        let prefix = encode_text("old");
+        let args = encode_text("");
+        let text = format!("profile={path}|{name}|{runner}|{prefix}||{args}\n");
+        let parsed = parse_config(&text);
+        let profile = parsed.profile(Path::new("/tmp/old.exe")).expect("legacy profile");
+        assert_eq!(profile.name, "Old App");
+        assert!(profile.custom_env.is_empty());
+        assert_eq!(profile.icon_path, None);
+        assert!(!profile.is_game);
     }
 }

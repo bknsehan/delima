@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod icon;
 pub mod runner;
+pub mod runners_mgr;
 pub mod tricks;
 pub mod ui;
 

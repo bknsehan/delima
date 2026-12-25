@@ -21,13 +21,14 @@ use tupai::{
 use crate::runner::{
     self, LaunchOutcome, LaunchProfile, LaunchToggles, TOGGLE_SPECS, WinConfig,
 };
+use crate::runners_mgr::{self, ReleaseAsset, RunnerSource};
 use crate::tricks::{self, ProcessOutcome, StreamProcess, TricksTool};
 use crate::{APP_NAME, LaunchRequest};
 
 struct AppState {
     paths: WinPaths,
     home: PathBuf,
-    probe: WinProbe,
+    probe: RefCell<WinProbe>,
     mocked: bool,
     config: RefCell<WinConfig>,
 }
@@ -60,6 +61,23 @@ enum TricksPanel {
     Available(TricksWidgets),
 }
 
+struct RunnersWidgets {
+    default_dropdown: DropDown,
+    default_ids: RefCell<Vec<String>>,
+    installed_box: GtkBox,
+    source_dropdown: DropDown,
+    fetch_button: Button,
+    release_dropdown: DropDown,
+    releases: RefCell<Vec<ReleaseAsset>>,
+    install_button: Button,
+    cancel_button: Button,
+    refresh_button: Button,
+    status_label: Label,
+    log_buffer: gtk::TextBuffer,
+    log_view: TextView,
+    suppress_default_notify: Cell<bool>,
+}
+
 pub struct WinWindow {
     window: TupaiWindow,
     state: Rc<AppState>,
@@ -68,12 +86,34 @@ pub struct WinWindow {
     prefixes_box: GtkBox,
     prefix_entry: Entry,
     create_prefix_button: Button,
+    prefix_status_label: Label,
     status_label: Label,
+    runners: RunnersWidgets,
+    runner_process: RefCell<Option<StreamProcess>>,
+    runner_busy: Cell<bool>,
     tricks: TricksPanel,
     pending_commands: RefCell<VecDeque<delima_system::Command>>,
     running_process: RefCell<Option<StreamProcess>>,
     install_running: Cell<bool>,
     self_weak: RefCell<Weak<Self>>,
+}
+
+fn load_image_from_path(image: &gtk::Image, path: &Path, size: i32) {
+    // GTK 4.24's Image::from_file misroutes `.ico` files through GtkSvg, producing
+    // a blank paintable. Decoding via GdkTexture handles `.ico`/`.png`/`.jpg`
+    // cleanly; fall back to set_from_file for SVG/other formats.
+    if let Ok(texture) = gtk::gdk::Texture::from_filename(path) {
+        image.set_paintable(Some(&texture));
+    } else {
+        image.set_from_file(Some(path));
+    }
+    image.set_pixel_size(size);
+}
+
+fn image_from_path(path: &Path, size: i32) -> gtk::Image {
+    let image = gtk::Image::new();
+    load_image_from_path(&image, path, size);
+    image
 }
 
 fn clear_container(container: &GtkBox) {
@@ -144,11 +184,118 @@ fn component_prefix_names(paths: &WinPaths, config: &WinConfig) -> Vec<String> {
     names
 }
 
+fn build_runners_page() -> (GtkBox, RunnersWidgets) {
+    let page = page_box();
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title = page_title("Wine & Proton Runners");
+    title.set_hexpand(true);
+    let refresh_button = Button::with_label("Refresh");
+    refresh_button.add_css_class(style::SECONDARY);
+    header.append(&title);
+    header.append(&refresh_button);
+    page.append(&header);
+
+    let intro = caption_label(
+        "Set the global default runner or install GE-Proton, Proton-CachyOS (v9/v10/v11), and DW-Proton directly into ~/.local/share/Steam/compatibilitytools.d/ so Steam, Settings, and Windows Apps all detect them.",
+    );
+    intro.set_wrap(true);
+    page.append(&intro);
+
+    let default_card = TupaiCard::new();
+    default_card.add(&card_title("Global Default Runner"));
+    let default_dropdown = DropDown::from_strings(&["No Wine or Proton runner detected"]);
+    default_dropdown.set_hexpand(true);
+    default_dropdown.update_property(&[gtk::accessible::Property::Label("Global default runner")]);
+    default_card.add(&form_row("Default runner", &default_dropdown));
+    page.append(default_card.widget());
+
+    let installed_card = TupaiCard::new();
+    installed_card.add(&card_title("Installed Runners"));
+    let installed_box = GtkBox::new(Orientation::Vertical, 6);
+    installed_box.set_hexpand(true);
+    installed_card.add(&installed_box);
+    page.append(installed_card.widget());
+
+    let install_card = TupaiCard::new();
+    install_card.add(&card_title("Install Proton from GitHub"));
+    let source_labels: Vec<&str> = RunnerSource::ALL.iter().map(|s| s.label()).collect();
+    let source_dropdown = DropDown::from_strings(&source_labels);
+    source_dropdown.set_hexpand(true);
+    source_dropdown.update_property(&[gtk::accessible::Property::Label("Proton source")]);
+    let source_row = GtkBox::new(Orientation::Horizontal, 8);
+    source_row.append(&source_dropdown);
+    let fetch_button = Button::with_label("Fetch Releases");
+    fetch_button.add_css_class(style::SECONDARY);
+    source_row.append(&fetch_button);
+    install_card.add(&form_row("Source", &source_row));
+
+    let release_dropdown = DropDown::from_strings(&["Click \"Fetch Releases\" to load versions"]);
+    release_dropdown.set_hexpand(true);
+    release_dropdown.set_sensitive(false);
+    release_dropdown.update_property(&[gtk::accessible::Property::Label("Proton release")]);
+    install_card.add(&form_row("Version", &release_dropdown));
+
+    let actions = GtkBox::new(Orientation::Horizontal, 8);
+    let install_button = Button::with_label("Install Selected");
+    install_button.add_css_class(style::PRIMARY);
+    install_button.set_sensitive(false);
+    let cancel_button = Button::with_label("Cancel");
+    cancel_button.add_css_class(style::DESTRUCTIVE);
+    cancel_button.set_sensitive(false);
+    actions.append(&install_button);
+    actions.append(&cancel_button);
+    install_card.add(&actions);
+
+    let status_label = caption_label("Ready.");
+    status_label.set_wrap(true);
+    status_label.set_selectable(true);
+    install_card.add(&status_label);
+
+    let log_buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
+    let log_view = TextView::builder()
+        .buffer(&log_buffer)
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .wrap_mode(WrapMode::WordChar)
+        .build();
+    log_view.update_property(&[gtk::accessible::Property::Label("Runner installation log")]);
+    let log_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .propagate_natural_height(false)
+        .min_content_height(130)
+        .child(&log_view)
+        .build();
+    install_card.add(&log_scroll);
+    page.append(install_card.widget());
+
+    (
+        page,
+        RunnersWidgets {
+            default_dropdown,
+            default_ids: RefCell::new(Vec::new()),
+            installed_box,
+            source_dropdown,
+            fetch_button,
+            release_dropdown,
+            releases: RefCell::new(Vec::new()),
+            install_button,
+            cancel_button,
+            refresh_button,
+            status_label,
+            log_buffer,
+            log_view,
+            suppress_default_notify: Cell::new(false),
+        },
+    )
+}
+
 fn build_components_page(state: &Rc<AppState>) -> (GtkBox, TricksPanel) {
     let page = page_box();
     page.append(&page_title("Components"));
 
-    let winetricks_missing = state.probe.winetricks.is_none();
+    let winetricks_missing = state.probe.borrow().winetricks.is_none();
     let mut info_label = None;
     if winetricks_missing {
         let card = TupaiCard::new();
@@ -171,7 +318,7 @@ fn build_components_page(state: &Rc<AppState>) -> (GtkBox, TricksPanel) {
         info_label = Some(body);
     }
 
-    let Some(tool) = tricks::available_tool(&state.probe) else {
+    let Some(tool) = tricks::available_tool(&state.probe.borrow()) else {
         return (
             page,
             TricksPanel::Unavailable {
@@ -338,7 +485,7 @@ impl WinWindow {
         let state = Rc::new(AppState {
             paths,
             home,
-            probe,
+            probe: RefCell::new(probe),
             mocked,
             config: RefCell::new(config),
         });
@@ -349,6 +496,7 @@ impl WinWindow {
         sidebar.add_heading("Manage");
         let apps_item = sidebar.add_item("applications-system-symbolic", "Applications");
         let prefixes_item = sidebar.add_item("folder-symbolic", "Prefixes");
+        let runners_item = sidebar.add_item("applications-games-symbolic", "Runners");
         let components_item = sidebar.add_item("emblem-system-symbolic", "Components");
         apps_item.set_selected(true);
         window.set_sidebar(&sidebar);
@@ -367,10 +515,14 @@ impl WinWindow {
         let apps_header = GtkBox::new(Orientation::Horizontal, 8);
         let apps_heading = page_title("Saved Applications");
         apps_heading.set_hexpand(true);
+        let add_game_button = Button::with_label("Add Game");
+        add_game_button.add_css_class(style::PRIMARY);
+        add_game_button.set_tooltip_text(Some("Add a Windows game with Game category and icon"));
         let open_button = Button::with_label("Open .exe / .msi");
-        open_button.add_css_class(style::PRIMARY);
+        open_button.add_css_class(style::SECONDARY);
         open_button.set_tooltip_text(Some("Choose a Windows .exe or .msi to launch"));
         apps_header.append(&apps_heading);
+        apps_header.append(&add_game_button);
         apps_header.append(&open_button);
         apps_page.append(&apps_header);
         let apps_hint = caption_label(
@@ -408,7 +560,15 @@ impl WinWindow {
         let prefixes_box = GtkBox::new(Orientation::Vertical, 8);
         prefixes_box.set_hexpand(true);
         prefixes_page.append(&scrolled(&prefixes_box));
+        let prefix_status_label = caption_label("Ready.");
+        prefix_status_label.set_wrap(true);
+        prefix_status_label.set_selectable(true);
+        prefixes_page.append(&prefix_status_label);
         stack.add_named(&prefixes_page, Some("prefixes"));
+
+        // --- Runners page ------------------------------------------------
+        let (runners_page, runners) = build_runners_page();
+        stack.add_named(&scrolled(&runners_page), Some("runners"));
 
         // --- Components page ---------------------------------------------
         let (components_page, tricks) = build_components_page(&state);
@@ -424,7 +584,11 @@ impl WinWindow {
             prefixes_box,
             prefix_entry,
             create_prefix_button,
+            prefix_status_label,
             status_label,
+            runners,
+            runner_process: RefCell::new(None),
+            runner_busy: Cell::new(false),
             tricks,
             pending_commands: RefCell::new(VecDeque::new()),
             running_process: RefCell::new(None),
@@ -435,16 +599,26 @@ impl WinWindow {
 
         wire_sidebar(&window_rc, &apps_item, "apps");
         wire_sidebar(&window_rc, &prefixes_item, "prefixes");
+        wire_sidebar(&window_rc, &runners_item, "runners");
         wire_sidebar(&window_rc, &components_item, "components");
 
         {
             let weak = Rc::downgrade(&window_rc);
-            open_button.connect_clicked(move |_| {
+            add_game_button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
-                    window.open_file_picker();
+                    window.open_file_picker_with_game(true);
                 }
             });
         }
+        {
+            let weak = Rc::downgrade(&window_rc);
+            open_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.open_file_picker_with_game(false);
+                }
+            });
+        }
+        window_rc.wire_runners();
         {
             let weak = Rc::downgrade(&window_rc);
             window_rc.create_prefix_button.connect_clicked(move |_| {
@@ -472,6 +646,7 @@ impl WinWindow {
 
         window_rc.refresh_profiles();
         window_rc.refresh_prefixes();
+        window_rc.refresh_runners();
         window_rc.refresh_component_prefixes();
         if let Some(request) = request {
             window_rc.handle_request(request);
@@ -507,7 +682,7 @@ impl WinWindow {
                 .is_none_or(|runner| runner == profile.runner);
             prefix_matches
                 && runner_matches
-                && runner::resolve_runner(&self.state.probe, &profile.runner).is_some()
+                && runner::resolve_runner(&self.state.probe.borrow(), &profile.runner).is_some()
         });
         if can_direct {
             if let Some(profile) = saved {
@@ -519,22 +694,38 @@ impl WinWindow {
         self.open_launch_dialog(&app_path, request.prefix.as_deref(), request.runner.as_deref());
     }
 
-    fn launch_saved(&self, profile: &LaunchProfile) {
+    fn launch_saved(self: &Rc<Self>, profile: &LaunchProfile) {
         if !self.state.effective_mocked() {
             if let Err(error) = runner::ensure_prefix(&self.state.paths, &profile.prefix) {
                 self.set_status(error);
                 return;
             }
         }
-        match runner::launch_profile(
+        let weak = Rc::downgrade(self);
+        let name = profile.name.clone();
+        match runner::launch_profile_monitored(
             profile,
-            &self.state.probe,
+            &self.state.probe.borrow(),
             &self.state.paths,
             Some(&self.state.home),
             self.state.mocked,
+            move |status, log_path| {
+                if let Some(window) = weak.upgrade() {
+                    if status == 0 {
+                        window.set_status(format!("{name} exited (code 0). Log: {}", log_path.display()));
+                    } else {
+                        window.set_status(format!("{name} exited with code {status}. Log: {}", log_path.display()));
+                    }
+                }
+            },
         ) {
             Ok(LaunchOutcome::Launched { command }) => {
-                self.set_status(format!("Launched {}: {command}", profile.name));
+                let log = runner::launch_log_path(&self.state.paths, profile);
+                self.set_status(format!(
+                    "Launched {}: {command}  (log: {})",
+                    profile.name,
+                    log.display()
+                ));
             }
             Ok(LaunchOutcome::Mocked { command }) => {
                 self.set_status(format!("Mock launch {}: {command}", profile.name));
@@ -543,10 +734,14 @@ impl WinWindow {
         }
     }
 
-    fn open_file_picker(self: &Rc<Self>) {
+    fn open_file_picker_with_game(self: &Rc<Self>, mark_as_game: bool) {
         let parent = self.window.window().clone();
         let picker = TupaiFilePicker::new(Some(&parent), TupaiFilePickerMode::OpenFiles);
-        picker.set_title("Open Windows Application");
+        picker.set_title(if mark_as_game {
+            "Add Windows Game"
+        } else {
+            "Open Windows Application"
+        });
         picker.set_accept_label("Choose");
         picker.set_filters(&[
             TupaiFileFilter {
@@ -568,7 +763,7 @@ impl WinWindow {
         picker.connect_accept(move |paths| {
             if let Some(path) = paths.first() {
                 if let Some(window) = weak.upgrade() {
-                    window.open_launch_dialog(path, None, None);
+                    window.open_launch_dialog_with_game(path, None, None, mark_as_game);
                 }
             }
         });
@@ -581,6 +776,16 @@ impl WinWindow {
         prefix: Option<&str>,
         runner_id: Option<&str>,
     ) -> LaunchDialog {
+        self.open_launch_dialog_with_game(path, prefix, runner_id, false)
+    }
+
+    fn open_launch_dialog_with_game(
+        self: &Rc<Self>,
+        path: &Path,
+        prefix: Option<&str>,
+        runner_id: Option<&str>,
+        default_is_game: bool,
+    ) -> LaunchDialog {
         let profile = self.state.config.borrow().profile(path).cloned();
         let on_changed: Rc<dyn Fn()> = {
             let weak = Rc::downgrade(self);
@@ -588,6 +793,7 @@ impl WinWindow {
                 if let Some(window) = weak.upgrade() {
                     window.refresh_profiles();
                     window.refresh_prefixes();
+                    window.refresh_runners();
                     window.refresh_component_prefixes();
                 }
             })
@@ -608,6 +814,7 @@ impl WinWindow {
             profile.as_ref(),
             prefix,
             runner_id,
+            default_is_game,
             on_changed,
             on_status,
         );
@@ -635,6 +842,22 @@ impl WinWindow {
         }
         for profile in profiles {
             let card = TupaiCard::new();
+            let header = GtkBox::new(Orientation::Horizontal, 10);
+            let icon = match profile.icon_path.as_deref().filter(|p| p.is_file()) {
+                Some(path) => image_from_path(path, 32),
+                None => {
+                    let img = gtk::Image::from_icon_name(if profile.is_game {
+                        "applications-games-symbolic"
+                    } else {
+                        "applications-system-symbolic"
+                    });
+                    img.set_pixel_size(28);
+                    img
+                }
+            };
+            icon.set_valign(Align::Center);
+            let title_col = GtkBox::new(Orientation::Vertical, 2);
+            title_col.set_hexpand(true);
             let title = Label::new(Some(&profile.name));
             title.add_css_class("tupai-card-title");
             title.set_halign(Align::Start);
@@ -643,22 +866,31 @@ impl WinWindow {
             path_label.set_halign(Align::Start);
             path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             path_label.set_tooltip_text(Some(profile.app_path.to_string_lossy().as_ref()));
+            title_col.append(&title);
+            title_col.append(&path_label);
+            header.append(&icon);
+            header.append(&title_col);
 
-            let runner_label = runner::resolve_runner(&self.state.probe, &profile.runner)
+            let runner_label = runner::resolve_runner(&self.state.probe.borrow(), &profile.runner)
                 .map(|runner| runner.label)
                 .unwrap_or_else(|| format!("{} (not installed)", profile.runner));
+            let kind_label = if profile.is_game {
+                "Game"
+            } else if runner::is_msi_path(&profile.app_path) {
+                "MSI installer"
+            } else {
+                "EXE application"
+            };
             let mut meta = format!(
-                "Runner: {runner_label}  •  Prefix: {}  •  File: {}",
+                "Runner: {runner_label}  •  Prefix: {}  •  {kind_label}",
                 profile.prefix,
-                if runner::is_msi_path(&profile.app_path) {
-                    "MSI installer"
-                } else {
-                    "EXE application"
-                }
             );
             let enabled = profile.toggles.enabled_keys();
             if !enabled.is_empty() {
                 meta.push_str(&format!("  •  Toggles: {}", enabled.join(", ")));
+            }
+            if !profile.custom_env.is_empty() {
+                meta.push_str(&format!("  •  Env: {}", profile.custom_env.len()));
             }
             if !profile.args.is_empty() {
                 meta.push_str(&format!(
@@ -674,14 +906,38 @@ impl WinWindow {
             launch_button.add_css_class(style::PRIMARY);
             let edit_button = Button::with_label("Edit");
             edit_button.add_css_class(style::SECONDARY);
-            let shortcut_button = Button::with_label("Create Desktop/Launcher Shortcut");
+            let shortcut_exists = runner::desktop_shortcut_path(&self.state.home, &profile).exists();
+            let shortcut_button = Button::with_label(if shortcut_exists {
+                "Update Shortcut"
+            } else {
+                "Create Desktop/Launcher Shortcut"
+            });
             shortcut_button.add_css_class(style::SECONDARY);
-            shortcut_button.set_tooltip_text(Some("Create Desktop/Launcher Shortcut"));
+            shortcut_button.set_tooltip_text(Some("Create or update launcher shortcut with icon"));
             let remove_button = Button::with_label("Remove");
             remove_button.add_css_class(style::DESTRUCTIVE);
             row.append(&launch_button);
             row.append(&edit_button);
             row.append(&shortcut_button);
+            if shortcut_exists {
+                let rm_shortcut = Button::with_label("Remove Shortcut");
+                rm_shortcut.add_css_class(style::SECONDARY);
+                let weak = Rc::downgrade(self);
+                let profile = profile.clone();
+                rm_shortcut.connect_clicked(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        match runner::remove_desktop_shortcut(&window.state.home, &profile) {
+                            Ok(true) => {
+                                window.refresh_profiles();
+                                window.set_status(format!("Removed shortcut for {}.", profile.name));
+                            }
+                            Ok(false) => window.refresh_profiles(),
+                            Err(error) => window.set_status(error),
+                        }
+                    }
+                });
+                row.append(&rm_shortcut);
+            }
             row.append(&remove_button);
 
             {
@@ -707,11 +963,24 @@ impl WinWindow {
                 let profile = profile.clone();
                 shortcut_button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
-                        match runner::write_desktop_shortcut(&window.state.home, &profile) {
-                            Ok(path) => window.set_status(format!(
-                                "Shortcut created: {}",
-                                path.display()
-                            )),
+                        let mut updated = profile.clone();
+                        match runner::write_desktop_shortcut_with_icon(
+                            &window.state.home,
+                            &window.state.paths,
+                            &mut updated,
+                        ) {
+                            Ok(path) => {
+                                {
+                                    let mut config = window.state.config.borrow_mut();
+                                    config.upsert(updated);
+                                    let _ = runner::save_config(&window.state.paths.config, &config);
+                                }
+                                window.refresh_profiles();
+                                window.set_status(format!(
+                                    "Shortcut created: {}",
+                                    path.display()
+                                ));
+                            }
                             Err(error) => window.set_status(error),
                         }
                     }
@@ -719,40 +988,124 @@ impl WinWindow {
             }
             {
                 let weak = Rc::downgrade(self);
-                let path = profile.app_path.clone();
-                let name = profile.name.clone();
+                let profile = profile.clone();
                 remove_button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
-                        let removed = {
-                            let mut config = window.state.config.borrow_mut();
-                            let removed = config.remove(&path);
-                            if removed {
-                                if let Err(error) =
-                                    runner::save_config(&window.state.paths.config, &config)
-                                {
-                                    window.set_status(error);
-                                    return;
-                                }
-                            }
-                            removed
-                        };
-                        if removed {
-                            window.refresh_profiles();
-                            window.set_status(format!("Removed profile for {name}."));
-                        }
+                        window.confirm_remove_profile(&profile);
                     }
                 });
             }
 
-            card.add(&title);
-            card.add(&path_label);
+            card.add(&header);
             card.add(&meta_label);
             card.add(&row);
             self.profiles_box.append(card.widget());
         }
     }
 
-    fn refresh_prefixes(&self) {
+    fn confirm_remove_profile(self: &Rc<Self>, profile: &LaunchProfile) {
+        let parent = self.window.window().clone();
+        let shared = runner::is_prefix_shared(
+            &self.state.config.borrow(),
+            &profile.prefix,
+            &profile.app_path,
+        );
+        let prefix_dir = win::prefix_dir(&self.state.paths, &profile.prefix);
+        let prefix_exists = prefix_dir.as_ref().is_some_and(|dir| dir.exists());
+        let dialog = TupaiDialog::new(Some(&parent), &format!("Remove {}", profile.name), 440, 260);
+        dialog.window().set_modal(true);
+
+        let body = page_box();
+        body.set_margin_top(14);
+        body.set_margin_bottom(14);
+        body.set_margin_start(14);
+        body.set_margin_end(14);
+        let msg = caption_label(&format!(
+            "Remove \"{}\" from Windows Apps and delete its launcher shortcut?",
+            profile.name
+        ));
+        msg.set_wrap(true);
+        body.append(&msg);
+
+        let delete_prefix_check = CheckButton::with_label(&if shared {
+            format!("Prefix \"{}\" is shared by another app (kept)", profile.prefix)
+        } else {
+            format!("Also delete prefix \"{}\"", profile.prefix)
+        });
+        delete_prefix_check.set_halign(Align::Start);
+        delete_prefix_check.set_active(!shared && prefix_exists);
+        delete_prefix_check.set_sensitive(!shared && prefix_exists);
+        body.append(&delete_prefix_check);
+        if !shared
+            && let Some(dir) = &prefix_dir
+            && prefix_exists
+        {
+            let path_note = caption_label(&dir.to_string_lossy());
+            path_note.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            body.append(&path_note);
+        }
+        dialog.content().append(&body);
+
+        let cancel_btn = Button::with_label("Cancel");
+        cancel_btn.add_css_class(style::SECONDARY);
+        let remove_btn = Button::with_label("Remove");
+        remove_btn.add_css_class(style::DESTRUCTIVE);
+        dialog.add_action(&cancel_btn);
+        dialog.add_action(&remove_btn);
+
+        let dialog_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog_cancel.close());
+
+        let weak = Rc::downgrade(self);
+        let profile = profile.clone();
+        let dialog_done = dialog.clone();
+        remove_btn.connect_clicked(move |_| {
+            let Some(window) = weak.upgrade() else {
+                dialog_done.close();
+                return;
+            };
+            let removed = {
+                let mut config = window.state.config.borrow_mut();
+                let removed = config.remove(&profile.app_path);
+                if removed {
+                    if let Err(error) = runner::save_config(&window.state.paths.config, &config) {
+                        window.set_status(error);
+                        dialog_done.close();
+                        return;
+                    }
+                }
+                removed
+            };
+            let mut details = Vec::new();
+            match runner::remove_desktop_shortcut(&window.state.home, &profile) {
+                Ok(true) => details.push("shortcut removed".to_string()),
+                Ok(false) => {}
+                Err(error) => details.push(format!("shortcut error: {error}")),
+            }
+            if delete_prefix_check.is_active() && !window.state.effective_mocked() {
+                match runner::remove_prefix(&window.state.paths, &profile.prefix) {
+                    Ok(true) => details.push(format!("prefix \"{}\" deleted", profile.prefix)),
+                    Ok(false) => {}
+                    Err(error) => details.push(format!("prefix error: {error}")),
+                }
+            }
+            if removed {
+                window.refresh_profiles();
+                window.refresh_prefixes();
+                window.refresh_component_prefixes();
+                let summary = if details.is_empty() {
+                    format!("Removed {}.", profile.name)
+                } else {
+                    format!("Removed {} ({}).", profile.name, details.join(", "))
+                };
+                window.set_status(summary);
+            }
+            dialog_done.close();
+        });
+        dialog.present();
+    }
+
+    fn refresh_prefixes(self: &Rc<Self>) {
         clear_container(&self.prefixes_box);
         let names = runner::known_prefixes(&self.state.paths, &self.state.config.borrow());
         if names.is_empty() {
@@ -763,8 +1116,16 @@ impl WinWindow {
             self.prefixes_box.append(&empty);
             return;
         }
+        let mounts = if self.state.effective_mocked() {
+            Vec::new()
+        } else {
+            runner::detected_mount_paths()
+        };
         for name in names {
             let card = TupaiCard::new();
+            let header = GtkBox::new(Orientation::Horizontal, 8);
+            let title_col = GtkBox::new(Orientation::Vertical, 2);
+            title_col.set_hexpand(true);
             let title = Label::new(Some(&name));
             title.add_css_class("tupai-card-title");
             title.set_halign(Align::Start);
@@ -774,10 +1135,325 @@ impl WinWindow {
             let path_label = caption_label(&path);
             path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             path_label.set_tooltip_text(Some(&path));
-            card.add(&title);
-            card.add(&path_label);
+            title_col.append(&title);
+            title_col.append(&path_label);
+            let map_btn = Button::with_label("Map Drive…");
+            map_btn.add_css_class(style::SECONDARY);
+            {
+                let weak = Rc::downgrade(self);
+                let prefix_name = name.clone();
+                map_btn.connect_clicked(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.open_map_drive_dialog(&prefix_name);
+                    }
+                });
+            }
+            let delete_btn = Button::with_label("Delete");
+            delete_btn.add_css_class(style::DESTRUCTIVE);
+            delete_btn.set_tooltip_text(Some("Delete this isolated prefix directory"));
+            {
+                let weak = Rc::downgrade(self);
+                let prefix_name = name.clone();
+                delete_btn.connect_clicked(move |_| {
+                    if let Some(window) = weak.upgrade() {
+                        window.confirm_delete_prefix(&prefix_name);
+                    }
+                });
+            }
+            header.append(&title_col);
+            header.append(&map_btn);
+            header.append(&delete_btn);
+            card.add(&header);
+
+            let drives = runner::list_drive_mappings(&self.state.paths, &name);
+            if !drives.is_empty() {
+                let heading = caption_label("Mapped Drives:");
+                card.add(&heading);
+                for (letter, target) in &drives {
+                    let row = GtkBox::new(Orientation::Horizontal, 8);
+                    let text = caption_label(&format!("{letter}:  →  {}", target.display()));
+                    text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    text.set_tooltip_text(Some(&target.to_string_lossy()));
+                    row.append(&text);
+                    if !runner::is_reserved_drive(*letter) {
+                        let rm = Button::with_label("Remove");
+                        rm.add_css_class(style::SECONDARY);
+                        let weak = Rc::downgrade(self);
+                        let prefix_name = name.clone();
+                        let drive_letter = *letter;
+                        rm.connect_clicked(move |_| {
+                            if let Some(window) = weak.upgrade() {
+                                match runner::remove_drive_mapping(
+                                    &window.state.paths,
+                                    &prefix_name,
+                                    drive_letter,
+                                ) {
+                                    Ok(_) => {
+                                        window.refresh_prefixes();
+                                        window.prefix_status_label.set_text(&format!(
+                                            "Unmapped {drive_letter}: from prefix \"{prefix_name}\"."
+                                        ));
+                                    }
+                                    Err(error) => window.prefix_status_label.set_text(&error),
+                                }
+                            }
+                        });
+                        row.append(&rm);
+                    }
+                    card.add(&row);
+                }
+            }
+
+            let unmapped_mounts: Vec<PathBuf> = mounts
+                .iter()
+                .filter(|mount| !drives.iter().any(|(_, target)| target == *mount))
+                .cloned()
+                .collect();
+            if !unmapped_mounts.is_empty() {
+                let quick_row = GtkBox::new(Orientation::Horizontal, 6);
+                quick_row.append(&caption_label("Quick add:"));
+                for mount in unmapped_mounts.into_iter().take(4) {
+                    let label_name = mount
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("mount");
+                    let btn = Button::with_label(&format!("+ {label_name}"));
+                    btn.add_css_class(style::SECONDARY);
+                    btn.set_tooltip_text(Some(&format!("Map {}", mount.display())));
+                    let weak = Rc::downgrade(self);
+                    let prefix_name = name.clone();
+                    btn.connect_clicked(move |_| {
+                        let Some(window) = weak.upgrade() else {
+                            return;
+                        };
+                        let existing =
+                            runner::list_drive_mappings(&window.state.paths, &prefix_name);
+                        let Some(letter) = runner::next_free_drive_letter(&existing) else {
+                            window
+                                .prefix_status_label
+                                .set_text("No free drive letters (D:–Y:) available.");
+                            return;
+                        };
+                        match runner::set_drive_mapping(
+                            &window.state.paths,
+                            &prefix_name,
+                            letter,
+                            &mount,
+                        ) {
+                            Ok(_) => {
+                                window.refresh_prefixes();
+                                window.prefix_status_label.set_text(&format!(
+                                    "Mapped {letter}: → {} in prefix \"{prefix_name}\".",
+                                    mount.display()
+                                ));
+                            }
+                            Err(error) => window.prefix_status_label.set_text(&error),
+                        }
+                    });
+                    quick_row.append(&btn);
+                }
+                card.add(&quick_row);
+            }
+
             self.prefixes_box.append(card.widget());
         }
+    }
+
+    fn confirm_delete_prefix(self: &Rc<Self>, prefix_name: &str) {
+        let parent = self.window.window().clone();
+        let used_by: Vec<String> = self
+            .state
+            .config
+            .borrow()
+            .profiles
+            .values()
+            .filter(|profile| profile.prefix == prefix_name)
+            .map(|profile| profile.name.clone())
+            .collect();
+        let prefix_dir = win::prefix_dir(&self.state.paths, prefix_name);
+        let dialog = TupaiDialog::new(
+            Some(&parent),
+            &format!("Delete Prefix {prefix_name}"),
+            440,
+            230,
+        );
+        dialog.window().set_modal(true);
+
+        let body = page_box();
+        body.set_margin_top(14);
+        body.set_margin_bottom(14);
+        body.set_margin_start(14);
+        body.set_margin_end(14);
+        let msg = caption_label(&format!(
+            "Permanently delete prefix \"{prefix_name}\" and everything inside it?"
+        ));
+        msg.set_wrap(true);
+        body.append(&msg);
+        if let Some(dir) = &prefix_dir {
+            let path_label = caption_label(&dir.to_string_lossy());
+            path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            body.append(&path_label);
+        }
+        if !used_by.is_empty() {
+            let warn = Label::new(Some(&format!(
+                "Warning: still referenced by {}.",
+                used_by.join(", ")
+            )));
+            warn.add_css_class("tupai-inline-warning");
+            warn.set_halign(Align::Start);
+            warn.set_wrap(true);
+            body.append(&warn);
+        }
+        dialog.content().append(&body);
+
+        let cancel_btn = Button::with_label("Cancel");
+        cancel_btn.add_css_class(style::SECONDARY);
+        let delete_btn = Button::with_label("Delete Prefix");
+        delete_btn.add_css_class(style::DESTRUCTIVE);
+        dialog.add_action(&cancel_btn);
+        dialog.add_action(&delete_btn);
+
+        let dialog_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog_cancel.close());
+
+        let weak = Rc::downgrade(self);
+        let name_owned = prefix_name.to_string();
+        let dialog_done = dialog.clone();
+        delete_btn.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                if window.state.effective_mocked() {
+                    window
+                        .prefix_status_label
+                        .set_text(&format!("Mock delete prefix \"{name_owned}\"."));
+                } else {
+                    match runner::remove_prefix(&window.state.paths, &name_owned) {
+                        Ok(true) => {
+                            window.refresh_prefixes();
+                            window.refresh_component_prefixes();
+                            window
+                                .prefix_status_label
+                                .set_text(&format!("Deleted prefix \"{name_owned}\"."));
+                        }
+                        Ok(false) => {
+                            window.refresh_prefixes();
+                            window
+                                .prefix_status_label
+                                .set_text(&format!("Prefix \"{name_owned}\" does not exist."));
+                        }
+                        Err(error) => window.prefix_status_label.set_text(&error),
+                    }
+                }
+            }
+            dialog_done.close();
+        });
+        dialog.present();
+    }
+
+    fn open_map_drive_dialog(self: &Rc<Self>, prefix_name: &str) {
+        let parent = self.window.window().clone();
+        let existing = runner::list_drive_mappings(&self.state.paths, prefix_name);
+        let letters: Vec<char> = ('D'..='Y').collect();
+        let labels: Vec<String> = letters.iter().map(|c| format!("{c}:")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let dialog = TupaiDialog::new(
+            Some(&parent),
+            &format!("Map Drive for {prefix_name}"),
+            460,
+            250,
+        );
+        dialog.window().set_modal(true);
+
+        let body = page_box();
+        body.set_margin_top(14);
+        body.set_margin_bottom(14);
+        body.set_margin_start(14);
+        body.set_margin_end(14);
+
+        let letter_dd = DropDown::from_strings(&label_refs);
+        if let Some(next) = runner::next_free_drive_letter(&existing)
+            && let Some(pos) = letters.iter().position(|c| *c == next)
+        {
+            letter_dd.set_selected(pos as u32);
+        }
+        body.append(&form_row("Drive letter", &letter_dd));
+
+        let path_entry = Entry::new();
+        path_entry.set_placeholder_text(Some("/mnt/second"));
+        path_entry.set_hexpand(true);
+        let browse_btn = Button::with_label("Browse…");
+        browse_btn.add_css_class(style::SECONDARY);
+        let path_row = GtkBox::new(Orientation::Horizontal, 8);
+        path_row.append(&path_entry);
+        path_row.append(&browse_btn);
+        body.append(&form_row("Linux folder", &path_row));
+
+        let err_label = Label::new(None);
+        err_label.add_css_class("tupai-inline-warning");
+        err_label.set_halign(Align::Start);
+        err_label.set_wrap(true);
+        body.append(&err_label);
+        dialog.content().append(&body);
+
+        let cancel_btn = Button::with_label("Cancel");
+        cancel_btn.add_css_class(style::SECONDARY);
+        let save_btn = Button::with_label("Map Drive");
+        save_btn.add_css_class(style::PRIMARY);
+        dialog.add_action(&cancel_btn);
+        dialog.add_action(&save_btn);
+
+        {
+            let parent_browse = dialog.window().clone();
+            let entry_clone = path_entry.clone();
+            browse_btn.connect_clicked(move |_| {
+                let picker =
+                    TupaiFilePicker::new(Some(&parent_browse), TupaiFilePickerMode::OpenFolders);
+                picker.set_title("Choose Drive Folder");
+                picker.set_accept_label("Use Folder");
+                let entry_inner = entry_clone.clone();
+                picker.connect_accept(move |paths| {
+                    if let Some(folder) = paths.first() {
+                        entry_inner.set_text(&folder.to_string_lossy());
+                    }
+                });
+                picker.present();
+            });
+        }
+
+        let dialog_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog_cancel.close());
+
+        let weak = Rc::downgrade(self);
+        let prefix_owned = prefix_name.to_string();
+        let dialog_save = dialog.clone();
+        save_btn.connect_clicked(move |_| {
+            let Some(window) = weak.upgrade() else {
+                dialog_save.close();
+                return;
+            };
+            let idx = letter_dd.selected() as usize;
+            let Some(&letter) = letters.get(idx) else {
+                err_label.set_text("Choose a drive letter.");
+                return;
+            };
+            let raw = path_entry.text().trim().to_string();
+            if raw.is_empty() {
+                err_label.set_text("Enter or browse to a Linux folder.");
+                return;
+            }
+            let target = PathBuf::from(&raw);
+            match runner::set_drive_mapping(&window.state.paths, &prefix_owned, letter, &target) {
+                Ok(_) => {
+                    window.refresh_prefixes();
+                    window.prefix_status_label.set_text(&format!(
+                        "Mapped {letter}: → {} in prefix \"{prefix_owned}\".",
+                        target.display()
+                    ));
+                    dialog_save.close();
+                }
+                Err(error) => err_label.set_text(&error),
+            }
+        });
+        dialog.present();
     }
 
     fn refresh_component_prefixes(&self) {
@@ -802,7 +1478,7 @@ impl WinWindow {
         dropdown.set_selected(index as u32);
     }
 
-    fn create_prefix_from_entry(&self) {
+    fn create_prefix_from_entry(self: &Rc<Self>) {
         let raw = self.prefix_entry.text().to_string();
         let name = raw.trim();
         if name.is_empty() {
@@ -876,8 +1552,6 @@ impl WinWindow {
                     self.append_log(&format!("[error] {message}"));
                     return;
                 }
-                prefix_path = win::prefix_dir(&self.state.paths, &prefix_name)
-                    .unwrap_or_else(|| self.state.paths.prefixes.join(&prefix_name));
                 if !self.state.effective_mocked() {
                     if let Err(error) = runner::ensure_prefix(&self.state.paths, &prefix_name) {
                         panel.status_label.set_text(&error);
@@ -885,6 +1559,8 @@ impl WinWindow {
                         return;
                     }
                 }
+                prefix_path = runner::effective_wineprefix(&self.state.paths, &prefix_name)
+                    .unwrap_or_else(|| self.state.paths.prefixes.join(&prefix_name));
                 app_id = 0;
             }
             TricksTool::Protontricks => {
@@ -898,7 +1574,7 @@ impl WinWindow {
             }
         }
         let commands = match tricks::plan_install_commands(
-            &self.state.probe,
+            &self.state.probe.borrow(),
             tool,
             &prefix_path,
             app_id,
@@ -1015,6 +1691,360 @@ impl WinWindow {
             self.finish_tricks("Cancelled.");
         }
     }
+
+    fn wire_runners(self: &Rc<Self>) {
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.default_dropdown.connect_selected_notify(move |dd| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                if window.runners.suppress_default_notify.get() {
+                    return;
+                }
+                let Some(id) = window
+                    .runners
+                    .default_ids
+                    .borrow()
+                    .get(dd.selected() as usize)
+                    .cloned()
+                else {
+                    return;
+                };
+                let mut config = window.state.config.borrow_mut();
+                config.default_runner = Some(id.clone());
+                match runner::save_config(&window.state.paths.config, &config) {
+                    Ok(()) => window
+                        .runners
+                        .status_label
+                        .set_text(&format!("Saved global default runner: {id}")),
+                    Err(error) => window.runners.status_label.set_text(&error),
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.refresh_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    if !window.state.effective_mocked() {
+                        *window.state.probe.borrow_mut() = win::probe();
+                    }
+                    window.refresh_runners();
+                    window.refresh_profiles();
+                    window.runners.status_label.set_text("Refreshed runners.");
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.fetch_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.fetch_proton_releases();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.install_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.install_selected_proton();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.runners.cancel_button.connect_clicked(move |_| {
+                if let Some(window) = weak.upgrade() {
+                    if let Some(process) = window.runner_process.borrow().as_ref() {
+                        process.cancel();
+                    }
+                    window.set_runner_busy(false);
+                    window.runners.status_label.set_text("Cancelled.");
+                }
+            });
+        }
+    }
+
+    fn set_runner_busy(&self, busy: bool) {
+        self.runner_busy.set(busy);
+        self.runners.fetch_button.set_sensitive(!busy);
+        self.runners.source_dropdown.set_sensitive(!busy);
+        let has_releases = !self.runners.releases.borrow().is_empty();
+        self.runners.release_dropdown.set_sensitive(!busy && has_releases);
+        self.runners.install_button.set_sensitive(!busy && has_releases);
+        self.runners.cancel_button.set_sensitive(busy);
+    }
+
+    fn append_runner_log(&self, line: &str) {
+        let mut end = self.runners.log_buffer.end_iter();
+        self.runners.log_buffer.insert(&mut end, line);
+        self.runners.log_buffer.insert(&mut end, "\n");
+        let end = self.runners.log_buffer.end_iter();
+        let mark = self.runners.log_buffer.create_mark(None, &end, false);
+        self.runners
+            .log_view
+            .scroll_to_mark(&mark, 0.0, false, 0.0, 1.0);
+    }
+
+    fn refresh_runners(self: &Rc<Self>) {
+        let probe = self.state.probe.borrow().clone();
+        let options = runner::detected_runners(&probe);
+        let ids: Vec<String> = options.iter().map(|opt| opt.id.clone()).collect();
+        let labels: Vec<&str> = options.iter().map(|opt| opt.label.as_str()).collect();
+        let chosen = runner::default_runner_id_for(&probe, &self.state.config.borrow());
+
+        self.runners.suppress_default_notify.set(true);
+        if options.is_empty() {
+            let model = StringList::new(&["No Wine or Proton runner detected"]);
+            self.runners.default_dropdown.set_model(Some(&model));
+            self.runners.default_dropdown.set_sensitive(false);
+        } else {
+            let model = StringList::new(&labels);
+            self.runners.default_dropdown.set_model(Some(&model));
+            self.runners.default_dropdown.set_sensitive(true);
+            let idx = chosen
+                .as_deref()
+                .and_then(|c| ids.iter().position(|id| id == c))
+                .unwrap_or(0) as u32;
+            self.runners.default_dropdown.set_selected(idx);
+        }
+        *self.runners.default_ids.borrow_mut() = ids;
+        self.runners.suppress_default_notify.set(false);
+
+        clear_container(&self.runners.installed_box);
+        if options.is_empty() {
+            self.runners.installed_box.append(&caption_label(
+                "No runners detected yet. Use \"Install Proton from GitHub\" below.",
+            ));
+            return;
+        }
+        let user_root = runners_mgr::install_root(&self.state.home);
+        for option in &options {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            let text = Label::new(Some(&option.label));
+            text.set_halign(Align::Start);
+            text.set_hexpand(true);
+            row.append(&text);
+            if let runner::RunnerKind::Proton { path, .. } = &option.kind {
+                let build = win::ProtonBuild {
+                    name: option
+                        .id
+                        .strip_prefix(runner::RUNNER_PROTON_PREFIX)
+                        .unwrap_or(&option.label)
+                        .to_string(),
+                    path: path.clone(),
+                };
+                if runners_mgr::is_removable_build(&build, &user_root) {
+                    let remove = Button::with_label("Remove");
+                    remove.add_css_class(style::DESTRUCTIVE);
+                    let weak = Rc::downgrade(self);
+                    let root_clone = user_root.clone();
+                    remove.connect_clicked(move |_| {
+                        let Some(window) = weak.upgrade() else {
+                            return;
+                        };
+                        match runners_mgr::remove_installed_build(&build, &root_clone) {
+                            Ok(()) => {
+                                if !window.state.effective_mocked() {
+                                    *window.state.probe.borrow_mut() = win::probe();
+                                }
+                                window.refresh_runners();
+                                window.refresh_profiles();
+                                window
+                                    .runners
+                                    .status_label
+                                    .set_text(&format!("Removed {}.", build.name));
+                            }
+                            Err(error) => window.runners.status_label.set_text(&error),
+                        }
+                    });
+                    row.append(&remove);
+                } else {
+                    row.append(&caption_label("system"));
+                }
+            } else {
+                row.append(&caption_label("system"));
+            }
+            self.runners.installed_box.append(&row);
+        }
+    }
+
+    fn fetch_proton_releases(self: &Rc<Self>) {
+        if self.runner_busy.get() {
+            return;
+        }
+        let idx = self.runners.source_dropdown.selected() as usize;
+        let Some(&source) = RunnerSource::ALL.get(idx) else {
+            return;
+        };
+        let command = runners_mgr::fetch_releases_command(source);
+        self.runners.log_buffer.set_text("");
+        self.set_runner_busy(true);
+        self.runners
+            .status_label
+            .set_text(&format!("Fetching {} releases from GitHub...", source.label()));
+        let captured = Rc::new(RefCell::new(String::new()));
+        let captured_line = Rc::clone(&captured);
+        let on_line = move |line: String| {
+            let mut buf = captured_line.borrow_mut();
+            buf.push_str(&line);
+            buf.push('\n');
+        };
+        let weak_done = Rc::downgrade(self);
+        let on_done = move |outcome: ProcessOutcome| {
+            let Some(window) = weak_done.upgrade() else {
+                return;
+            };
+            window.runner_process.borrow_mut().take();
+            match outcome {
+                ProcessOutcome::Mocked => {
+                    window.append_runner_log(&format!(
+                        "[mock] {}",
+                        runners_mgr::fetch_releases_command(source).display()
+                    ));
+                    window.runners.status_label.set_text("Mock fetch complete.");
+                    window.set_runner_busy(false);
+                }
+                ProcessOutcome::Exited { success: true, .. } => {
+                    let raw = captured.borrow();
+                    match runners_mgr::parse_releases_json(&raw) {
+                        Ok(list) if !list.is_empty() => {
+                            let labels: Vec<String> = list.iter().map(ReleaseAsset::label).collect();
+                            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                            let model = StringList::new(&refs);
+                            window.runners.release_dropdown.set_model(Some(&model));
+                            window.runners.release_dropdown.set_selected(0);
+                            let count = list.len();
+                            *window.runners.releases.borrow_mut() = list;
+                            window.runners.status_label.set_text(&format!(
+                                "Found {count} releases from {}.",
+                                source.label()
+                            ));
+                        }
+                        Ok(_) => {
+                            window.runners.releases.borrow_mut().clear();
+                            window
+                                .runners
+                                .status_label
+                                .set_text("No downloadable Proton archives found.");
+                        }
+                        Err(error) => {
+                            window.runners.status_label.set_text(&error);
+                            window.append_runner_log(&error);
+                        }
+                    }
+                    window.set_runner_busy(false);
+                }
+                ProcessOutcome::Exited { status, .. } => {
+                    let detail = captured.borrow().trim().to_string();
+                    let msg = format!("Failed to fetch releases (exit {status}).");
+                    window.runners.status_label.set_text(&msg);
+                    window.append_runner_log(&msg);
+                    if !detail.is_empty() {
+                        let snippet: String = detail.chars().take(600).collect();
+                        window.append_runner_log(&snippet);
+                    }
+                    window.set_runner_busy(false);
+                }
+                ProcessOutcome::Failed(error) => {
+                    window.runners.status_label.set_text(&error);
+                    window.append_runner_log(&error);
+                    window.set_runner_busy(false);
+                }
+                ProcessOutcome::Cancelled => {
+                    window.runners.status_label.set_text("Cancelled.");
+                    window.set_runner_busy(false);
+                }
+            }
+        };
+        match tricks::start_streaming(&command, self.state.mocked, on_line, on_done) {
+            Ok(Some(process)) => {
+                *self.runner_process.borrow_mut() = Some(process);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.runners.status_label.set_text(&error);
+                self.append_runner_log(&error);
+                self.set_runner_busy(false);
+            }
+        }
+    }
+
+    fn install_selected_proton(self: &Rc<Self>) {
+        if self.runner_busy.get() {
+            return;
+        }
+        let idx = self.runners.release_dropdown.selected() as usize;
+        let Some(release) = self.runners.releases.borrow().get(idx).cloned() else {
+            return;
+        };
+        let dest = runners_mgr::install_root(&self.state.home);
+        let command = runners_mgr::install_command(&release, &dest);
+        self.runners.log_buffer.set_text("");
+        self.set_runner_busy(true);
+        self.runners
+            .status_label
+            .set_text(&format!("Installing {}...", release.tag));
+        let weak_line = Rc::downgrade(self);
+        let weak_done = Rc::downgrade(self);
+        let tag = release.tag.clone();
+        match tricks::start_streaming(
+            &command,
+            self.state.mocked,
+            move |line| {
+                if let Some(window) = weak_line.upgrade() {
+                    window.append_runner_log(&line);
+                }
+            },
+            move |outcome| {
+                let Some(window) = weak_done.upgrade() else {
+                    return;
+                };
+                window.runner_process.borrow_mut().take();
+                match outcome {
+                    ProcessOutcome::Exited { success: true, .. } => {
+                        if !window.state.effective_mocked() {
+                            *window.state.probe.borrow_mut() = win::probe();
+                        }
+                        window.refresh_runners();
+                        window.refresh_profiles();
+                        window.runners.status_label.set_text(&format!(
+                            "Installed {tag}. Ready to use in Steam & Windows Apps."
+                        ));
+                    }
+                    ProcessOutcome::Mocked => {
+                        window
+                            .runners
+                            .status_label
+                            .set_text(&format!("Mock install complete for {tag}."));
+                    }
+                    ProcessOutcome::Exited { status, .. } => {
+                        window
+                            .runners
+                            .status_label
+                            .set_text(&format!("Install failed (exit {status})."));
+                    }
+                    ProcessOutcome::Failed(error) => {
+                        window.runners.status_label.set_text(&error);
+                    }
+                    ProcessOutcome::Cancelled => {
+                        window.runners.status_label.set_text("Cancelled.");
+                    }
+                }
+                window.set_runner_busy(false);
+            },
+        ) {
+            Ok(Some(process)) => {
+                *self.runner_process.borrow_mut() = Some(process);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.runners.status_label.set_text(&error);
+                self.append_runner_log(&error);
+                self.set_runner_busy(false);
+            }
+        }
+    }
 }
 
 fn wire_sidebar(window: &Rc<WinWindow>, item: &SidebarItem, page: &'static str) {
@@ -1030,12 +2060,17 @@ struct LaunchInner {
     dialog: TupaiDialog,
     state: Rc<AppState>,
     app_path: PathBuf,
+    original_profile: RefCell<Option<LaunchProfile>>,
     name_entry: Entry,
     runner_dropdown: DropDown,
     runner_ids: Vec<String>,
     prefix_entry: Entry,
     toggles: Vec<(&'static str, CheckButton)>,
     args_entry: Entry,
+    custom_env_entry: Entry,
+    icon_path: RefCell<Option<PathBuf>>,
+    icon_preview: gtk::Image,
+    game_check: CheckButton,
     shortcut_check: CheckButton,
     error_label: Label,
     status_label: Label,
@@ -1058,6 +2093,7 @@ impl LaunchDialog {
         profile: Option<&LaunchProfile>,
         prefix_override: Option<&str>,
         runner_override: Option<&str>,
+        default_is_game: bool,
         on_changed: Rc<dyn Fn()>,
         on_status: Rc<dyn Fn(String)>,
     ) -> Self {
@@ -1089,7 +2125,7 @@ impl LaunchDialog {
         app_card.add(&form_row("Application name", &name_entry));
         page.append(app_card.widget());
 
-        let runners = runner::detected_runners(&state.probe);
+        let runners = runner::detected_runners(&state.probe.borrow());
         let runner_ids: Vec<String> = runners.iter().map(|runner| runner.id.clone()).collect();
         let runner_labels: Vec<&str> = runners.iter().map(|runner| runner.label.as_str()).collect();
         let runner_dropdown = if runners.is_empty() {
@@ -1102,7 +2138,7 @@ impl LaunchDialog {
         let desired_runner = runner_override
             .map(str::to_string)
             .or_else(|| profile.map(|profile| profile.runner.clone()))
-            .or_else(|| runner::default_runner_id(&state.probe));
+            .or_else(|| runner::default_runner_id_for(&state.probe.borrow(), &state.config.borrow()));
         let mut initial_error: Option<String> = None;
         if runners.is_empty() {
             initial_error = Some(
@@ -1176,8 +2212,45 @@ impl LaunchDialog {
             args_entry.set_text(&runner::format_arguments(&profile.args));
         }
         options_card.add(&form_row("Arguments", &args_entry));
+
+        let custom_env_entry = Entry::new();
+        custom_env_entry.set_placeholder_text(Some("WINEDLLOVERRIDES=dinput8=n,b; PROTON_LOG=1"));
+        custom_env_entry.update_property(&[gtk::accessible::Property::Label("Custom environment")]);
+        if let Some(profile) = profile {
+            custom_env_entry.set_text(&runner::format_env_vars(&profile.custom_env));
+        }
+        options_card.add(&form_row("Custom env", &custom_env_entry));
+
+        let initial_icon = profile.and_then(|profile| profile.icon_path.clone());
+        let icon_row = GtkBox::new(Orientation::Horizontal, 8);
+        let icon_preview = match initial_icon.as_deref().filter(|p| p.is_file()) {
+            Some(path) => image_from_path(path, 28),
+            None => {
+                let img = gtk::Image::from_icon_name("applications-games-symbolic");
+                img.set_pixel_size(24);
+                img
+            }
+        };
+        let extract_icon_button = Button::with_label("Extract from .exe");
+        extract_icon_button.add_css_class(style::SECONDARY);
+        let choose_icon_button = Button::with_label("Choose Icon…");
+        choose_icon_button.add_css_class(style::SECONDARY);
+        let clear_icon_button = Button::with_label("Clear");
+        clear_icon_button.add_css_class(style::SECONDARY);
+        icon_row.append(&icon_preview);
+        icon_row.append(&extract_icon_button);
+        icon_row.append(&choose_icon_button);
+        icon_row.append(&clear_icon_button);
+        options_card.add(&form_row("Icon", &icon_row));
+
+        let game_check = CheckButton::with_label("Mark as Game (Categories=Game;)");
+        game_check.set_halign(Align::Start);
+        game_check.set_active(profile.map_or(default_is_game, |p| p.is_game));
+        options_card.add(&game_check);
+
         let shortcut_check = CheckButton::with_label("Create Desktop/Launcher Shortcut");
         shortcut_check.set_halign(Align::Start);
+        shortcut_check.set_active(default_is_game && profile.is_none());
         options_card.add(&shortcut_check);
         page.append(options_card.widget());
 
@@ -1207,12 +2280,17 @@ impl LaunchDialog {
             dialog,
             state,
             app_path,
+            original_profile: RefCell::new(profile.cloned()),
             name_entry,
             runner_dropdown,
             runner_ids,
             prefix_entry,
             toggles,
             args_entry,
+            custom_env_entry,
+            icon_path: RefCell::new(initial_icon),
+            icon_preview,
+            game_check,
             shortcut_check,
             error_label,
             status_label,
@@ -1223,6 +2301,7 @@ impl LaunchDialog {
         if let Some(error) = initial_error {
             inner.error_label.set_text(&error);
         }
+        inner.wire_icon_buttons(&extract_icon_button, &choose_icon_button, &clear_icon_button);
         inner.wire(&cancel_button, &save_button, &launch_button);
         Self { inner }
     }
@@ -1240,6 +2319,86 @@ impl LaunchDialog {
 }
 
 impl LaunchInner {
+    fn wire_icon_buttons(
+        self: &Rc<Self>,
+        extract_button: &Button,
+        choose_button: &Button,
+        clear_button: &Button,
+    ) {
+        {
+            let weak = Rc::downgrade(self);
+            extract_button.connect_clicked(move |_| {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let slug = runner::slugify(inner.name_entry.text().trim());
+                let icons_dir = runner::icons_dir(&inner.state.paths);
+                match crate::icon::extract_exe_icon(&inner.app_path, &icons_dir, &slug) {
+                    Some(path) => {
+                        load_image_from_path(&inner.icon_preview, &path, 28);
+                        *inner.icon_path.borrow_mut() = Some(path.clone());
+                        inner
+                            .status_label
+                            .set_text(&format!("Extracted icon: {}", path.display()));
+                        inner.error_label.set_text("");
+                    }
+                    None => {
+                        inner.error_label.set_text(
+                            "No icon found in executable. You can choose an icon file manually.",
+                        );
+                    }
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            choose_button.connect_clicked(move |_| {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let parent = inner.dialog.window().clone();
+                let picker = TupaiFilePicker::new(Some(&parent), TupaiFilePickerMode::OpenFiles);
+                picker.set_title("Choose Icon");
+                picker.set_accept_label("Use Icon");
+                picker.set_filters(&[
+                    TupaiFileFilter {
+                        label: "Images (*.png, *.ico, *.svg)".to_string(),
+                        patterns: vec!["*.png".into(), "*.ico".into(), "*.svg".into()],
+                    },
+                    TupaiFileFilter {
+                        label: "All Files".to_string(),
+                        patterns: vec!["*".into()],
+                    },
+                ]);
+                picker.set_current_filter(Some(0));
+                let weak_inner = weak.clone();
+                picker.connect_accept(move |paths| {
+                    if let (Some(path), Some(inner)) = (paths.first(), weak_inner.upgrade()) {
+                        load_image_from_path(&inner.icon_preview, path, 28);
+                        *inner.icon_path.borrow_mut() = Some(path.clone());
+                        inner
+                            .status_label
+                            .set_text(&format!("Selected icon: {}", path.display()));
+                        inner.error_label.set_text("");
+                    }
+                });
+                picker.present();
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            clear_button.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    *inner.icon_path.borrow_mut() = None;
+                    inner
+                        .icon_preview
+                        .set_icon_name(Some("applications-games-symbolic"));
+                    inner.status_label.set_text("Icon cleared.");
+                }
+            });
+        }
+    }
+
     fn wire(
         self: &Rc<Self>,
         cancel_button: &Button,
@@ -1290,6 +2449,7 @@ impl LaunchInner {
                 .to_string()
         })?;
         let args = runner::parse_arguments(&self.args_entry.text())?;
+        let custom_env = runner::parse_env_vars(&self.custom_env_entry.text())?;
         let name = self.name_entry.text().trim().to_string();
         let name = if name.is_empty() {
             runner::app_name(&self.app_path)
@@ -1307,19 +2467,38 @@ impl LaunchInner {
             prefix,
             toggles,
             args,
+            custom_env,
+            icon_path: self.icon_path.borrow().clone(),
+            is_game: self.game_check.is_active(),
         })
     }
 
     fn save_form(&self) -> Result<LaunchProfile, String> {
-        let profile = self.profile_from_form()?;
+        let mut profile = self.profile_from_form()?;
+        let old_profile = self.original_profile.borrow().clone();
+        let old_shortcut = old_profile
+            .as_ref()
+            .filter(|old| runner::desktop_shortcut_path(&self.state.home, old).exists());
+        let new_shortcut_path = runner::desktop_shortcut_path(&self.state.home, &profile);
+        if self.shortcut_check.is_active() || old_shortcut.is_some() {
+            if let Some(old) = old_shortcut
+                && runner::desktop_shortcut_path(&self.state.home, old) != new_shortcut_path
+            {
+                let _ = runner::remove_desktop_shortcut(&self.state.home, old);
+            }
+            runner::write_desktop_shortcut_with_icon(
+                &self.state.home,
+                &self.state.paths,
+                &mut profile,
+            )?;
+            *self.icon_path.borrow_mut() = profile.icon_path.clone();
+        }
         {
             let mut config = self.state.config.borrow_mut();
             config.upsert(profile.clone());
             runner::save_config(&self.state.paths.config, &config)?;
         }
-        if self.shortcut_check.is_active() {
-            runner::write_desktop_shortcut(&self.state.home, &profile)?;
-        }
+        *self.original_profile.borrow_mut() = Some(profile.clone());
         (self.on_changed)();
         Ok(profile)
     }
@@ -1349,17 +2528,32 @@ impl LaunchInner {
                         return;
                     }
                 }
-                match runner::launch_profile(
+                let on_status = Rc::clone(&self.on_status);
+                let name = profile.name.clone();
+                let log = runner::launch_log_path(&self.state.paths, &profile);
+                match runner::launch_profile_monitored(
                     &profile,
-                    &self.state.probe,
+                    &self.state.probe.borrow(),
                     &self.state.paths,
                     Some(&self.state.home),
                     self.state.mocked,
+                    move |status, log_path| {
+                        let msg = if status == 0 {
+                            format!("{name} exited (code 0). Log: {}", log_path.display())
+                        } else {
+                            format!("{name} exited with code {status}. Log: {}", log_path.display())
+                        };
+                        (on_status)(msg);
+                    },
                 ) {
                     Ok(outcome) => {
                         let message = match outcome {
                             LaunchOutcome::Launched { command } => {
-                                format!("Launched {}: {command}", profile.name)
+                                format!(
+                                    "Launched {}: {command}  (log: {})",
+                                    profile.name,
+                                    log.display()
+                                )
                             }
                             LaunchOutcome::Mocked { command } => {
                                 format!("Mock launch {}: {command}", profile.name)
