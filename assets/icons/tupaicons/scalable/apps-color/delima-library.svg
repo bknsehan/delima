@@ -1,52 +1,88 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
 <defs>
-<linearGradient id="tupaicons-library-shelf" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2f6f7b"/><stop offset="1" stop-color="#14384e"/></linearGradient>
-<linearGradient id="tupaicons-library-recess" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#0d2430"/><stop offset="1" stop-color="#163f4d"/></linearGradient>
-<linearGradient id="tupaicons-library-coral" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#f43f5e"/><stop offset="1" stop-color="#be123c"/></linearGradient>
-<linearGradient id="tupaicons-library-cream" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#fff7ed"/><stop offset="1" stop-color="#fcd9a4"/></linearGradient>
-<linearGradient id="tupaicons-library-mint" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#a7f3d0"/><stop offset="1" stop-color="#34d399"/></linearGradient>
-<linearGradient id="tupaicons-library-blue" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
-<linearGradient id="tupaicons-library-gold" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#fde68a"/><stop offset="1" stop-color="#f59e0b"/></linearGradient>
+<linearGradient id="tupaicons-library-cabinet" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#273244"/><stop offset="1" stop-color="#141923"/></linearGradient>
+<clipPath id="tupaicons-library-clip-1"><rect x="18" y="22" width="92" height="84" rx="6"/></clipPath>
+<linearGradient id="tupaicons-library-cornice-base" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#115e59"/></linearGradient>
+<clipPath id="tupaicons-library-clip-2"><rect x="14" y="15" width="100" height="12" rx="4"/></clipPath>
+<linearGradient id="tupaicons-library-cornice-hi" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#0d9488"/></linearGradient>
+<linearGradient id="tupaicons-library-plinth" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#334155"/><stop offset="1" stop-color="#1e293b"/></linearGradient>
+<linearGradient id="tupaicons-library-bay-0" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#0b1922"/><stop offset="1" stop-color="#13313d"/></linearGradient>
+<linearGradient id="tupaicons-library-bay-1" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#0b1922"/><stop offset="1" stop-color="#13313d"/></linearGradient>
+<linearGradient id="tupaicons-library-coral-u" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#fb7185"/><stop offset="1" stop-color="#be123c"/></linearGradient>
+<linearGradient id="tupaicons-library-cream-u" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
+<linearGradient id="tupaicons-library-cobalt-u" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+<linearGradient id="tupaicons-library-amber-l" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#fde68a"/><stop offset="1" stop-color="#d97706"/></linearGradient>
+<linearGradient id="tupaicons-library-teal-l" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#0f766e"/></linearGradient>
+<linearGradient id="tupaicons-library-cream-l" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#94a3b8"/></linearGradient>
+<linearGradient id="tupaicons-library-ruby-l" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#f43f5e"/><stop offset="1" stop-color="#9f1239"/></linearGradient>
+<linearGradient id="tupaicons-library-mint-lean" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#a7f3d0"/><stop offset="1" stop-color="#10b981"/></linearGradient>
 </defs>
-<rect x="13" y="18" width="102" height="94" rx="12" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
-<rect x="13" y="18" width="102" height="94" rx="12" fill="#171b24" transform="translate(1.3 1.4)"/>
-<rect x="13" y="18" width="102" height="94" rx="12" fill="url(#tupaicons-library-shelf)" stroke="#64748b" stroke-width="1.2"/>
-<path d="M23 19.5H105" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
-<rect x="22" y="27" width="84" height="76" rx="6" fill="url(#tupaicons-library-recess)" stroke="#111318" stroke-width="1.6"/>
-<path d="M23 65H105" fill="none" stroke="#111318" stroke-width="2"/>
-<path d="M24 66.5H104" fill="none" stroke="#ffffff" stroke-width="0.9" stroke-opacity="0.12"/>
-<g transform="translate(1.5 2.2)" opacity="0.42" fill="#090b0f">
-<rect x="29" y="38" width="13" height="27" rx="2"/>
-<rect x="46" y="33" width="15" height="32" rx="2"/>
-<rect x="65" y="39" width="12" height="26" rx="2"/>
-<rect x="81" y="35" width="14" height="30" rx="2"/>
-<rect x="29" y="72" width="16" height="26" rx="2"/>
-<rect x="49" y="75" width="12" height="23" rx="2"/>
-<rect x="65" y="70" width="16" height="28" rx="2"/>
-<rect x="86" y="77" width="14" height="21" rx="2"/>
+<rect x="18" y="22" width="92" height="84" rx="6" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<rect x="18" y="22" width="92" height="84" rx="6" fill="#171b24" transform="translate(1.3 1.4)"/>
+<rect x="18" y="22" width="92" height="84" rx="6" fill="url(#tupaicons-library-cabinet)" stroke="#475569" stroke-width="1.2"/>
+<g clip-path="url(#tupaicons-library-clip-1)">
+<rect x="14" y="15" width="100" height="12" rx="4" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
 </g>
-<rect x="29" y="38" width="13" height="27" rx="2" fill="url(#tupaicons-library-coral)" stroke="#9f1239" stroke-width="0.8"/>
-<path d="M31 39.5H40" fill="none" stroke="#fecdd3" stroke-width="1.2" stroke-opacity="0.5"/>
-<path d="M31 48H40" fill="none" stroke="#7f1d1d" stroke-width="1.2" stroke-opacity="0.6"/>
-<rect x="46" y="33" width="15" height="32" rx="2" fill="url(#tupaicons-library-cream)" stroke="#d6b37c" stroke-width="0.8"/>
-<path d="M48 34.5H59" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-opacity="0.6"/>
-<path d="M48 49H59" fill="none" stroke="#b08955" stroke-width="1.2" stroke-opacity="0.7"/>
-<rect x="65" y="39" width="12" height="26" rx="2" fill="url(#tupaicons-library-mint)" stroke="#059669" stroke-width="0.8"/>
-<path d="M67 40.5H75" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-opacity="0.55"/>
-<path d="M67 53H75" fill="none" stroke="#047857" stroke-width="1.2" stroke-opacity="0.6"/>
-<rect x="81" y="35" width="14" height="30" rx="2" fill="url(#tupaicons-library-blue)" stroke="#1d4ed8" stroke-width="0.8"/>
-<path d="M83 36.5H93" fill="none" stroke="#bfdbfe" stroke-width="1.2" stroke-opacity="0.55"/>
-<path d="M83 50H93" fill="none" stroke="#1e40af" stroke-width="1.2" stroke-opacity="0.6"/>
-<rect x="29" y="72" width="16" height="26" rx="2" fill="url(#tupaicons-library-gold)" stroke="#b45309" stroke-width="0.8"/>
-<path d="M31 73.5H43" fill="none" stroke="#fff7d6" stroke-width="1.2" stroke-opacity="0.6"/>
-<path d="M31 84H43" fill="none" stroke="#92400e" stroke-width="1.2" stroke-opacity="0.6"/>
-<rect x="49" y="75" width="12" height="23" rx="2" fill="url(#tupaicons-library-cream)" stroke="#d6b37c" stroke-width="0.8"/>
-<path d="M51 76.5H59" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-opacity="0.6"/>
-<path d="M51 88H59" fill="none" stroke="#b08955" stroke-width="1.2" stroke-opacity="0.7"/>
-<rect x="65" y="70" width="16" height="28" rx="2" fill="url(#tupaicons-library-mint)" stroke="#059669" stroke-width="0.8"/>
-<path d="M67 71.5H79" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-opacity="0.55"/>
-<path d="M67 85H79" fill="none" stroke="#047857" stroke-width="1.2" stroke-opacity="0.6"/>
-<rect x="86" y="77" width="14" height="21" rx="2" fill="url(#tupaicons-library-coral)" stroke="#9f1239" stroke-width="0.8"/>
-<path d="M88 78.5H98" fill="none" stroke="#fecdd3" stroke-width="1.2" stroke-opacity="0.5"/>
-<path d="M88 89H98" fill="none" stroke="#7f1d1d" stroke-width="1.2" stroke-opacity="0.6"/>
+<rect x="14" y="15" width="100" height="12" rx="4" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<rect x="14" y="15" width="100" height="12" rx="4" fill="#171b24" transform="translate(1.3 1.4)"/>
+<rect x="14" y="15" width="100" height="12" rx="4" fill="url(#tupaicons-library-cornice-base)" stroke="#3b7a75" stroke-width="1.2"/>
+<g clip-path="url(#tupaicons-library-clip-2)">
+<rect x="14" y="15" width="33" height="12" rx="0" fill="#115e59"/>
+<rect x="81" y="15" width="33" height="12" rx="0" fill="url(#tupaicons-library-cornice-hi)"/>
+<path d="M16 16.5H112" fill="none" stroke="#ccfbf1" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M14 26H114" fill="none" stroke="#111318" stroke-width="1.6" stroke-opacity="1"/>
+</g>
+<rect x="15" y="102" width="98" height="9" rx="3.5" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
+<rect x="15" y="102" width="98" height="9" rx="3.5" fill="#171b24" transform="translate(1.3 1.4)"/>
+<rect x="15" y="102" width="98" height="9" rx="3.5" fill="url(#tupaicons-library-plinth)" stroke="#475569" stroke-width="1.2"/>
+<path d="M18 103.5H110" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-opacity="0.4"/>
+<rect x="25" y="31" width="78" height="30" rx="2.5" fill="url(#tupaicons-library-bay-0)" stroke="#111318" stroke-width="1.6"/>
+<rect x="25" y="68" width="78" height="30" rx="2.5" fill="url(#tupaicons-library-bay-1)" stroke="#111318" stroke-width="1.6"/>
+<path d="M25 63.5H103" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-opacity="0.4"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="29" y="35" width="14" height="25" rx="2" fill="#090b0f"/>
+</g>
+<rect x="29" y="35" width="14" height="25" rx="2" fill="url(#tupaicons-library-coral-u)"/>
+<path d="M31 36.6h10" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M31 55.5h10" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="45" y="33" width="13" height="27" rx="2" fill="#090b0f"/>
+</g>
+<rect x="45" y="33" width="13" height="27" rx="2" fill="url(#tupaicons-library-cream-u)"/>
+<path d="M47 34.6h9" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M47 55.5h9" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="60" y="36" width="15" height="24" rx="2" fill="#090b0f"/>
+</g>
+<rect x="60" y="36" width="15" height="24" rx="2" fill="url(#tupaicons-library-cobalt-u)"/>
+<path d="M62 37.6h11" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M62 55.5h11" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="29" y="73" width="15" height="24" rx="2" fill="#090b0f"/>
+</g>
+<rect x="29" y="73" width="15" height="24" rx="2" fill="url(#tupaicons-library-amber-l)"/>
+<path d="M31 74.6h11" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M31 92.5h11" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="46" y="71" width="14" height="26" rx="2" fill="#090b0f"/>
+</g>
+<rect x="46" y="71" width="14" height="26" rx="2" fill="url(#tupaicons-library-teal-l)"/>
+<path d="M48 72.6h10" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M48 92.5h10" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="62" y="74" width="13" height="23" rx="2" fill="#090b0f"/>
+</g>
+<rect x="62" y="74" width="13" height="23" rx="2" fill="url(#tupaicons-library-cream-l)"/>
+<path d="M64 75.6h9" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M64 92.5h9" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5)" opacity="0.52">
+<rect x="77" y="71" width="17" height="26" rx="2" fill="#090b0f"/>
+</g>
+<rect x="77" y="71" width="17" height="26" rx="2" fill="url(#tupaicons-library-ruby-l)"/>
+<path d="M79 72.6h13" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
+<path d="M79 92.5h13" fill="none" stroke="#111318" stroke-width="1.2" stroke-opacity="0.38"/>
+<g transform="translate(2 2.5) rotate(-13 86 60)" opacity="0.52">
+<rect x="80" y="35" width="13" height="25" rx="2" fill="#090b0f"/>
+</g>
+<rect x="80" y="35" width="13" height="25" rx="2" fill="url(#tupaicons-library-mint-lean)" transform="rotate(-13 86 60)"/>
 </svg>

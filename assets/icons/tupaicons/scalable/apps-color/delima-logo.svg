@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
 <defs>
 <linearGradient id="tupaicons-logo-graphite" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2b2f37"/><stop offset="0.5" stop-color="#22252c"/><stop offset="1" stop-color="#1a1c22"/></linearGradient>
-<linearGradient id="tupaicons-logo-cherry" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#f43f5e"/><stop offset="0.5" stop-color="#e11d48"/><stop offset="1" stop-color="#be123c"/></linearGradient>
 <clipPath id="tupaicons-logo-clip-1"><rect x="10" y="24" width="108" height="80" rx="10"/></clipPath>
+<linearGradient id="tupaicons-logo-cherry" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#f43f5e"/><stop offset="0.5" stop-color="#e11d48"/><stop offset="1" stop-color="#be123c"/></linearGradient>
 <linearGradient id="tupaicons-logo-porcelain" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e2e8f0"/></linearGradient>
 </defs>
 <rect x="10" y="24" width="108" height="80" rx="10" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>

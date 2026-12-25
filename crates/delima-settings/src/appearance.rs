@@ -573,16 +573,21 @@ fn icon_theme_card(theme: &ThemeManager) -> TupaiCard {
 /// One-line status for the active icon theme.
 fn icon_theme_hint(name: &str) -> String {
     let installed = icon_theme_installed(name);
+    let display = if name == DEFAULT_ICON_THEME {
+        "Tupaicons"
+    } else {
+        name
+    };
     if name == DEFAULT_ICON_THEME {
         if installed {
-            format!("{name} (default) · installed")
+            format!("{display} (default) · installed")
         } else {
-            format!("{name} (default) · bundled fallback")
+            format!("{display} (default) · bundled fallback")
         }
     } else if installed {
-        format!("{name} · installed")
+        format!("{display} · installed")
     } else {
-        format!("{name} · not installed; GTK falls back to hicolor")
+        format!("{display} · not installed; GTK falls back to hicolor")
     }
 }
 
