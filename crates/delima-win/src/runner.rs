@@ -178,6 +178,54 @@ pub fn slugify(value: &str) -> String {
     }
 }
 
+/// Clients whose direct launch has been verified with Proton and umu.
+pub fn known_game_name(path: &Path) -> Option<&'static str> {
+    let exe = path.file_name()?;
+    if exe.eq_ignore_ascii_case("GenshinImpact.exe") {
+        Some("Genshin Impact")
+    } else if exe.eq_ignore_ascii_case("SilverPalaceClient.exe") {
+        Some("Silver Palace")
+    } else {
+        None
+    }
+}
+
+/// Prefer a configured Proton build, then DWProton for verified clients.
+/// Ordinary apps and existing profiles keep their own runner choices.
+pub fn suggested_runner(path: &Path, probe: &WinProbe, config: &WinConfig) -> Option<String> {
+    let default = default_runner_id_for(probe, config);
+    if known_game_name(path).is_none()
+        || default
+            .as_deref()
+            .is_some_and(|id| id.starts_with(RUNNER_PROTON_PREFIX))
+    {
+        return default;
+    }
+    probe
+        .proton_builds
+        .iter()
+        .find(|build| build.name.starts_with("dwproton-"))
+        .or_else(|| probe.proton_builds.first())
+        .map(|build| format!("{RUNNER_PROTON_PREFIX}{}", build.name))
+        .or(default)
+}
+
+/// Per-user handoff executable installed by the external shim project.
+pub fn silver_palace_shim(paths: &WinPaths) -> PathBuf {
+    paths.root.join("shims/silver-palace/sp-handoff.exe")
+}
+
+/// Reject missing or unsupported targets before saving or spawning.
+pub fn validate_target(path: &Path) -> Result<(), String> {
+    if !is_supported_windows_app(path) || !path.is_file() {
+        return Err(format!(
+            "Choose an existing .exe or .msi file. Check the drive and path: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Suggested default prefix name for an application path.
 #[must_use]
 pub fn suggested_prefix(path: &Path) -> String {
@@ -196,6 +244,9 @@ pub fn suggested_prefix(path: &Path) -> String {
 /// Human-readable application name derived from a path.
 #[must_use]
 pub fn app_name(path: &Path) -> String {
+    if let Some(name) = known_game_name(path) {
+        return name.to_string();
+    }
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1137,10 +1188,84 @@ pub fn build_launch_command(
     paths: &WinPaths,
     home: Option<&Path>,
 ) -> Result<Command, String> {
+    launch_command(profile, probe, paths, home, false)
+}
+
+// Route the client through its handoff helper. Keep the original
+// executable for working directory, shortcut identity, arguments and game ID.
+fn silver_palace_target(
+    profile: &LaunchProfile,
+    paths: &WinPaths,
+    prefix: &Path,
+    direct_proton: bool,
+    prepare: bool,
+) -> Result<Option<(PathBuf, OsString)>, String> {
+    let shim = silver_palace_shim(paths);
+    let Some(name) = profile.app_path.file_name() else {
+        return Ok(None);
+    };
+    if !name.eq_ignore_ascii_case("SilverPalaceClient.exe") {
+        return Ok(None);
+    }
+    if !shim.is_file() {
+        return Err(format!(
+            "Silver Palace needs the handoff helper at {}. Install the shim or select the official launcher.",
+            shim.display()
+        ));
+    }
+    let folder = profile
+        .app_path
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| "Silver Palace requires an absolute installation path.".to_string())?;
+    // umu creates pfx -> . on first launch. Standalone Proton uses a real pfx.
+    let inner = prefix.join("pfx");
+    let dos = if direct_proton || inner.is_dir() {
+        inner.join("dosdevices")
+    } else {
+        prefix.join("dosdevices")
+    };
+    let target = fs::canonicalize(folder).map_err(|e| format!("Silver Palace: {e}"))?;
+    let drive = |letter: char| dos.join(format!("{letter}:"));
+    let mut letters = 'd'..='y';
+    let existing = letters
+        .clone()
+        .find(|&c| fs::canonicalize(drive(c)).is_ok_and(|path| path == target));
+    let letter = existing
+        .or_else(|| {
+            letters.find(|&c| {
+                fs::symlink_metadata(drive(c))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+        })
+        .ok_or_else(|| "No free Wine drive for Silver Palace.".to_string())?;
+    if prepare && existing.is_none() {
+        fs::create_dir_all(&dos)
+            .and_then(|()| std::os::unix::fs::symlink(&target, drive(letter)))
+            .map_err(|e| format!("Could not map Silver Palace drive {letter}: {e}"))?;
+    }
+    let mut game = OsString::from(format!("{}:\\", letter.to_ascii_uppercase()));
+    game.push(name);
+    Ok(Some((shim, game)))
+}
+
+fn launch_command(
+    profile: &LaunchProfile,
+    probe: &WinProbe,
+    paths: &WinPaths,
+    home: Option<&Path>,
+    prepare: bool,
+) -> Result<Command, String> {
     let prefix = win::prefix_dir(paths, &profile.prefix)
         .ok_or_else(|| format!("Invalid prefix name \"{}\".", profile.prefix))?;
     let runner = resolve_runner(probe, &profile.runner)
         .ok_or_else(|| format!("Runner \"{}\" is not installed.", profile.runner))?;
+    if prepare {
+        validate_target(&profile.app_path)?;
+    }
+    let direct_proton = matches!(runner.kind, RunnerKind::Proton { .. })
+        && !(profile.use_umu && probe.umu_run.is_some());
+    let handoff = silver_palace_target(profile, paths, &prefix, direct_proton, prepare)?;
     let mut args: Vec<OsString> = Vec::new();
     match runner.kind {
         RunnerKind::Wine | RunnerKind::Wine64 => {
@@ -1163,11 +1288,6 @@ pub fn build_launch_command(
                 args.push(OsString::from(format!("{key}={value}")));
             }
             args.push(binary.into_os_string());
-            if is_msi_path(&profile.app_path) {
-                args.push(OsString::from("msiexec"));
-                args.push(OsString::from("/i"));
-            }
-            args.push(profile.app_path.clone().into_os_string());
         }
         RunnerKind::Proton { launcher, .. } => {
             let client_path = resolve_steam_client_path(paths, home);
@@ -1207,11 +1327,6 @@ pub fn build_launch_command(
                     args.push(OsString::from(format!("{key}={value}")));
                 }
                 args.push(umu_run.clone().into_os_string());
-                if is_msi_path(&profile.app_path) {
-                    args.push(OsString::from("msiexec"));
-                    args.push(OsString::from("/i"));
-                }
-                args.push(profile.app_path.clone().into_os_string());
             } else {
                 if !has_env_key(&profile.custom_env, "STEAM_COMPAT_APP_ID") {
                     args.push(OsString::from("STEAM_COMPAT_APP_ID=0"));
@@ -1227,13 +1342,18 @@ pub fn build_launch_command(
                 }
                 args.push(launcher.into_os_string());
                 args.push(OsString::from("waitforexitandrun"));
-                if is_msi_path(&profile.app_path) {
-                    args.push(OsString::from("msiexec"));
-                    args.push(OsString::from("/i"));
-                }
-                args.push(profile.app_path.clone().into_os_string());
             }
         }
+    }
+    if let Some((shim, game)) = handoff {
+        args.push(shim.into_os_string());
+        args.push(game);
+    } else {
+        if is_msi_path(&profile.app_path) {
+            args.push(OsString::from("msiexec"));
+            args.push(OsString::from("/i"));
+        }
+        args.push(profile.app_path.clone().into_os_string());
     }
     for argument in &profile.args {
         args.push(OsString::from(argument));
@@ -1300,7 +1420,7 @@ pub fn spawn_profile_detached(
     paths: &WinPaths,
     home: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let command = build_launch_command(profile, probe, paths, home)?;
+    let command = launch_command(profile, probe, paths, home, true)?;
     if let Some(prefix) = win::prefix_dir(paths, &profile.prefix) {
         let _ = fs::create_dir_all(&prefix);
     }
@@ -1341,9 +1461,10 @@ pub fn launch_profile_monitored<F>(
 where
     F: FnOnce(i32, PathBuf) + 'static,
 {
-    let command = build_launch_command(profile, probe, paths, home)?;
+    let mocked = mocked || mock();
+    let command = launch_command(profile, probe, paths, home, !mocked)?;
     let label = command.display();
-    if mocked || mock() {
+    if mocked {
         return Ok(LaunchOutcome::Mocked { command: label });
     }
     if let Some(prefix) = win::prefix_dir(paths, &profile.prefix) {
@@ -1433,10 +1554,15 @@ pub fn desktop_shortcut_contents(profile: &LaunchProfile) -> String {
     } else {
         profile.name.clone()
     };
+    // Resolve through the same installation that created the shortcut.
+    // The saved profile remains authoritative after a runner/prefix change.
+    let binary = std::env::current_exe()
+        .ok()
+        .filter(|path| path.file_name() == Some(OsStr::new("delima-win")))
+        .unwrap_or_else(|| PathBuf::from("delima-win"));
     let exec = format!(
-        "delima-win --prefix {} --runner {} {}",
-        desktop_exec_quote(&profile.prefix),
-        desktop_exec_quote(&profile.runner),
+        "{} {}",
+        desktop_exec_quote(&binary.to_string_lossy()),
         desktop_exec_quote(&profile.app_path.to_string_lossy())
     );
     let icon = profile
@@ -1463,7 +1589,7 @@ Categories={}\n\
 StartupNotify=true\n",
         desktop_text(&name),
         desktop_text(&name),
-        exec,
+        desktop_text(&exec),
         icon,
         categories
     )
@@ -1489,7 +1615,7 @@ pub fn write_desktop_shortcut_with_icon(
     paths: &WinPaths,
     profile: &mut LaunchProfile,
 ) -> Result<PathBuf, String> {
-    if profile.icon_path.is_none() {
+    if profile.icon_path.as_ref().is_none_or(|path| !path.is_file()) {
         let slug = slugify(if profile.name.trim().is_empty() {
             "app"
         } else {
@@ -1502,6 +1628,80 @@ pub fn write_desktop_shortcut_with_icon(
         );
     }
     write_desktop_shortcut(home, profile)
+}
+
+/// Save edits and keep the launcher in sync. Retain the previous shortcut
+/// until both the new entry and the updated profile have been written.
+pub fn save_profile(
+    home: &Path,
+    paths: &WinPaths,
+    config: &mut WinConfig,
+    previous: Option<&LaunchProfile>,
+    mut profile: LaunchProfile,
+    create_shortcut: bool,
+) -> Result<LaunchProfile, String> {
+    validate_target(&profile.app_path)?;
+    let old = previous.map(|p| &p.app_path);
+    if old != Some(&profile.app_path) && config.profile(&profile.app_path).is_some() {
+        return Err("Another profile already uses that executable path.".into());
+    }
+    let destination = desktop_shortcut_path(home, &profile);
+    let existing = previous
+        .map(|p| desktop_shortcut_path(home, p))
+        .filter(|p| p.is_file());
+    let write = create_shortcut || existing.is_some();
+    if (write || destination.exists())
+        && config
+            .profiles
+            .values()
+            .any(|p| Some(&p.app_path) != old && desktop_shortcut_path(home, p) == destination)
+    {
+        return Err(
+            "Another profile uses this launcher name. Choose a different application name.".into(),
+        );
+    }
+    let mut backup = None;
+    if write {
+        if destination.exists() {
+            if existing.as_ref() != Some(&destination) {
+                return Err(format!(
+                    "Shortcut already exists: {}. Choose a different name.",
+                    destination.display()
+                ));
+            }
+            backup = Some(fs::read(&destination).map_err(|e| e.to_string())?);
+        }
+        if let Some(old) = previous
+            && old.app_path != profile.app_path
+            && old.icon_path == profile.icon_path
+            && profile
+                .icon_path
+                .as_ref()
+                .is_some_and(|p| p.starts_with(icons_dir(paths)))
+        {
+            profile.icon_path = None;
+        }
+        write_desktop_shortcut_with_icon(home, paths, &mut profile)?;
+    }
+    let mut next = config.clone();
+    if let Some(path) = old {
+        next.profiles.remove(path);
+    }
+    next.upsert(profile.clone());
+    if let Err(error) = save_config(&paths.config, &next) {
+        if let Some(bytes) = backup {
+            atomic_write(&destination, &bytes)?;
+        } else if write {
+            remove_desktop_shortcut(home, &profile)?;
+        }
+        return Err(error);
+    }
+    *config = next;
+    if let Some(path) = existing.filter(|path| *path != destination) {
+        fs::remove_file(&path)
+            .map_err(|e| format!("Profile saved. Could not remove {}: {e}", path.display()))?;
+    }
+    Ok(profile)
 }
 
 /// Removes the `.desktop` shortcut for `profile` if present.
@@ -1567,6 +1767,60 @@ mod tests {
                 path: PathBuf::from("/opt/proton/GE-Proton9-20"),
             }],
         }
+    }
+
+    #[test]
+    fn silver_palace_handoff_preserves_args_and_existing_drives() {
+        let fixture = Fixture::new("silver");
+        let paths = fixture.paths();
+        let mut probe = probe_with_wine_and_proton();
+        probe.umu_run = Some("/usr/bin/umu-run".into());
+        let folder = fixture.root.join("Silver Palace");
+        fs::create_dir_all(&folder).unwrap();
+        let game = folder.join("SilverPalaceClient.exe");
+        fs::write(&game, []).unwrap();
+        let mut profile = LaunchProfile::new(&game, "proton:GE-Proton9-20", "silver");
+        let error = build_launch_command(&profile, &probe, &paths, None).unwrap_err();
+        assert!(error.contains("sp-handoff.exe"));
+
+        let shim = paths.root.join("shims/silver-palace/sp-handoff.exe");
+        fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        fs::write(&shim, []).unwrap();
+        profile.args.push("-windowed".into());
+        let dos = paths.prefixes.join("silver/dosdevices");
+        let preview = build_launch_command(&profile, &probe, &paths, None).unwrap();
+        assert!(!dos.exists());
+        assert!(preview.args.ends_with(&[
+            shim.clone().into_os_string(),
+            OsString::from(r"D:\SilverPalaceClient.exe"),
+            OsString::from("-windowed"),
+        ]));
+
+        fs::create_dir_all(&dos).unwrap();
+        std::os::unix::fs::symlink("missing", dos.join("d:")).unwrap();
+        let command = launch_command(&profile, &probe, &paths, None, true).unwrap();
+        assert_eq!(fs::read_link(dos.join("d:")).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_link(dos.join("e:")).unwrap(), folder);
+        assert!(
+            command
+                .args
+                .contains(&OsString::from(r"E:\SilverPalaceClient.exe"))
+        );
+        fs::remove_file(dos.join("d:")).unwrap();
+        let next = launch_command(&profile, &probe, &paths, None, true).unwrap();
+        assert_eq!(command.args, next.args);
+
+        profile.use_umu = false;
+        profile.prefix = "standalone".into();
+        launch_command(&profile, &probe, &paths, None, true).unwrap();
+        assert_eq!(
+            fs::read_link(paths.prefixes.join("standalone/pfx/dosdevices/d:")).unwrap(),
+            folder
+        );
+        profile.app_path = folder.join("Launcher.exe");
+        fs::write(&profile.app_path, []).unwrap();
+        let other = build_launch_command(&profile, &probe, &paths, None).unwrap();
+        assert!(!other.args.contains(&shim.into_os_string()));
     }
 
     #[test]
@@ -1755,6 +2009,47 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_save_rejects_collisions_and_rolls_back_failed_rename() {
+        let fixture = Fixture::new("shortcut-rollback");
+        let paths = fixture.paths();
+        let home = &fixture.root;
+        let mut config = WinConfig::default();
+        let game = home.join("GenshinImpact.exe");
+        let mut profile = LaunchProfile::new(&game, "wine", "one");
+        assert!(save_profile(home, &paths, &mut config, None, profile.clone(), true).is_err());
+        fs::write(&game, []).unwrap();
+        profile = save_profile(home, &paths, &mut config, None, profile, true).unwrap();
+        let old_path = desktop_shortcut_path(home, &profile);
+        let original = fs::read(&old_path).unwrap();
+        let mut duplicate = profile.clone();
+        duplicate.app_path = home.join("game2.exe");
+        fs::write(&duplicate.app_path, []).unwrap();
+        assert!(save_profile(home, &paths, &mut config, None, duplicate, true).is_err());
+        let mut renamed = profile.clone();
+        renamed.name = "Renamed".into();
+        let new_path = desktop_shortcut_path(home, &renamed);
+        let mut bad = fixture.paths();
+        bad.config = fixture.root.clone();
+        assert!(
+            save_profile(
+                home,
+                &bad,
+                &mut config,
+                Some(&profile),
+                renamed.clone(),
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&old_path).unwrap(), original);
+        assert!(!new_path.exists());
+        assert_eq!(config.profile(&game), Some(&profile));
+        save_profile(home, &paths, &mut config, Some(&profile), renamed, false).unwrap();
+        assert!(new_path.is_file());
+        assert!(!old_path.exists());
+    }
+
+    #[test]
     fn desktop_shortcut_generation_quotes_paths_and_uses_slug() {
         let fixture = Fixture::new("shortcut");
         let home = fixture.root.join("home");
@@ -1774,7 +2069,7 @@ mod tests {
             "Icon=delima-win",
             "Terminal=false",
             "Categories=System;Utility;",
-            "Exec=delima-win --prefix games --runner proton:GE-Proton9-20",
+            "Exec=delima-win ",
         ] {
             assert!(contents.contains(needle), "missing {needle:?} in:\n{contents}");
         }
@@ -1786,7 +2081,7 @@ mod tests {
         // Spaces force Exec quoting.
         let spaced = LaunchProfile::new(&fixture.root.join("My Game.exe"), "wine", "my prefix");
         let spaced_exec = desktop_shortcut_contents(&spaced);
-        assert!(spaced_exec.contains("\"my prefix\""));
+        assert!(!spaced_exec.contains("--prefix"));
         assert!(spaced_exec.contains("\"/"));
     }
 

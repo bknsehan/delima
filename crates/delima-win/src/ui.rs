@@ -695,6 +695,11 @@ impl WinWindow {
     pub fn handle_request(self: &Rc<Self>, request: LaunchRequest) {
         let app_path = runner::normalize_app_path(&request.path);
         let saved = self.state.config.borrow().profile(&app_path).cloned();
+        if saved.is_some() && !app_path.is_file() {
+            let dialog = self.open_launch_dialog(&app_path, None, None);
+            dialog.inner.error_label.set_text("Executable not found. Check the drive or browse to the new location.");
+            return;
+        }
         let can_direct = saved.as_ref().is_some_and(|profile| {
             let prefix_matches = request
                 .prefix
@@ -999,18 +1004,17 @@ impl WinWindow {
                 let profile = profile.clone();
                 shortcut_button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
-                        let mut updated = profile.clone();
-                        match runner::write_desktop_shortcut_with_icon(
+                        let saved = runner::save_profile(
                             &window.state.home,
                             &window.state.paths,
-                            &mut updated,
-                        ) {
-                            Ok(path) => {
-                                {
-                                    let mut config = window.state.config.borrow_mut();
-                                    config.upsert(updated);
-                                    let _ = runner::save_config(&window.state.paths.config, &config);
-                                }
+                            &mut window.state.config.borrow_mut(),
+                            Some(&profile),
+                            profile.clone(),
+                            true,
+                        );
+                        match saved {
+                            Ok(updated) => {
+                                let path = runner::desktop_shortcut_path(&window.state.home, &updated);
                                 window.refresh_profiles();
                                 window.set_status(format!(
                                     "Shortcut created: {}",
@@ -2299,7 +2303,7 @@ fn wire_sidebar(window: &Rc<WinWindow>, item: &SidebarItem, page: &'static str) 
 struct LaunchInner {
     dialog: TupaiDialog,
     state: Rc<AppState>,
-    app_path: PathBuf,
+    path_entry: Entry,
     original_profile: RefCell<Option<LaunchProfile>>,
     name_entry: Entry,
     runner_dropdown: DropDown,
@@ -2342,6 +2346,7 @@ impl LaunchDialog {
         on_status: Rc<dyn Fn(String)>,
     ) -> Self {
         let app_path = runner::normalize_app_path(app_path);
+        let default_is_game = default_is_game || runner::known_game_name(&app_path).is_some();
         let display_name = profile
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| runner::app_name(&app_path));
@@ -2357,12 +2362,42 @@ impl LaunchDialog {
 
         let app_card = TupaiCard::new();
         app_card.add(&card_title("Application"));
-        let path_label = Label::new(Some(app_path.to_string_lossy().as_ref()));
-        path_label.add_css_class("tupai-caption");
-        path_label.set_halign(Align::Start);
-        path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        path_label.set_tooltip_text(Some(app_path.to_string_lossy().as_ref()));
-        app_card.add(&path_label);
+        let path_row = GtkBox::new(Orientation::Horizontal, 6);
+        let path_entry = Entry::new();
+        path_entry.set_hexpand(true);
+        path_entry.set_text(app_path.to_string_lossy().as_ref());
+        path_entry.set_placeholder_text(Some("/path/to/application.exe"));
+        path_entry.set_tooltip_text(Some(app_path.to_string_lossy().as_ref()));
+        path_entry.update_property(&[gtk::accessible::Property::Label("Executable path")]);
+        let browse_app_button = Button::with_label("Browse…");
+        browse_app_button.add_css_class(style::SECONDARY);
+        path_row.append(&path_entry);
+        path_row.append(&browse_app_button);
+        app_card.add(&form_row("Executable", &path_row));
+        let launch_note = caption_label("");
+        launch_note.set_wrap(true);
+        app_card.add(&launch_note);
+        let update_note = {
+            let shim = runner::silver_palace_shim(&state.paths);
+            let has_umu = state.probe.borrow().umu_run.is_some();
+            move |entry: &Entry| {
+                let raw = entry.text();
+                let path = Path::new(raw.trim());
+                let note = match runner::known_game_name(path) {
+                    Some("Silver Palace") if !shim.is_file() => format!(
+                        "Silver Palace handoff missing. Install sp-handoff.exe at {}.", shim.display()
+                    ),
+                    Some(_) if !has_umu => "umu-run is missing. Install umu-launcher for the tested Proton setup.".into(),
+                    Some("Silver Palace") => "Silver Palace handoff ready. The game drive is mapped automatically at launch.".into(),
+                    Some("Genshin Impact") => "Direct launch with Proton and umu-run. Leave Game ID empty for umu-genshin.".into(),
+                    _ => String::new(),
+                };
+                launch_note.set_visible(!note.is_empty());
+                launch_note.set_text(&note);
+            }
+        };
+        update_note(&path_entry);
+        path_entry.connect_changed(update_note);
         let name_entry = Entry::new();
         name_entry.set_text(&display_name);
         name_entry.update_property(&[gtk::accessible::Property::Label("Application name")]);
@@ -2382,7 +2417,7 @@ impl LaunchDialog {
         let desired_runner = runner_override
             .map(str::to_string)
             .or_else(|| profile.map(|profile| profile.runner.clone()))
-            .or_else(|| runner::default_runner_id_for(&state.probe.borrow(), &state.config.borrow()));
+            .or_else(|| runner::suggested_runner(&app_path, &state.probe.borrow(), &state.config.borrow()));
         let mut initial_error: Option<String> = None;
         if runners.is_empty() {
             initial_error = Some(
@@ -2526,9 +2561,17 @@ impl LaunchDialog {
         game_check.set_active(profile.map_or(default_is_game, |p| p.is_game));
         options_card.add(&game_check);
 
-        let shortcut_check = CheckButton::with_label("Create Desktop/Launcher Shortcut");
+        let shortcut_check = CheckButton::with_label("Add to DELIMA launcher");
         shortcut_check.set_halign(Align::Start);
-        shortcut_check.set_active(default_is_game && profile.is_none());
+        let existing =
+            profile.is_some_and(|p| runner::desktop_shortcut_path(&state.home, p).is_file());
+        shortcut_check.set_active(existing || (default_is_game && profile.is_none()));
+        if existing {
+            shortcut_check.set_label(Some("Update existing launcher shortcut"));
+            shortcut_check.set_sensitive(false);
+            shortcut_check
+                .set_tooltip_text(Some("Use Remove Shortcut in the apps list to remove it."));
+        }
         options_card.add(&shortcut_check);
         page.append(options_card.widget());
 
@@ -2557,7 +2600,7 @@ impl LaunchDialog {
         let inner = Rc::new(LaunchInner {
             dialog,
             state,
-            app_path,
+            path_entry,
             original_profile: RefCell::new(profile.cloned()),
             name_entry,
             runner_dropdown,
@@ -2583,6 +2626,7 @@ impl LaunchDialog {
         if let Some(error) = initial_error {
             inner.error_label.set_text(&error);
         }
+        inner.wire_target_controls(&browse_app_button);
         inner.wire_icon_buttons(&extract_icon_button, &choose_icon_button, &clear_icon_button);
         inner.wire(&cancel_button, &save_button, &launch_button);
         Self { inner }
@@ -2601,6 +2645,78 @@ impl LaunchDialog {
 }
 
 impl LaunchInner {
+    fn current_app_path(&self) -> Result<PathBuf, String> {
+        let raw = self.path_entry.text();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Enter or browse to a Windows executable (.exe or .msi).".to_string());
+        }
+        Ok(runner::normalize_app_path(Path::new(trimmed)))
+    }
+
+    fn wire_target_controls(self: &Rc<Self>, browse_button: &Button) {
+        {
+            let weak = Rc::downgrade(self);
+            self.path_entry.connect_changed(move |entry| {
+                if let Some(inner) = weak.upgrade() {
+                    let raw = entry.text();
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        entry.set_tooltip_text(None);
+                        inner
+                            .umu_game_id_entry
+                            .set_placeholder_text(Some("Auto (umu-default)"));
+                    } else {
+                        entry.set_tooltip_text(Some(trimmed));
+                        let auto_id = runner::infer_umu_game_id(Path::new(trimmed));
+                        inner
+                            .umu_game_id_entry
+                            .set_placeholder_text(Some(&format!("Auto ({auto_id})")));
+                    }
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            browse_button.connect_clicked(move |_| {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let parent = inner.dialog.window().clone();
+                let picker = TupaiFilePicker::new(Some(&parent), TupaiFilePickerMode::OpenFiles);
+                picker.set_title("Choose Target Executable");
+                picker.set_accept_label("Use Executable");
+                picker.set_filters(&[
+                    TupaiFileFilter {
+                        label: "Windows Applications (*.exe, *.msi)".to_string(),
+                        patterns: vec![
+                            "*.exe".to_string(),
+                            "*.EXE".to_string(),
+                            "*.msi".to_string(),
+                            "*.MSI".to_string(),
+                        ],
+                    },
+                    TupaiFileFilter {
+                        label: "All Files".to_string(),
+                        patterns: vec!["*".to_string()],
+                    },
+                ]);
+                picker.set_current_filter(Some(0));
+                let weak_inner = weak.clone();
+                picker.connect_accept(move |paths| {
+                    if let (Some(path), Some(inner)) = (paths.first(), weak_inner.upgrade()) {
+                        let normalized = runner::normalize_app_path(path);
+                        inner
+                            .path_entry
+                            .set_text(normalized.to_string_lossy().as_ref());
+                        inner.error_label.set_text("");
+                    }
+                });
+                picker.present();
+            });
+        }
+    }
+
     fn wire_icon_buttons(
         self: &Rc<Self>,
         extract_button: &Button,
@@ -2613,9 +2729,16 @@ impl LaunchInner {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
+                let app_path = match inner.current_app_path() {
+                    Ok(path) => path,
+                    Err(error) => {
+                        inner.error_label.set_text(&error);
+                        return;
+                    }
+                };
                 let slug = runner::slugify(inner.name_entry.text().trim());
                 let icons_dir = runner::icons_dir(&inner.state.paths);
-                match crate::icon::extract_exe_icon(&inner.app_path, &icons_dir, &slug) {
+                match crate::icon::extract_exe_icon(&app_path, &icons_dir, &slug) {
                     Some(path) => {
                         load_image_from_path(&inner.icon_preview, &path, 28);
                         *inner.icon_path.borrow_mut() = Some(path.clone());
@@ -2719,6 +2842,7 @@ impl LaunchInner {
     }
 
     fn profile_from_form(&self) -> Result<LaunchProfile, String> {
+        let app_path = self.current_app_path()?;
         let prefix = self.prefix_entry.text().trim().to_string();
         if !runner::valid_prefix_name(&prefix) {
             return Err(format!(
@@ -2734,7 +2858,7 @@ impl LaunchInner {
         let custom_env = runner::parse_env_vars(&self.custom_env_entry.text())?;
         let name = self.name_entry.text().trim().to_string();
         let name = if name.is_empty() {
-            runner::app_name(&self.app_path)
+            runner::app_name(&app_path)
         } else {
             name
         };
@@ -2743,7 +2867,7 @@ impl LaunchInner {
             toggles.set(key, check.is_active());
         }
         Ok(LaunchProfile {
-            app_path: self.app_path.clone(),
+            app_path,
             name,
             runner: runner_id,
             prefix,
@@ -2760,30 +2884,27 @@ impl LaunchInner {
     }
 
     fn save_form(&self) -> Result<LaunchProfile, String> {
-        let mut profile = self.profile_from_form()?;
-        let old_profile = self.original_profile.borrow().clone();
-        let old_shortcut = old_profile
-            .as_ref()
-            .filter(|old| runner::desktop_shortcut_path(&self.state.home, old).exists());
-        let new_shortcut_path = runner::desktop_shortcut_path(&self.state.home, &profile);
-        if self.shortcut_check.is_active() || old_shortcut.is_some() {
-            if let Some(old) = old_shortcut
-                && runner::desktop_shortcut_path(&self.state.home, old) != new_shortcut_path
-            {
-                let _ = runner::remove_desktop_shortcut(&self.state.home, old);
-            }
-            runner::write_desktop_shortcut_with_icon(
-                &self.state.home,
-                &self.state.paths,
-                &mut profile,
-            )?;
-            *self.icon_path.borrow_mut() = profile.icon_path.clone();
+        let profile = runner::save_profile(
+            &self.state.home,
+            &self.state.paths,
+            &mut self.state.config.borrow_mut(),
+            self.original_profile.borrow().as_ref(),
+            self.profile_from_form()?,
+            self.shortcut_check.is_active(),
+        )?;
+        *self.icon_path.borrow_mut() = profile.icon_path.clone();
+        if runner::desktop_shortcut_path(&self.state.home, &profile).is_file() {
+            self.shortcut_check.set_active(true);
+            self.shortcut_check
+                .set_label(Some("Update existing launcher shortcut"));
+            self.shortcut_check.set_sensitive(false);
         }
-        {
-            let mut config = self.state.config.borrow_mut();
-            config.upsert(profile.clone());
-            runner::save_config(&self.state.paths.config, &config)?;
+        if let Some(path) = &profile.icon_path {
+            load_image_from_path(&self.icon_preview, path, 28);
         }
+        self.dialog
+            .window()
+            .set_title(Some(&format!("Launch {}", profile.name)));
         *self.original_profile.borrow_mut() = Some(profile.clone());
         (self.on_changed)();
         Ok(profile)
@@ -2793,8 +2914,16 @@ impl LaunchInner {
         match self.save_form() {
             Ok(profile) => {
                 self.error_label.set_text("");
-                self.status_label
-                    .set_text(&format!("Saved profile for {}.", profile.name));
+                let message = if runner::desktop_shortcut_path(&self.state.home, &profile).is_file()
+                {
+                    format!(
+                        "Saved {}. Open it directly from the DELIMA launcher.",
+                        profile.name
+                    )
+                } else {
+                    format!("Saved profile for {}.", profile.name)
+                };
+                self.status_label.set_text(&message);
             }
             Err(error) => {
                 self.status_label.set_text("");
@@ -3085,6 +3214,42 @@ mod tests {
     }
 
     #[gtk::test]
+    fn direct_game_clients_get_proton_and_launcher_defaults_only_on_creation() {
+        let fixture = Fixture::new("game-defaults");
+        let mut available = probe(true);
+        available.umu_run = Some("/usr/bin/umu-run".into());
+        for name in ["other-proton", "dwproton-11"] {
+            available.proton_builds.push(win::ProtonBuild {
+                name: name.into(),
+                path: fixture.root.join(name),
+            });
+        }
+        let (window, state) = build_window(&fixture, available, None);
+        for (client, title) in [
+            ("GenshinImpact.exe", "Genshin Impact"),
+            ("SilverPalaceClient.exe", "Silver Palace"),
+        ] {
+            let app = fixture.root.join(client);
+            std::fs::write(&app, b"MZ").unwrap();
+            let dialog = window.open_launch_dialog(&app, None, None);
+            let form = &dialog.inner;
+            let profile = form.save_form().unwrap();
+            assert_eq!(profile.name, title);
+            assert_eq!(profile.runner, "proton:dwproton-11");
+            assert!(profile.use_umu && profile.is_game);
+            assert!(profile.umu_game_id.is_empty());
+            assert!(runner::desktop_shortcut_path(&state.home, &profile).is_file());
+            form.runner_dropdown.set_selected(0);
+            form.save_form().unwrap();
+            dialog.close();
+            let edit = window.open_launch_dialog(&app, None, None);
+            assert_eq!(edit.inner.runner_dropdown.selected(), 0);
+            assert!(edit.inner.shortcut_check.is_active());
+            edit.close();
+        }
+    }
+
+    #[gtk::test]
     fn launch_dialog_saves_profile_and_mocked_launch_never_spawns() {
         if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
             return;
@@ -3113,6 +3278,63 @@ mod tests {
         assert_eq!(profile.args, vec!["--fullscreen".to_string()]);
         // Mocked launch must not spawn the fake Wine binary.
         assert!(!state.paths.prefixes.join("play").exists());
+    }
+
+    #[gtk::test]
+    fn launch_dialog_updates_target_path_without_duplicate_profile() {
+        if gtk::init().is_err() || gtk::gdk::Display::default().is_none() {
+            return;
+        }
+        let fixture = Fixture::new("retarget");
+        let old_app = fixture.root.join("old/game.exe");
+        let new_app = fixture.root.join("new/game.exe");
+        let other_app = fixture.root.join("other/app.exe");
+        std::fs::create_dir_all(old_app.parent().unwrap()).expect("old dir");
+        std::fs::create_dir_all(new_app.parent().unwrap()).expect("new dir");
+        std::fs::create_dir_all(other_app.parent().unwrap()).expect("other dir");
+        std::fs::write(&old_app, b"MZ").expect("old app");
+        std::fs::write(&new_app, b"MZ").expect("new app");
+        std::fs::write(&other_app, b"MZ").expect("other app");
+
+        let paths = fixture.paths();
+        let mut config = WinConfig::default();
+        let mut profile = LaunchProfile::new(&old_app, "wine", "game");
+        profile.name = "My Game".to_string();
+        config.upsert(profile.clone());
+        config.upsert(LaunchProfile::new(&other_app, "wine", "other"));
+        runner::save_config(&paths.config, &config).expect("save config");
+        let shortcut = runner::write_desktop_shortcut(&fixture.home(), &profile).expect("shortcut");
+
+        let (window, state) = build_window(&fixture, probe(true), None);
+        let dialog = window.open_launch_dialog(&old_app, None, None);
+        assert_eq!(dialog.inner.path_entry.text().as_str(), old_app.to_string_lossy().as_ref());
+
+        // Reject retargeting onto another existing profile's executable.
+        dialog
+            .inner
+            .path_entry
+            .set_text(other_app.to_string_lossy().as_ref());
+        dialog.inner.save_button_clicked_for_test();
+        assert!(dialog.inner.error_label.text().contains("Another profile"));
+        assert!(state.config.borrow().profile(&old_app).is_some());
+
+        // Move target path to new_app and verify old entry is removed and shortcut updated.
+        dialog
+            .inner
+            .path_entry
+            .set_text(new_app.to_string_lossy().as_ref());
+        dialog.inner.save_button_clicked_for_test();
+        assert_eq!(dialog.inner.error_label.text().as_str(), "");
+        let saved = runner::load_config(&state.paths.config);
+        assert!(saved.profile(&old_app).is_none());
+        let updated = saved.profile(&new_app).expect("retargeted profile");
+        assert_eq!(updated.name, "My Game");
+        assert_eq!(updated.prefix, "game");
+        let desktop = std::fs::read_to_string(&shortcut).expect("read shortcut");
+        assert!(
+            desktop.contains(&new_app.to_string_lossy().to_string()),
+            "shortcut should point to new path:\n{desktop}"
+        );
     }
 
     #[gtk::test]
@@ -3171,6 +3393,20 @@ mod tests {
 
 #[cfg(test)]
 impl LaunchInner {
+    fn save_button_clicked_for_test(&self) {
+        let mut child = self.dialog.actions().first_child();
+        while let Some(widget) = child {
+            if let Ok(button) = widget.clone().downcast::<Button>() {
+                if button.label().as_deref() == Some("Save Profile") {
+                    button.emit_clicked();
+                    return;
+                }
+            }
+            child = widget.next_sibling();
+        }
+        panic!("Save Profile button not found");
+    }
+
     fn launch_button_clicked_for_test(&self) {
         let mut child = self.dialog.actions().first_child();
         while let Some(widget) = child {
