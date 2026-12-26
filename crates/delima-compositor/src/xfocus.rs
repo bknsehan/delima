@@ -25,6 +25,7 @@ use smithay::reexports::x11rb::{
     },
     errors::ParseError,
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
     x11_utils::TryParse,
 };
 use tracing::{debug, warn};
@@ -135,6 +136,7 @@ pub struct XFocus {
     protocols: u32,
     take_focus: u32,
     net_active_window: u32,
+    wm_state: u32,
     net_wm_pid: Option<u32>,
     last_active_written: Option<Window>,
     focus_dirty: bool,
@@ -160,6 +162,7 @@ impl XFocus {
         let protocols = intern(&conn, b"WM_PROTOCOLS")?;
         let take_focus = intern(&conn, b"WM_TAKE_FOCUS")?;
         let net_active_window = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
+        let wm_state = intern(&conn, b"WM_STATE")?;
         let net_wm_pid = intern(&conn, b"_NET_WM_PID");
         let (shape_opcode, shape_event_base) = conn
             .query_extension(b"SHAPE")
@@ -191,6 +194,7 @@ impl XFocus {
             protocols,
             take_focus,
             net_active_window,
+            wm_state,
             net_wm_pid,
             last_active_written: None,
             focus_dirty: true,
@@ -416,6 +420,22 @@ impl XFocus {
         if self.last_active_written != Some(active) {
             self.write_net_active_window(active);
         }
+    }
+
+    /// Acknowledge the ICCCM minimize/restore transition while keeping the
+    /// XWayland window mapped for DELIMA's compositor-side visibility policy.
+    pub fn set_minimized(&self, window: Window, minimized: bool) {
+        let state = if minimized { 3 } else { 1 }; // IconicState or NormalState
+        if let Ok(cookie) = self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.wm_state,
+            self.wm_state,
+            &[state, x11rb::NONE],
+        ) {
+            cookie.ignore_error();
+        }
+        let _ = self.conn.flush();
     }
 
     fn watch(&mut self, window: Option<Window>) {

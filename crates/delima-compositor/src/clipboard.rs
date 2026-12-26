@@ -330,6 +330,11 @@ impl ClipboardCapture {
 /// Serve an already captured copy without blocking the compositor if the
 /// receiving application waits for the next frame before draining its pipe.
 pub fn send_cached(text: &str, fd: OwnedFd, handle: Option<&LoopHandle<'static, State>>) {
+    send_bytes(std::sync::Arc::from(text.as_bytes()), fd, handle);
+}
+
+/// Serve a binary clipboard payload without blocking on the receiving app.
+pub fn send_bytes(bytes: std::sync::Arc<[u8]>, fd: OwnedFd, handle: Option<&LoopHandle<'static, State>>) {
     use smithay::reexports::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::io::{ErrorKind, Write};
     let mut file = std::fs::File::from(fd);
@@ -339,25 +344,24 @@ pub fn send_cached(text: &str, fd: OwnedFd, handle: Option<&LoopHandle<'static, 
         warn!(%error, "clipboard: cannot configure transfer");
         return;
     }
-    let offset = match file.write(text.as_bytes()) {
-        Ok(n) if n == text.len() => return,
+    let offset = match file.write(&bytes) {
+        Ok(n) if n == bytes.len() => return,
         Ok(n) => n,
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => 0,
         Err(_) => return,
     };
     let Some(handle) = handle else { return };
-    let pending = text.as_bytes()[offset..].to_vec();
-    let mut sent = 0;
+    let mut sent = offset;
     if let Err(error) = handle.insert_source(
         Generic::new(file, Interest::WRITE, Mode::Level),
         move |_, file, _| {
-            match (&**file).write(&pending[sent..]) {
+            match (&**file).write(&bytes[sent..]) {
                 Ok(0) => return Ok(PostAction::Remove),
                 Ok(n) => sent += n,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(_) => return Ok(PostAction::Remove),
             }
-            Ok(if sent == pending.len() {
+            Ok(if sent == bytes.len() {
                 PostAction::Remove
             } else {
                 PostAction::Continue

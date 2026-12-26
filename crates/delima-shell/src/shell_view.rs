@@ -1868,25 +1868,44 @@ impl ShellView {
             None => capture.texture.clone(),
         };
         self.close_screenshot_overlay();
-        let saved = crate::screenshot::save_texture(&texture);
-        crate::screenshot::copy_texture(&texture);
-        match saved {
+        let auto_copy = delima_ipc::prefs::get("screenshot_auto_copy", "true") == "true";
+        match crate::screenshot::save_texture(&texture) {
             Ok(path) => {
-                self.show_screenshot_toast(&path);
+                if auto_copy {
+                    self.copy_screenshot(&path, &texture);
+                }
+                self.show_screenshot_toast(&path, &texture, auto_copy);
                 self.cue(SoundEvent::ScreenCapture);
             }
             Err(error) => {
-                self.show_toast(
-                    "Screenshot failed",
-                    &format!("Copied to the clipboard, but could not save: {error}"),
-                );
+                if auto_copy {
+                    crate::screenshot::copy_texture(&texture);
+                }
+                self.show_toast("Screenshot failed", &error);
             }
         }
     }
 
-    fn show_screenshot_toast(&self, path: &Path) {
+    fn copy_screenshot(&self, path: &Path, texture: &gtk::gdk::Texture) {
+        if self.bridge.connected() && let Some(path) = path.to_str() {
+            self.bridge.send(delima_ipc::Command::SetClipboardPng(path.into()));
+        } else {
+            crate::screenshot::copy_texture(texture);
+        }
+    }
+
+    fn show_screenshot_toast(&self, path: &Path, texture: &gtk::gdk::Texture, auto_copy: bool) {
         let target = path.to_path_buf();
-        let body = format!("{} · copied to clipboard", path.display());
+        let texture = (!auto_copy).then(|| texture.clone());
+        let body = if auto_copy {
+            format!("{} · copied to clipboard", path.display())
+        } else {
+            path.display().to_string()
+        };
+        let mut actions = vec![("open-folder".into(), "Open Folder".into())];
+        if !auto_copy {
+            actions.insert(0, ("copy".into(), "Copy to Clipboard".into()));
+        }
         let weak_revealer = self.revealers.toast.downgrade();
         let weak_toast = self.toast.widget().downgrade();
         let weak_view = self.self_weak.borrow().clone();
@@ -1894,8 +1913,15 @@ impl ShellView {
         self.toast.show_with_actions(
             "Screenshot saved",
             &body,
-            &[("open-folder".to_string(), "Open Folder".to_string())],
+            &actions,
             move |_, action| {
+                if action == "copy" {
+                    if let (Some(view), Some(texture)) = (weak_view.upgrade(), texture.as_ref()) {
+                        view.copy_screenshot(&target, texture);
+                        view.hide_toast();
+                    }
+                    return;
+                }
                 if action != "open-folder" {
                     return;
                 }

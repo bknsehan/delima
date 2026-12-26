@@ -143,14 +143,6 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
     );
     let workspace_path = waydroid::waydroid_config_path();
     let launch_config = load_waydroid_config(workspace_path.as_deref());
-    let workspace_enabled = workspace_toggle_enabled(launch_config);
-    let workspace_switch = TupaiSwitch::with_active(workspace_enabled);
-    launch.add(&switch_row(
-        "Launch in dedicated empty fullscreen workspace",
-        &workspace_switch,
-    ));
-    let workspace_hint = label(workspace_hint_text(workspace_enabled), Some("tupai-caption"));
-    launch.add(&workspace_hint);
     let hide_android_enabled = hide_android_apps_enabled(launch_config);
     let hide_android_switch = TupaiSwitch::with_active(hide_android_enabled);
     launch.add(&switch_row(
@@ -264,7 +256,6 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
             keymapper_note,
             keymapper_path,
             workspace_path,
-            workspace_hint,
             hide_android_hint,
             workspace_status,
             keymapper_profile: keymapper_profile.clone(),
@@ -288,10 +279,6 @@ fn build_page(probe: &ProbeStatus, mocked: bool) -> GtkBox {
         }
     }
 
-    {
-        let page_state = page_state.clone();
-        workspace_switch.connect_toggled(move |enabled| page_state.set_workspace_enabled(enabled));
-    }
     {
         let page_state = page_state.clone();
         hide_android_switch
@@ -390,34 +377,11 @@ struct Inner {
     keymapper_profiles: RefCell<Vec<String>>,
     keymapper_syncing: Cell<bool>,
     workspace_path: Option<PathBuf>,
-    workspace_hint: gtk::Label,
     hide_android_hint: gtk::Label,
     workspace_status: gtk::Label,
 }
 
 impl WaydroidPage {
-    fn set_workspace_enabled(&self, enabled: bool) {
-        self.inner
-            .workspace_hint
-            .set_label(workspace_hint_text(enabled));
-        let Some(path) = self.inner.workspace_path.as_deref() else {
-            self.inner.workspace_status.set_label(
-                "Could not resolve $XDG_CONFIG_HOME/delima/waydroid.conf.",
-            );
-            return;
-        };
-        match save_workspace_toggle(path, enabled) {
-            Ok(_) => self
-                .inner
-                .workspace_status
-                .set_label(&format!("Saved to {}.", path.display())),
-            Err(error) => self
-                .inner
-                .workspace_status
-                .set_label(&format!("Could not save launch behavior: {error}")),
-        }
-    }
-
     fn set_hide_android_apps_enabled(&self, enabled: bool) {
         self.inner
             .hide_android_hint
@@ -982,19 +946,6 @@ async fn spawn_background(command: SystemCommand) -> Result<(), String> {
     }
 }
 
-/// Whether the launch-behavior switch is on for `settings`.
-fn workspace_toggle_enabled(settings: WaydroidConfig) -> bool {
-    settings.auto_fullscreen_workspace
-}
-
-fn workspace_hint_text(enabled: bool) -> &'static str {
-    if enabled {
-        "The app gets a fresh workspace of its own, so it never covers desktop windows."
-    } else {
-        "Android apps open as ordinary floating windows on the current workspace."
-    }
-}
-
 /// Whether the launcher hides individual Android app entries.
 fn hide_android_apps_enabled(settings: WaydroidConfig) -> bool {
     settings.hide_android_apps_in_launcher
@@ -1023,12 +974,6 @@ fn update_waydroid_config(
     update(&mut config);
     config.save_to_path(path)?;
     Ok(config)
-}
-
-fn save_workspace_toggle(path: &Path, enabled: bool) -> Result<WaydroidConfig, String> {
-    update_waydroid_config(path, |config| {
-        config.auto_fullscreen_workspace = enabled;
-    })
 }
 
 fn save_hide_android_apps_toggle(
@@ -1718,6 +1663,7 @@ fn open_keymapper_dialog(anchor: &Button, page: &WaydroidPage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspaces::save_workspace_toggle;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scratch(name: &str) -> PathBuf {
@@ -1738,12 +1684,8 @@ mod tests {
         let path = dir.join("delima/waydroid.conf");
 
         let defaults = load_waydroid_config(Some(&path));
-        assert!(workspace_toggle_enabled(defaults));
+        assert!(defaults.auto_fullscreen_workspace);
         assert!(hide_android_apps_enabled(defaults));
-        assert_eq!(
-            workspace_hint_text(true),
-            "The app gets a fresh workspace of its own, so it never covers desktop windows."
-        );
         let hidden_caption = hide_android_apps_hint_text(true);
         assert!(hidden_caption.contains("newly installed Android apps"));
         assert!(hidden_caption.contains("every installed Android app shortcut"));
@@ -1757,7 +1699,7 @@ mod tests {
         assert!(text.contains("hide_android_apps_in_launcher = false"));
         let reloaded = load_waydroid_config(Some(&path));
         assert!(!hide_android_apps_enabled(reloaded));
-        assert!(workspace_toggle_enabled(reloaded));
+        assert!(reloaded.auto_fullscreen_workspace);
 
         let saved_off = save_workspace_toggle(&path, false).unwrap();
         assert!(!saved_off.auto_fullscreen_workspace);

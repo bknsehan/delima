@@ -16,7 +16,7 @@ use gtk::gio;
 use gtk::gio::prelude::FileExt;
 use gtk::glib;
 use gtk::glib::prelude::ToVariant;
-use tupai::{TupaiFileFilter, TupaiFilePicker, TupaiFilePickerMode};
+use tupai::{TupaiFilePicker, TupaiFilePickerMode};
 
 use crate::portal::OBJECT_PATH as PORTAL_OBJECT_PATH;
 
@@ -98,41 +98,36 @@ pub struct PortalFilter {
 }
 
 impl PortalFilter {
-    /// Converts the portal filter into the picker's glob representation.
-    ///
-    /// MIME entries are mapped to common extension globs; a filter that yields
-    /// no usable pattern admits every file, matching the portal rule that
-    /// filters are advisory.
+    /// Builds a filter using the desktop MIME database and GTK glob rules.
     #[must_use]
-    pub fn to_tupai(&self) -> TupaiFileFilter {
-        let mut patterns: Vec<String> = Vec::new();
+    pub fn to_gtk(&self) -> gtk::FileFilter {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(&self.label));
+        let mut usable = false;
         for (kind, value) in &self.entries {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
             match kind {
                 0 => {
-                    let pattern = value.trim();
-                    if !pattern.is_empty()
-                        && !patterns.iter().any(|existing| existing.as_str() == pattern)
+                    if let Some(suffix) = value.strip_prefix("*.")
+                        && !suffix.contains(['*', '?', '[', ']'])
                     {
-                        patterns.push(pattern.to_string());
+                        filter.add_suffix(suffix);
+                    } else {
+                        filter.add_pattern(value);
                     }
                 }
-                1 => {
-                    for pattern in mime_patterns(value) {
-                        if !patterns.iter().any(|existing| *existing == pattern) {
-                            patterns.push(pattern);
-                        }
-                    }
-                }
-                _ => {}
+                1 => filter.add_mime_type(value),
+                _ => continue,
             }
+            usable = true;
         }
-        if patterns.is_empty() {
-            patterns.push("*".to_string());
+        if !usable {
+            filter.add_pattern("*");
         }
-        TupaiFileFilter {
-            label: self.label.clone(),
-            patterns,
-        }
+        filter
     }
 
     /// Serializes back to the portal's `(sa(us))` shape.
@@ -140,54 +135,6 @@ impl PortalFilter {
     pub fn to_variant(&self) -> glib::Variant {
         (self.label.clone(), self.entries.clone()).to_variant()
     }
-}
-
-/// Maps a portal MIME type to the glob patterns Tupai can match.
-fn mime_patterns(mime: &str) -> Vec<String> {
-    let normalized = mime.trim().to_ascii_lowercase();
-    let concrete: &[&str] = match normalized.as_str() {
-        "image/png" => &["*.png"],
-        "image/jpeg" | "image/jpg" => &["*.jpg", "*.jpeg"],
-        "image/gif" => &["*.gif"],
-        "image/webp" => &["*.webp"],
-        "image/svg+xml" => &["*.svg"],
-        "image/bmp" => &["*.bmp"],
-        "image/tiff" => &["*.tif", "*.tiff"],
-        "image/*" => &[
-            "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.tif", "*.tiff",
-        ],
-        "text/plain" => &["*.txt", "*.text", "*.log", "*.md", "*.rst"],
-        "text/markdown" => &["*.md", "*.markdown"],
-        "text/html" => &["*.html", "*.htm"],
-        "text/css" => &["*.css"],
-        "text/*" => &[
-            "*.txt", "*.md", "*.rst", "*.log", "*.csv", "*.json", "*.xml", "*.html", "*.css",
-        ],
-        "application/pdf" => &["*.pdf"],
-        "application/json" => &["*.json"],
-        "application/xml" | "text/xml" => &["*.xml"],
-        "application/zip" => &["*.zip"],
-        "application/x-tar"
-        | "application/x-compressed-tar"
-        | "application/gzip"
-        | "application/x-gzip" => &["*.tar", "*.gz", "*.tgz"],
-        "audio/mpeg" => &["*.mp3"],
-        "audio/flac" => &["*.flac"],
-        "audio/ogg" | "audio/opus" => &["*.ogg", "*.opus"],
-        "audio/wav" | "audio/x-wav" => &["*.wav"],
-        "audio/mp4" => &["*.m4a"],
-        "audio/*" => &["*.mp3", "*.flac", "*.ogg", "*.wav", "*.m4a", "*.opus"],
-        "video/mp4" => &["*.mp4"],
-        "video/x-matroska" => &["*.mkv"],
-        "video/webm" => &["*.webm"],
-        "video/quicktime" => &["*.mov"],
-        "video/*" => &["*.mp4", "*.mkv", "*.webm", "*.avi", "*.mov"],
-        _ => &[],
-    };
-    concrete
-        .iter()
-        .map(|pattern| (*pattern).to_string())
-        .collect()
 }
 
 /// Decodes a NUL-terminated filesystem path byte array.
@@ -698,18 +645,12 @@ impl Shared {
             picker.set_initial_name(&name);
         }
         let (filters, active_index) = parsed.resolved_filters();
-        if !filters.is_empty() {
-            let tupai_filters: Vec<TupaiFileFilter> =
-                filters.iter().map(PortalFilter::to_tupai).collect();
-            picker.set_filters(&tupai_filters);
-            picker.set_current_filter(active_index);
-        }
-        let selected_filter = active_index.and_then(|index| filters.get(index).cloned());
+        picker.set_native_filters(filters.iter().map(PortalFilter::to_gtk).collect(), active_index);
         let files = parsed.files.clone();
 
         let accept_callback = self.clone();
         let accept_path = request_path.to_string();
-        picker.connect_accept(move |paths| {
+        picker.connect_accept_with_filter(move |paths, index| {
             let selected = match mode {
                 ChooserMode::Save => paths.into_iter().take(1).collect::<Vec<_>>(),
                 ChooserMode::SaveFiles => {
@@ -726,7 +667,7 @@ impl Shared {
                 }
                 ChooserMode::Open => paths,
             };
-            match results_for_paths(&selected, selected_filter.as_ref()) {
+            match results_for_paths(&selected, index.and_then(|index| filters.get(index))) {
                 Some(results) => {
                     accept_callback.finish_request(&accept_path, RESPONSE_SUCCESS, results, false)
                 }
@@ -931,27 +872,23 @@ mod tests {
         assert_eq!(fallback, vec![PathBuf::from("/tmp/dest")]);
     }
 
-    #[test]
-    fn filters_convert_globs_and_mime_types() {
-        let mut options = HashMap::new();
-        options.insert(
-            "filters".to_string(),
-            filter_list(&[
-                ("Images", &[(0, "*.png"), (1, "image/jpeg"), (0, "*.png")]),
-                ("Audio", &[(1, "audio/*")]),
-                ("Unknown", &[(1, "application/x-unknown")]),
-            ]),
-        );
-        let parsed = ChooserOptions::parse(&options, ChooserMode::Open);
-        assert_eq!(parsed.filters.len(), 3);
-        let images = parsed.filters[0].to_tupai();
-        assert_eq!(images.label, "Images");
-        assert_eq!(images.patterns, vec!["*.png", "*.jpg", "*.jpeg"]);
-        let audio = parsed.filters[1].to_tupai();
-        assert!(audio.patterns.contains(&"*.mp3".to_string()));
-        assert!(audio.patterns.contains(&"*.flac".to_string()));
-        // Unconvertible MIME filters still admit everything (advisory filter).
-        assert_eq!(parsed.filters[2].to_tupai().patterns, vec!["*"]);
+    #[gtk::test]
+    fn filters_match_images_audio_and_names_using_the_desktop_database() {
+        use gtk::prelude::*;
+        let make = |kind, value: &str| PortalFilter {
+            label: value.into(),
+            entries: vec![(kind, value.into())],
+        }.to_gtk();
+        let info = gio::FileInfo::new();
+        info.set_display_name("camera.HEIC");
+        info.set_content_type("image/heic");
+        assert!(make(1, "image/*").match_(&info));
+        assert!(make(0, "*.heic").match_(&info));
+        assert!(!make(1, "audio/*").match_(&info));
+        info.set_display_name("recording.m4a");
+        info.set_content_type("audio/mp4");
+        assert!(make(1, "audio/*").match_(&info));
+        assert!(!make(1, "image/*").match_(&info));
     }
 
     #[test]

@@ -121,6 +121,7 @@ struct FileEntry {
     size: u64,
     modified: i64,
     extension: String,
+    content_type: Option<glib::GString>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +163,8 @@ struct Inner {
     history_index: Cell<usize>,
     entries: RefCell<Vec<FileEntry>>,
     filters: RefCell<Vec<TupaiFileFilter>>,
+    native_filters: RefCell<Vec<gtk::FileFilter>>,
+    filter_picker: gtk::DropDown,
     active_filter: Cell<Option<usize>>,
     query: RefCell<String>,
     initial_folder: RefCell<Option<PathBuf>>,
@@ -346,6 +349,10 @@ impl TupaiFilePicker {
         main.append(&list_scroller);
         main.append(&status_label);
         main.append(&name_bar);
+        let filter_picker = gtk::DropDown::from_strings(&[]);
+        filter_picker.set_visible(false);
+        filter_picker.update_property(&[gtk::accessible::Property::Label("File type")]);
+        main.append(&filter_picker);
 
         let split = GtkBox::new(Orientation::Horizontal, 0);
         split.set_vexpand(true);
@@ -393,6 +400,8 @@ impl TupaiFilePicker {
             history_index: Cell::new(0),
             entries: RefCell::new(Vec::new()),
             filters: RefCell::new(Vec::new()),
+            native_filters: RefCell::new(Vec::new()),
+            filter_picker,
             active_filter: Cell::new(None),
             query: RefCell::new(String::new()),
             initial_folder: RefCell::new(None),
@@ -467,6 +476,32 @@ impl TupaiFilePicker {
         }
         self.inner.refresh_view();
         self
+    }
+
+    /// Adds a file type picker for portal filters. The last row admits all files.
+    pub fn set_native_filters(&self, filters: Vec<gtk::FileFilter>, active: Option<usize>) {
+        let labels: Vec<_> = filters.iter().map(|filter| filter.name().unwrap_or_default()).collect();
+        let mut labels: Vec<_> = labels.iter().map(glib::GString::as_str).collect();
+        labels.push("All files");
+        let active = active.filter(|index| *index < filters.len());
+        let selected = active.unwrap_or(0);
+        let picker = &self.inner.filter_picker;
+        picker.set_visible(!filters.is_empty());
+        *self.inner.native_filters.borrow_mut() = filters;
+        picker.set_model(Some(&gtk::StringList::new(&labels)));
+        picker.set_selected(selected as u32);
+        self.inner.active_filter.set(Some(selected));
+        self.inner.refresh_view();
+    }
+
+    /// Calls the handler with the accepted paths and the current file type.
+    pub fn connect_accept_with_filter<F: Fn(Vec<PathBuf>, Option<usize>) + 'static>(&self, callback: F) {
+        let weak = Rc::downgrade(&self.inner);
+        self.connect_accept(move |paths| {
+            if let Some(inner) = weak.upgrade() {
+                callback(paths, inner.active_filter.get());
+            }
+        });
     }
 
     /// Limits the listing to the filter at `index`.
@@ -553,6 +588,13 @@ impl Drop for Inner {
 
 impl Inner {
     fn wire(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.filter_picker.connect_selected_notify(move |picker| {
+            if let Some(inner) = weak.upgrade() {
+                inner.active_filter.set(Some(picker.selected() as usize));
+                inner.refresh_view();
+            }
+        });
         {
             let weak = Rc::downgrade(self);
             self.window.connect_close_request(move |_| {
@@ -1154,7 +1196,13 @@ impl Inner {
             let query = self.query.borrow();
             let filters = self.filters.borrow();
             let active = selected_filter(&filters, self.active_filter.get());
-            build_visible(&entries, self.show_hidden.get(), &query, active)
+            let mut visible = build_visible(&entries, self.show_hidden.get(), &query, active);
+            if let Some(filter) = self.active_filter.get().and_then(|index| {
+                self.native_filters.borrow().get(index).cloned()
+            }) {
+                visible.retain(|entry| native_filter_matches(&filter, entry));
+            }
+            visible
         };
         self.selection_guard.set(true);
         self.selection.unselect_all();
@@ -1482,7 +1530,8 @@ fn read_directory(dir: &Path, cancel: &gio::Cancellable) -> Result<Vec<FileEntry
                         .unwrap_or_default()
                 };
                 entries.push(FileEntry {
-                    path: dir.join(&name),
+                    path: dir.join(info.name()),
+                    content_type: info.content_type(),
                     name,
                     is_dir,
                     size,
@@ -1632,6 +1681,18 @@ fn selected_filter(filters: &[TupaiFileFilter], active: Option<usize>) -> &[Tupa
     active
         .and_then(|index| filters.get(index))
         .map_or(filters, std::slice::from_ref)
+}
+
+fn native_filter_matches(filter: &gtk::FileFilter, entry: &FileEntry) -> bool {
+    if entry.is_dir {
+        return true;
+    }
+    let info = gio::FileInfo::new();
+    info.set_display_name(&entry.name);
+    if let Some(content_type) = entry.content_type.as_deref() {
+        info.set_content_type(content_type);
+    }
+    filter.match_(&info)
 }
 
 fn matches_filters(name: &str, filters: &[TupaiFileFilter]) -> bool {
@@ -1784,6 +1845,7 @@ mod tests {
             is_dir,
             size: if is_dir { 0 } else { 42 },
             modified: 0,
+            content_type: None,
             extension: if is_dir {
                 String::new()
             } else {

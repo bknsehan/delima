@@ -633,7 +633,8 @@ mod tests {
         // menu/tooltip that must stay out of the taskbar records).
         use smithay::reexports::x11rb::connection::Connection;
         use smithay::reexports::x11rb::protocol::xproto::{
-            AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
+            AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, PropMode,
+            WindowClass,
         };
         use smithay::reexports::x11rb::rust_connection::{DefaultStream, RustConnection};
         use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
@@ -954,6 +955,62 @@ mod tests {
             !records.iter().any(|record| record.id == or_id),
             "override-redirect windows are excluded from taskbar records"
         );
+
+        let wm_state = conn
+            .intern_atom(false, b"WM_STATE")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let wm_change_state = conn
+            .intern_atom(false, b"WM_CHANGE_STATE")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let read_wm_state = || {
+            conn.get_property(false, normal_id, wm_state, wm_state, 0, 2)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .value32()
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+        state.set_x11_fullscreen(id, true);
+        state.focus_window(id);
+        assert_eq!(read_wm_state(), [1, 0]);
+
+        // Wine sends this request when minimizing a fullscreen window and
+        // waits for WM_STATE to acknowledge it before accepting focus again.
+        conn.send_event(
+            false,
+            screen.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ClientMessageEvent::new(32, normal_id, wm_change_state, [3, 0, 0, 0, 0]),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.windows[&id].minimized && Instant::now() < deadline {
+            event_loop
+                .dispatch(Some(Duration::from_millis(20)), &mut state)
+                .unwrap();
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+        }
+        assert!(state.windows[&id].minimized);
+        assert_eq!(read_wm_state(), [3, 0]);
+
+        state.focus_window(id);
+        assert!(!state.windows[&id].minimized);
+        assert!(state.windows[&id].fullscreen);
+        assert_eq!(read_wm_state(), [1, 0]);
+        assert_eq!(
+            conn.get_input_focus().unwrap().reply().unwrap().focus,
+            normal_id
+        );
+        state.set_x11_fullscreen(id, false);
 
         // Snap/configure and close work through the shared state machine.
         state.snap_window(id, SnapState::Maximized);

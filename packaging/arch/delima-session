@@ -31,6 +31,19 @@ XDG_SESSION_DESKTOP=delima
 XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE
 
+# GTK clients including Firefox read this layout for client-side decorations.
+# Migrate the close-only layout supplied by some desktops and keep layouts
+# that already specify additional controls.
+if command -v gsettings >/dev/null 2>&1; then
+    wm_layout=$(gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null) || wm_layout=
+    case "$wm_layout" in
+        "':close'"|"'close'"|"'close:'"|"''")
+            gsettings set org.gnome.desktop.wm.preferences button-layout \
+                'icon:minimize,maximize,close' >/dev/null 2>&1 || true
+            ;;
+    esac
+fi
+
 # Push the session identity into the D-Bus/systemd user activation environment
 # before anything can D-Bus-activate xdg-desktop-portal. Without these variables
 # the portal frontend cannot match `delima.portal` (`UseIn=delima;`) and falls

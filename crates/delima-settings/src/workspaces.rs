@@ -38,10 +38,6 @@ pub fn build() -> GtkBox {
         ),
     );
     c.add(&number("Initial workspaces", "workspaces", 4., 9., "4"));
-    c.add(&toggle(
-        "Lock the bottom edge when entering fullscreen",
-        "edge_lock",
-    ));
     c.add(&key_value("Middle click","Snap to the most visible workspace. A tie favors the focused window, then the lower number."));
     c.add(&key_value(
         "Scroll on indicator",
@@ -50,8 +46,79 @@ pub fn build() -> GtkBox {
     c.add(&key_value("Super + 1–9", "Switch workspace"));
     c.add(&key_value("Super + Shift + 1–9", "Move the focused window"));
     page.append(c.widget());
+    page.append(workspace_launch_options().widget());
     page
 }
+fn workspaces_waydroid_caption(global: bool) -> &'static str {
+    if global {
+        "Keep Waydroid apps windowed"
+    } else {
+        "Launch Waydroid in a dedicated fullscreen workspace"
+    }
+}
+
+pub(crate) fn save_workspace_toggle(path: &std::path::Path, enabled: bool) -> Result<delima_system::waydroid::WaydroidConfig, String> {
+    use delima_system::waydroid::WaydroidConfig;
+    let mut config = WaydroidConfig::load_from_path(path)?;
+    config.auto_fullscreen_workspace = enabled;
+    config.save_to_path(path)?;
+    Ok(config)
+}
+
+fn workspace_launch_options() -> tupai::TupaiCard {
+    use delima_system::waydroid::{WaydroidConfig, waydroid_config_path};
+    let section = card("New application windows", Some("Use an empty workspace when available. Dialogs stay with their apps."));
+    let global = toggle("Launch in dedicated empty fullscreen workspaces", "app_fullscreen_workspace");
+    let waydroid = gtk::CheckButton::new();
+    let status = label("", Some("tupai-caption"));
+    let path = waydroid_config_path();
+    let configured = path.as_deref().and_then(|path| WaydroidConfig::load_from_path(path).ok())
+        .unwrap_or_default().auto_fullscreen_workspace;
+    let enabled = Rc::new(Cell::new(configured));
+    let updating = Rc::new(Cell::new(false));
+    waydroid.set_label(Some(workspaces_waydroid_caption(global.is_active())));
+    waydroid.set_active(global.is_active() != configured);
+    waydroid.set_sensitive(path.is_some());
+    {
+        let waydroid = waydroid.downgrade();
+        let enabled = enabled.clone();
+        let updating = updating.clone();
+        global.connect_toggled(move |button| {
+            if let Some(waydroid) = waydroid.upgrade() {
+                updating.set(true);
+                waydroid.set_label(Some(workspaces_waydroid_caption(button.is_active())));
+                waydroid.set_active(button.is_active() != enabled.get());
+                updating.set(false);
+            }
+        });
+    }
+    let global_ref = global.downgrade();
+    let status_ref = status.downgrade();
+    waydroid.connect_toggled(move |button| {
+        if updating.get() {
+            return;
+        }
+        let (Some(path), Some(global), Some(status)) = (&path, global_ref.upgrade(), status_ref.upgrade()) else { return };
+        let next = global.is_active() != button.is_active();
+        match save_workspace_toggle(path, next) {
+            Ok(_) => {
+                enabled.set(next);
+                status.set_label("");
+            }
+            Err(error) => {
+                status.set_label(&error);
+                updating.set(true);
+                button.set_active(global.is_active() != enabled.get());
+                updating.set(false);
+            }
+        }
+    });
+    section.add(&global);
+    section.add(&waydroid);
+    section.add(&status);
+    section
+}
+
 pub fn privacy() -> GtkBox {
     let page = padded();
     let c = card(
@@ -89,6 +156,16 @@ pub fn privacy() -> GtkBox {
     });
     c.add(&clear);
     page.append(c.widget());
+    let screenshots = card("Screenshots", Some("When automatic copying is off, use Copy to Clipboard in the screenshot notification."));
+    let copy = gtk::CheckButton::with_label("Copy screenshots to clipboard automatically");
+    copy.set_active(prefs::get("screenshot_auto_copy", "true") == "true");
+    copy.connect_toggled(|button| {
+        if let Err(error) = prefs::set("screenshot_auto_copy", if button.is_active() { "true" } else { "false" }) {
+            button.set_tooltip_text(Some(&error.to_string()));
+        }
+    });
+    screenshots.add(&copy);
+    page.append(screenshots.widget());
     page
 }
 fn collision(c: &Config, id: &str, keys: &str) -> Option<String> {

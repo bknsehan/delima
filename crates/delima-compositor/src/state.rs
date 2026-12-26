@@ -756,6 +756,8 @@ struct ActivePointerConstraint {
 pub enum SelectionData {
     /// Text owned by the compositor (clipboard history replay).
     Text(String),
+    /// Screenshot encoded as PNG by the shell.
+    Png(std::sync::Arc<[u8]>),
     /// A selection currently owned by an X11 client; read it back from XWayland.
     X11(SelectionTarget, u64),
 }
@@ -1233,6 +1235,7 @@ pub struct State {
     /// Counter identifying the current selection, so a late retry cannot
     /// capture a selection that has already been replaced.
     clipboard_generation: u64,
+    clipboard_png_request: u64,
     /// Counter identifying the current X11 PRIMARY offer, so a superseded
     /// offer can never read a newer owner's selection.
     primary_generation: u64,
@@ -1726,6 +1729,7 @@ impl State {
             clipboard_captured: None,
             clipboard_pending_mime: None,
             clipboard_generation: 0,
+            clipboard_png_request: 0,
             primary_generation: 0,
             clipboard_attempts: 0,
             thumbnail_request: false,
@@ -4936,6 +4940,7 @@ impl State {
                 crate::ipc::Command::SetClipboard(text) => {
                     self.set_clipboard_selection(&text);
                 }
+                crate::ipc::Command::SetClipboardPng(path) => self.load_clipboard_png(path),
                 crate::ipc::Command::SnapDominant => {
                     let focused = self
                         .focused
@@ -6094,9 +6099,38 @@ impl State {
         if !self.waydroid_config.current().auto_fullscreen_workspace {
             return;
         }
-        if let Some(entry) = self.windows.get_mut(&id) {
+        if self.place_in_fullscreen_workspace(id, true)
+            && let Some(entry) = self.windows.get_mut(&id)
+        {
             entry.waydroid_promoted = true;
         }
+    }
+
+    fn maybe_promote_new_app(&mut self, id: usize) {
+        if delima_ipc::prefs::enabled("app_fullscreen_workspace") {
+            self.promote_new_app(id);
+        }
+    }
+
+    fn promote_new_app(&mut self, id: usize) {
+        let Some(entry) = self.windows.get(&id) else { return };
+        if entry.app_id.is_empty()
+            || entry.app_id == "delima-shell"
+            || entry.parent_id.is_some()
+            || entry.modal
+            || entry.skip_taskbar
+            || mapped_window_is_waydroid(entry)
+            || self.routed_games.contains(&id)
+            || entry.managed.x11().is_some_and(|x11| {
+                x11.is_transient_for().is_some() || !matches!(x11.window_type(), None | Some(WmWindowType::Normal))
+            })
+        {
+            return;
+        }
+        self.place_in_fullscreen_workspace(id, false);
+    }
+
+    fn place_in_fullscreen_workspace(&mut self, id: usize, allow_occupied: bool) -> bool {
         let current = self
             .workspaces
             .workspace_of(id as u64)
@@ -6117,7 +6151,11 @@ impl State {
             if target.is_none() && self.add_workspace() {
                 target = Some(self.workspaces.count());
             }
-            target.unwrap_or(current)
+            match target {
+                Some(target) => target,
+                None if allow_occupied => current,
+                None => return false,
+            }
         } else {
             current
         };
@@ -6151,6 +6189,7 @@ impl State {
             entry.world_x = crate::workspaces::normalize_x(origin, strip_w);
             entry.world_y = 0;
         }
+        self.opening.remove(&id);
         self.workspaces.assign(id as u64, target);
         self.focused = Some(id);
         self.raise_in_z_order(id);
@@ -6169,8 +6208,9 @@ impl State {
         info!(
             id,
             workspace = target,
-            "Waydroid promoted to fullscreen workspace"
+            "Window promoted to fullscreen workspace"
         );
+        true
     }
 
     // Wine runners can expose a generic steam_proton class. Never match it
@@ -6358,6 +6398,7 @@ impl State {
         }
         self.maybe_promote_waydroid(id);
         self.route_x11_game(id);
+        self.maybe_promote_new_app(id);
         // Routing and Waydroid promotion may have moved focus/camera; the new
         // window always ends up focused.
         self.focused = Some(id);
@@ -7047,6 +7088,12 @@ impl State {
                         mime = %mime_type,
                         "clipboard: active replay does not offer the requested target or MIME"
                     );
+                }
+                return;
+            }
+            Some(SelectionData::Png(bytes)) => {
+                if selection == SelectionTarget::Clipboard && mime_type == "image/png" {
+                    crate::clipboard::send_bytes(bytes, fd, self.loop_handle.as_ref());
                 }
                 return;
             }
@@ -10591,6 +10638,13 @@ impl State {
         entry.minimized = minimized;
         let window = entry.window.clone();
         let surface = entry.surface.clone();
+        if let Some(x11) = entry.managed.x11()
+            && let Some(xfocus) = self.xfocus.as_ref()
+        {
+            // Wine waits for WM_STATE before accepting focus after iconifying.
+            // Smithay's set_suspended only updates _NET_WM_STATE_HIDDEN.
+            xfocus.set_minimized(x11.window_id(), minimized);
+        }
         if minimized {
             // A hidden window cannot be closed from the screen, and its cached
             // frame would go stale while it sits minimized.
@@ -12820,6 +12874,9 @@ impl CompositorHandler for State {
             if first_map && let Some(entry) = self.windows.get_mut(&id) {
                 entry.committed_buffer = true;
             }
+            if first_map {
+                self.maybe_promote_new_app(id);
+            }
             if self.focused == Some(id) {
                 if first_map {
                     self.raise_in_z_order(id);
@@ -15004,6 +15061,61 @@ impl State {
         self.broadcast(&crate::ipc::Command::ClipboardCopied(text));
     }
 
+    fn load_clipboard_png(&mut self, path: String) {
+        use std::io::Read;
+        const MAX_BYTES: u64 = 64 * 1024 * 1024;
+        let Some(handle) = self.loop_handle.clone() else { return };
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || path.extension().is_none_or(|ext| ext != "png") {
+            return;
+        }
+        self.clipboard_png_request = self.clipboard_png_request.wrapping_add(1);
+        let request = self.clipboard_png_request;
+        let generation = self.clipboard_generation;
+        let (sender, channel) = smithay::reexports::calloop::channel::channel();
+        if let Err(error) = handle.insert_source(channel, move |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(bytes) = event
+                && state.clipboard_png_request == request
+                && state.clipboard_generation == generation
+                && !state.session_lock.active
+            {
+                state.set_clipboard_png(bytes);
+            }
+        }) {
+            warn!(%error, "clipboard: could not schedule screenshot copy");
+            return;
+        }
+        let _ = std::thread::Builder::new().name("screenshot-clipboard".into()).spawn(move || {
+            use std::os::unix::fs::OpenOptionsExt;
+            let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&path) else { return };
+            let Ok(metadata) = file.metadata() else { return };
+            if !metadata.is_file() || metadata.len() > MAX_BYTES {
+                return;
+            }
+            let mut bytes = Vec::new();
+            if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_ok()
+                && bytes.len() as u64 <= MAX_BYTES
+                && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                let _ = sender.send(std::sync::Arc::<[u8]>::from(bytes));
+            }
+        });
+    }
+
+    fn set_clipboard_png(&mut self, bytes: std::sync::Arc<[u8]>) {
+        self.invalidate_clipboard_capture();
+        let types = vec!["image/png".to_string()];
+        set_data_device_selection::<State>(
+            &self.dh,
+            &self.seat,
+            types.clone(),
+            SelectionData::Png(bytes),
+        );
+        if let Some(wm) = self.xwm.as_mut() {
+            let _ = wm.new_selection(SelectionTarget::Clipboard, Some(types));
+        }
+    }
+
     /// Publishes `text` as the compositor-owned clipboard selection.
     ///
     /// Every client that asks for `text/plain` or `text/plain;charset=utf-8`
@@ -15108,6 +15220,11 @@ impl SelectionHandler for State {
                     return;
                 }
                 crate::clipboard::send_cached(text, fd, self.loop_handle.as_ref());
+            }
+            SelectionData::Png(bytes) => {
+                if target == SelectionTarget::Clipboard && mime_type == "image/png" {
+                    crate::clipboard::send_bytes(bytes.clone(), fd, self.loop_handle.as_ref());
+                }
             }
             SelectionData::X11(selection, generation) => {
                 // An old data offer must never read a newer owner's copy.
@@ -25176,6 +25293,46 @@ mod tests {
             "nautilus",
             "Files"
         ));
+    }
+
+    #[test]
+    fn global_fullscreen_uses_empty_workspace_and_leaves_transients_with_parent() {
+        let mut session = harness::Session::spawn(3);
+        let ids = session.ids.clone();
+        let state = &mut session.state;
+        state.finish_camera_animation();
+        state.windows.get_mut(&ids[1]).unwrap().app_id = "test-browser".into();
+        state.windows.get_mut(&ids[2]).unwrap().app_id = "test-dialog".into();
+        state.windows.get_mut(&ids[2]).unwrap().parent_id = Some(ids[0]);
+        state.promote_new_app(ids[2]);
+        assert!(!state.window_is_fullscreen(ids[2]));
+        state.promote_new_app(ids[1]);
+        assert_eq!(state.workspaces.workspace_of(ids[1] as u64), Some(2));
+        assert!(state.window_is_fullscreen(ids[1]));
+        assert!(!state.window_is_fullscreen(ids[0]));
+        assert_eq!(state.workspaces.workspace_of(ids[2] as u64), Some(1));
+    }
+
+    #[test]
+    fn png_clipboard_offers_image_to_wayland_and_x11() {
+        use std::io::Read;
+        let mut session = harness::Session::spawn(1);
+        let state = &mut session.state;
+        let image = b"\x89PNG\r\n\x1a\n";
+        state.set_clipboard_png(std::sync::Arc::from(image.as_slice()));
+        let selection = SelectionTarget::Clipboard;
+        let data = state.selection_userdata(selection).expect("PNG selection");
+        assert!(matches!(&data, SelectionData::Png(bytes) if &**bytes == image));
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        SelectionHandler::send_selection(state, selection, "image/png".into(), writer.into(), state.seat.clone(), &data);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, image);
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        state.x11_serve_selection_request(selection, "image/png".into(), writer.into());
+        bytes.clear();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, image);
     }
 
     /// Waydroid moves to the first empty workspace and is promoted to true

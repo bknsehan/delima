@@ -482,6 +482,8 @@ pub enum Command {
     /// Shell -> compositor: serve `text` as the clipboard selection, so any
     /// Wayland client can paste it immediately.
     SetClipboard(String),
+    /// Shell asks the compositor to offer a locally saved PNG.
+    SetClipboardPng(String),
     /// Compositor -> shell: `Super+V` / `Alt+V` was pressed.
     ToggleClipboard,
     /// Ask for the current keyboard and pointing-device configuration.
@@ -793,6 +795,7 @@ impl Command {
             Self::SetFullscreen(fullscreen) => format!("fullscreen {}", u8::from(*fullscreen)),
             Self::ClipboardCopied(text) => format!("clipboard-copied {}", encode_field(text)),
             Self::SetClipboard(text) => format!("set-clipboard {}", encode_field(text)),
+            Self::SetClipboardPng(path) => format!("set-clipboard-png {}", encode_field(path)),
             Self::ToggleClipboard => "clipboard-toggle".into(),
             Self::RequestInputConfig => "input?".into(),
             Self::InputConfig(record) => format!("input-config {}", encode_input_config(record)),
@@ -1256,6 +1259,7 @@ impl Command {
             // empty clipboard is legal, so the split must not reject it.
             "clipboard-copied" => Some(Self::ClipboardCopied(payload(line, head))),
             "set-clipboard" => Some(Self::SetClipboard(payload(line, head))),
+            "set-clipboard-png" => Some(Self::SetClipboardPng(payload(line, head))),
             "focus-window" => Some(Self::FocusWindow(parts.next()?.parse().ok()?)),
             "minimize-window" => Some(Self::MinimizeWindow(parts.next()?.parse().ok()?)),
             "launch-or-focus" => Some(Self::LaunchOrFocus(decode_field(parts.next()?))),
@@ -2104,6 +2108,7 @@ mod tests {
             },
             Command::ClipboardCopied("hello".into()),
             Command::SetClipboard("hello".into()),
+            Command::SetClipboardPng("/tmp/a b.png".into()),
             Command::ToggleClipboard,
             Command::RequestInputConfig,
             Command::InputConfig(input_record()),
