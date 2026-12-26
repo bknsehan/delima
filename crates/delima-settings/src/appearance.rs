@@ -10,8 +10,8 @@ use gtk::{
     Scale,
 };
 use tupai::{
-    AccentColor, ColorScheme, DEFAULT_ICON_THEME, DEFAULT_UI_FONT_FAMILY, PanelSize, SurfaceMode,
-    ThemeManager, TupaiCard, TupaiColorWheelDialog, TupaiFileFilter, TupaiFilePicker,
+    AccentColor, ColorScheme, DEFAULT_ICON_THEME, DEFAULT_UI_FONT_FAMILY, IconBackground, IconStyle,
+    PanelSize, SurfaceMode, ThemeManager, TupaiCard, TupaiColorWheelDialog, TupaiFileFilter, TupaiFilePicker,
     TupaiFilePickerMode, TupaiSwitch, WindowAnimation, style,
 };
 
@@ -39,6 +39,7 @@ pub(crate) fn build(window: &tupai::TupaiWindow, theme: &ThemeManager) -> GtkBox
     page.append(palette_card(theme).widget());
     page.append(interface_font_card(theme).widget());
     page.append(icon_theme_card(theme).widget());
+    page.append(icon_style_card(theme).widget());
     page.append(accent_card(window, theme).widget());
     page.append(surface_card(theme).widget());
     page.append(window_shape_card(theme).widget());
@@ -565,6 +566,75 @@ fn ui_font_hint(theme: &ThemeManager) -> String {
         theme.ui_font_family(),
         theme.ui_font_size()
     )
+}
+
+fn icon_style_card(theme: &ThemeManager) -> TupaiCard {
+    let card = card(
+        "Icon Style",
+        Some("Adaptive highlights the panel, files and active controls. Accent also colors idle controls. Gradient colors the lines of Tupaicons app symbols."),
+    );
+    let styles = [
+        IconStyle::Monochrome,
+        IconStyle::Accent,
+        IconStyle::Adaptive,
+        IconStyle::Gradient,
+    ];
+    let dropdown = DropDown::from_strings(&["Monochrome", "Accent", "Adaptive", "Gradient"]);
+    dropdown.set_halign(Align::Start);
+    dropdown.update_property(&[gtk::accessible::Property::Label("Icon Style")]);
+    let controls = row(12);
+    controls.append(&dropdown);
+    controls.append(&tupai::app_icons::image("delima-terminal", 32));
+    let folder = gtk::Image::from_icon_name("folder-symbolic");
+    folder.add_css_class("tupai-file-icon");
+    folder.set_pixel_size(22);
+    controls.append(&folder);
+    let search = gtk::Image::from_icon_name("edit-find-symbolic");
+    search.set_pixel_size(22);
+    controls.append(&search);
+    card.add(&controls);
+
+    let backgrounds = [
+        IconBackground::FollowStyle,
+        IconBackground::Monochrome,
+        IconBackground::Accent,
+        IconBackground::Gradient,
+    ];
+    let background = DropDown::from_strings(&["Follow Icon Style", "Monochrome", "Accent", "Gradient"]);
+    background.update_property(&[gtk::accessible::Property::Label("Icon Background")]);
+    let background_row = row(12);
+    background_row.append(&label("Icon Background", None));
+    background_row.append(&background);
+    card.add(&background_row);
+    card.add(&label(
+        "Applies to Tupaicons app icons. Colored backgrounds use a light or dark symbol for contrast.",
+        Some("tupai-caption"),
+    ));
+
+    let setter = theme.clone();
+    background.connect_selected_notify(move |dropdown| {
+        if let Some(background) = backgrounds.get(dropdown.selected() as usize) {
+            setter.set_icon_background(*background);
+        }
+    });
+    let setter = theme.clone();
+    dropdown.connect_selected_notify(move |dropdown| {
+        if let Some(style) = styles.get(dropdown.selected() as usize) {
+            setter.set_icon_style(*style);
+        }
+    });
+    let watched = theme.clone();
+    let sync = move || {
+        if let Some(index) = styles.iter().position(|style| *style == watched.icon_style()) {
+            dropdown.set_selected(index as u32);
+        }
+        if let Some(index) = backgrounds.iter().position(|value| *value == watched.icon_background()) {
+            background.set_selected(index as u32);
+        }
+    };
+    sync();
+    theme.connect_appearance_changed(sync);
+    card
 }
 
 /// Icon theme selector listing detected themes, with `tupaicons` default.
@@ -2221,6 +2291,36 @@ mod tests {
             slider.value().round() as u8,
             tupai::Appearance::UI_FONT_SIZE_MAX
         );
+    }
+
+    #[gtk::test]
+    fn icon_style_follows_shared_preferences() {
+        let isolated = IsolatedTheme::new("icon-style");
+        let Some(theme) = isolated.manager() else { return };
+        let dropdowns = dropdowns_in(&icon_style_card(&theme));
+        let [dropdown, background] = dropdowns.as_slice() else {
+            panic!("expected icon style and background selectors");
+        };
+        assert_eq!(dropdown.selected(), 2);
+        assert_eq!(background.selected(), 0);
+        dropdown.set_selected(1);
+        assert_eq!(
+            tupai::load_appearance(theme.appearance_path()).icon_style,
+            IconStyle::Accent
+        );
+        dropdown.set_selected(3);
+        assert_eq!(
+            tupai::load_appearance(theme.appearance_path()).icon_style,
+            IconStyle::Gradient
+        );
+        theme.set_icon_style(IconStyle::Monochrome);
+        assert_eq!(dropdown.selected(), 0);
+        background.set_selected(3);
+        let saved = tupai::load_appearance(theme.appearance_path());
+        assert_eq!(saved.icon_background, IconBackground::Gradient);
+        assert_eq!(saved.icon_style, IconStyle::Monochrome);
+        theme.set_icon_background(IconBackground::Accent);
+        assert_eq!(background.selected(), 2);
     }
 
     #[gtk::test]

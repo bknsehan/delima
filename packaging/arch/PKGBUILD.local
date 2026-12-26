@@ -14,7 +14,7 @@ arch=('x86_64')
 # Cargo keeps its own release ThinLTO setting.
 options=('!lto')
 url="https://github.com/bknsehan/delima"
-license=('MIT' 'Apache-2.0')
+license=('MIT' 'Apache-2.0' 'ISC')
 provides=('cherry-desktop' 'org.freedesktop.secrets')
 conflicts=('cherry-desktop')
 replaces=('cherry-desktop')

@@ -117,7 +117,7 @@ fn hero(title: &str, subtitle: &str, icons: &[Icon]) -> TupaiCard {
     let theme = gtk::IconTheme::for_display(&line.display());
     let logo = icons.iter().find_map(|icon| match icon {
         Icon::File(path) => Some(Image::from_file(path)),
-        Icon::Theme(name) if theme.has_icon(name) => Some(Image::from_icon_name(name)),
+        Icon::Theme(name) if theme.has_icon(name) => Some(tupai::app_icons::image(name, 64)),
         Icon::Theme(name) if name == probe::LOGO => {
             let bytes = glib::Bytes::from_static(include_bytes!(
                 "../../../assets/icons/tupaicons/scalable/apps-color/delima-logo.svg"

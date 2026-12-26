@@ -154,18 +154,14 @@ popover.tupai-confirm > contents {
 
 /* Tray + workspace ink: same rule for every icon button and pill. */
 .tupai-panel .tupai-indicator,
-.tupai-panel .tupai-indicator image,
 .tupai-panel .tupai-launch-icon image,
-.tupai-panel .tupai-workspace-pill,
-.tupai-peek-island image {
+.tupai-panel .tupai-workspace-pill {
   color: rgba(255, 255, 255, 0.93);
 }
 
 .tupai-light-glass .tupai-panel .tupai-indicator,
-.tupai-light-glass .tupai-panel .tupai-indicator image,
 .tupai-light-glass .tupai-panel .tupai-launch-icon image,
-.tupai-light-glass .tupai-panel .tupai-workspace-pill,
-.tupai-light-glass .tupai-peek-island image {
+.tupai-light-glass .tupai-panel .tupai-workspace-pill {
   color: rgba(16, 18, 22, 0.9);
 }
 

@@ -1783,24 +1783,15 @@ fn build_edit_page(canvas: &StartCanvas, on_settings: impl Fn() + 'static) -> (G
     }
 
     // Live icon preview.
-    let preview = crate::panel::app_icon("application-x-executable-symbolic", 48);
-    preview.set_halign(Align::Start);
     let preview_wrap = GtkBox::new(Orientation::Horizontal, 8);
-    preview_wrap.append(&preview);
+    preview_wrap.append(&crate::panel::app_icon(&icon_entry.text(), 48));
     form.append(&preview_wrap);
-    {
-        let preview = preview.clone();
-        let icon_entry = icon_entry.clone();
-        icon_entry.connect_changed(move |entry| {
-            let name = entry.text().to_string();
-            let resolved = if name.is_empty() {
-                "application-x-executable-symbolic".to_string()
-            } else {
-                name
-            };
-            preview.set_paintable(Some(&crate::panel::app_paintable_at(&resolved, 48)));
-        });
-    }
+    icon_entry.connect_changed(move |entry| {
+        if let Some(old) = preview_wrap.first_child() {
+            preview_wrap.remove(&old);
+        }
+        preview_wrap.append(&crate::panel::app_icon(&entry.text(), 48));
+    });
 
     // Bottom Panel pin toggle + Start group membership.
     let panel_switch = tupai::TupaiSwitch::new();

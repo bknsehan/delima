@@ -19,6 +19,57 @@ use gtk::{CssProvider, gdk, gdk_pixbuf, gio};
 
 use crate::css;
 
+/// Colour treatment for symbolic controls and Tupaicons application tiles.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IconStyle {
+    Monochrome,
+    Accent,
+    #[default]
+    Adaptive,
+    Gradient,
+}
+
+impl IconStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Monochrome => "monochrome",
+            Self::Accent => "accent",
+            Self::Adaptive => "adaptive",
+            Self::Gradient => "gradient",
+        }
+    }
+}
+
+/// Background treatment for Tupaicons application icons.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IconBackground {
+    #[default]
+    FollowStyle,
+    Monochrome,
+    Accent,
+    Gradient,
+}
+
+impl IconBackground {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowStyle => "follow-style",
+            Self::Monochrome => "monochrome",
+            Self::Accent => "accent",
+            Self::Gradient => "gradient",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "monochrome" => Self::Monochrome,
+            "accent" => Self::Accent,
+            "gradient" => Self::Gradient,
+            _ => Self::FollowStyle,
+        }
+    }
+}
+
 /// Preferred color scheme.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ColorScheme {
@@ -640,6 +691,45 @@ impl AccentColor {
         Self::from_hsl(self.tint_hue(), saturation, lightness)
     }
 
+    fn icon_gradient_hues(self) -> [Self; 2] {
+        let (_, saturation, lightness) = self.to_hsl();
+        [-120.0, 64.0].map(|offset| {
+            Self::from_hsl(
+                self.tint_hue() + offset,
+                saturation.clamp(0.50, 0.74),
+                lightness.clamp(0.43, 0.59),
+            )
+        })
+    }
+
+    /// A readable accent stroke against the neutral app tile.
+    pub(crate) fn icon_stroke(self) -> Self {
+        let background = Self::from_rgb(0x20, 0x20, 0x20);
+        (0..=20)
+            .map(|step| self.lighten(f64::from(step) / 20.0))
+            .find(|color| color.contrast_with(background) >= 4.5)
+            .unwrap_or(Self::from_rgb(255, 255, 255))
+    }
+
+    /// Stroke colors with enough contrast against the neutral app tile.
+    pub(crate) fn icon_gradient(self) -> (Self, [Self; 2]) {
+        let base = self.icon_stroke();
+        let sides = self.icon_gradient_hues().map(|color| color.mix(base, 0.22).icon_stroke());
+        (base, sides)
+    }
+
+    /// Supporting background colors that keep the same light or dark glyph readable.
+    pub(crate) fn icon_background_gradient(self) -> [Self; 2] {
+        let ink = Self::from_hex(self.on_accent()).expect("on_accent returns a hex color");
+        self.icon_gradient_hues().map(|color| {
+            [0.82, 0.64, 0.46, 0.28, 0.10]
+                .into_iter()
+                .map(|amount| self.mix(color, amount))
+                .find(|color| ink.contrast_with(*color) >= 4.0)
+                .unwrap_or(self)
+        })
+    }
+
     fn lighten(self, amount: f64) -> Self {
         self.mix(Self::from_rgb(0xff, 0xff, 0xff), amount)
     }
@@ -923,6 +1013,8 @@ pub struct Appearance {
     pub ui_font_size: u8,
     /// Desktop icon theme name, e.g. `tupaicons`.
     pub icon_theme: String,
+    pub icon_style: IconStyle,
+    pub icon_background: IconBackground,
 }
 
 impl Default for Appearance {
@@ -955,6 +1047,8 @@ impl Default for Appearance {
             ui_font_family: DEFAULT_UI_FONT_FAMILY.to_string(),
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             icon_theme: DEFAULT_ICON_THEME.to_string(),
+            icon_style: IconStyle::default(),
+            icon_background: IconBackground::default(),
         }
     }
 }
@@ -1227,6 +1321,17 @@ impl Appearance {
                         appearance.ui_font_size = Self::clamp_ui_font_size(size);
                     }
                 }
+                "icon_style" | "icon-style" => {
+                    appearance.icon_style = match value {
+                        "monochrome" => IconStyle::Monochrome,
+                        "accent" => IconStyle::Accent,
+                        "gradient" => IconStyle::Gradient,
+                        _ => IconStyle::Adaptive,
+                    };
+                }
+                "icon_background" | "icon-background" => {
+                    appearance.icon_background = IconBackground::parse(value);
+                }
                 "icon_theme" | "icon-theme" => {
                     appearance.icon_theme = sanitize_icon_theme(value);
                 }
@@ -1264,7 +1369,7 @@ impl Appearance {
              reduced_motion={}\nlaunch_placeholder={}\n\
              window_shape={}\nwindow_border={}\n\
              sound_enabled={}\nsound_theme={}\ngtk_unity={}\nclock_24h={}\n\
-             ui_font_family={}\nui_font_size={}\nicon_theme={}\n",
+             ui_font_family={}\nui_font_size={}\nicon_theme={}\nicon_style={}\nicon_background={}\n",
             self.accent.to_hex(),
             self.surface_mode.as_str(),
             self.color_scheme.as_str(),
@@ -1295,7 +1400,9 @@ impl Appearance {
             self.clock_24h,
             self.effective_ui_font_family(),
             Self::clamp_ui_font_size(self.ui_font_size),
-            self.effective_icon_theme()
+            self.effective_icon_theme(),
+            self.icon_style.as_str(),
+            self.icon_background.as_str()
         )
     }
 }
@@ -1385,6 +1492,8 @@ struct Applied {
     wallpaper_tone: Option<WallpaperTone>,
     ui_font_name: String,
     icon_theme: String,
+    icon_style: IconStyle,
+    icon_background: IconBackground,
 }
 
 struct State {
@@ -1429,6 +1538,8 @@ struct State {
     ui_font_family: RefCell<String>,
     ui_font_size: Cell<u8>,
     icon_theme: RefCell<String>,
+    icon_style: Cell<IconStyle>,
+    icon_background: Cell<IconBackground>,
     path: PathBuf,
     /// Keeps the GIO monitor alive for the lifetime of the theme manager.
     monitor: RefCell<Option<gio::FileMonitor>>,
@@ -1531,6 +1642,8 @@ impl ThemeManager {
             ui_font_family: RefCell::new(loaded.effective_ui_font_family()),
             ui_font_size: Cell::new(Appearance::clamp_ui_font_size(loaded.ui_font_size)),
             icon_theme: RefCell::new(loaded.effective_icon_theme()),
+            icon_style: Cell::new(loaded.icon_style),
+            icon_background: Cell::new(loaded.icon_background),
             path: path.clone(),
             monitor: RefCell::new(None),
             watchers: RefCell::new(Vec::new()),
@@ -1812,6 +1925,8 @@ impl ThemeManager {
             ui_font_family: self.ui_font_family(),
             ui_font_size: self.ui_font_size(),
             icon_theme: self.icon_theme(),
+            icon_style: self.icon_style(),
+            icon_background: self.icon_background(),
         }
     }
 
@@ -2001,6 +2116,28 @@ impl ThemeManager {
         }
         self.apply();
         self.save();
+    }
+
+    pub fn icon_style(&self) -> IconStyle {
+        self.state.icon_style.get()
+    }
+
+    pub fn set_icon_style(&self, style: IconStyle) {
+        if self.state.icon_style.replace(style) != style {
+            self.apply();
+            self.save();
+        }
+    }
+
+    pub fn icon_background(&self) -> IconBackground {
+        self.state.icon_background.get()
+    }
+
+    pub fn set_icon_background(&self, background: IconBackground) {
+        if self.state.icon_background.replace(background) != background {
+            self.apply();
+            self.save();
+        }
     }
 
     /// Switches the desktop icon theme live and persists it.
@@ -2263,6 +2400,12 @@ impl ThemeManager {
                 .set(Appearance::clamp_ui_font_size(loaded.ui_font_size));
             appearance_changed = true;
         }
+        if self.state.icon_style.replace(loaded.icon_style) != loaded.icon_style {
+            appearance_changed = true;
+        }
+        if self.state.icon_background.replace(loaded.icon_background) != loaded.icon_background {
+            appearance_changed = true;
+        }
         if loaded.effective_icon_theme() != *self.state.icon_theme.borrow() {
             *self.state.icon_theme.borrow_mut() = loaded.effective_icon_theme();
             appearance_changed = true;
@@ -2461,6 +2604,8 @@ impl ThemeManager {
             wallpaper_tone,
             ui_font_name: ui_font_name.clone(),
             icon_theme: icon_theme.clone(),
+            icon_style: self.icon_style(),
+            icon_background: self.icon_background(),
         };
         let previous = self.state.applied.replace(Some(next.clone()));
         CURRENT_SURFACE_MODE.store(mode.index(), Ordering::Relaxed);
@@ -2468,16 +2613,10 @@ impl ThemeManager {
             return false;
         }
         self.state.dark.set(dark);
-        self.state
-            .provider
-            .load_from_string(&css::theme_css_with_tone(
-                dark,
-                mode,
-                accent,
-                tinted,
-                glass_opacity,
-                wallpaper_tone,
-            ));
+        let mut stylesheet =
+            css::theme_css_with_tone(dark, mode, accent, tinted, glass_opacity, wallpaper_tone);
+        stylesheet.push_str(&crate::icons::style_css(next.icon_style, accent, dark));
+        self.state.provider.load_from_string(&stylesheet);
         self.state
             .settings
             .set_gtk_application_prefer_dark_theme(dark);
@@ -2486,6 +2625,7 @@ impl ThemeManager {
             .settings
             .set_gtk_icon_theme_name(Some(&icon_theme));
 
+        crate::app_icons::update(next.icon_style, next.icon_background, accent, &icon_theme);
         let dark_changed = previous.as_ref().is_none_or(|applied| applied.dark != dark);
         let appearance_changed = previous.as_ref().is_none_or(|applied| {
             applied.mode != mode
@@ -2496,6 +2636,8 @@ impl ThemeManager {
                 || applied.wallpaper_tone != wallpaper_tone
                 || applied.ui_font_name != ui_font_name
                 || applied.icon_theme != icon_theme
+                || applied.icon_style != next.icon_style
+                || applied.icon_background != next.icon_background
         });
         if dark_changed {
             // Same re-entrancy rule as `set_scheme`: a watcher may itself
@@ -2655,6 +2797,32 @@ mod tests {
     }
 
     #[test]
+    fn gradient_stops_keep_glyph_contrast() {
+        for accent in AccentColor::PRESETS.into_iter().map(|(_, color)| color).chain([
+            AccentColor::from_rgb(0, 0, 0),
+            AccentColor::from_rgb(255, 255, 255),
+            AccentColor::from_rgb(120, 120, 120),
+        ]) {
+            let (base, [cool, warm]) = accent.icon_gradient();
+            let background = AccentColor::from_rgb(0x20, 0x20, 0x20);
+            assert_ne!(cool, warm);
+            assert!(
+                [base, cool, warm]
+                    .into_iter()
+                    .all(|color| background.contrast_with(color) >= 4.5)
+            );
+            let ink = AccentColor::from_hex(accent.on_accent()).unwrap();
+            assert!(
+                accent.icon_background_gradient().into_iter()
+                    .all(|color| ink.contrast_with(color) >= 4.0)
+            );
+        }
+        let (_, [blue, gold]) = AccentColor::DELIMA.icon_gradient();
+        assert!(blue.b > blue.r && blue.b > blue.g);
+        assert!(gold.r > gold.b && gold.g > gold.b);
+    }
+
+    #[test]
     fn appearance_config_round_trips() {
         let path = temporary_path("round-trip");
         let appearance = Appearance {
@@ -2685,6 +2853,8 @@ mod tests {
             ui_font_family: "Noto Sans".to_string(),
             ui_font_size: 13,
             icon_theme: "delima-icons".to_string(),
+            icon_style: IconStyle::Accent,
+            icon_background: IconBackground::Gradient,
         };
         let original = appearance.clone();
         save_appearance(&path, appearance).expect("write");
@@ -2814,6 +2984,8 @@ mod tests {
             ui_font_family: "Inter".to_string(),
             ui_font_size: 11,
             icon_theme: "hicolor".to_string(),
+            icon_style: IconStyle::Monochrome,
+            icon_background: IconBackground::Monochrome,
             ..Appearance::default()
         };
         save_appearance(&path, updated).expect("update");
@@ -2825,6 +2997,8 @@ mod tests {
                     && theme.ui_font_family() == "Inter"
                     && theme.ui_font_size() == 11
                     && theme.icon_theme() == "hicolor"
+                    && theme.icon_style() == IconStyle::Monochrome
+                    && theme.icon_background() == IconBackground::Monochrome
                     && settings.gtk_font_name().as_deref() == Some("Inter 11")
                     && settings.gtk_icon_theme_name().as_deref() == Some("hicolor")
             }),
