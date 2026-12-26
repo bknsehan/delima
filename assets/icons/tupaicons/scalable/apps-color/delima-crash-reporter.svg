@@ -1,30 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-<defs>
-<linearGradient id="tupaicons-crash-reporter-graphite" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#2b2f37"/><stop offset="0.5" stop-color="#22252c"/><stop offset="1" stop-color="#1a1c22"/></linearGradient>
-<clipPath id="tupaicons-crash-reporter-clip-1"><rect x="12" y="22" width="104" height="82" rx="10"/></clipPath>
-<linearGradient id="tupaicons-crash-reporter-bar" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="#475569"/><stop offset="1" stop-color="#334155"/></linearGradient>
-<linearGradient id="tupaicons-crash-reporter-amber" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#fde68a"/><stop offset="0.5" stop-color="#fbbf24"/><stop offset="1" stop-color="#f59e0b"/></linearGradient>
-</defs>
-<rect x="12" y="22" width="104" height="82" rx="10" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
-<rect x="12" y="22" width="104" height="82" rx="10" fill="#171b24" transform="translate(1.3 1.4)"/>
-<rect x="12" y="22" width="104" height="82" rx="10" fill="url(#tupaicons-crash-reporter-graphite)" stroke="#475569" stroke-width="1.2"/>
-<g clip-path="url(#tupaicons-crash-reporter-clip-1)">
-<rect x="12" y="22" width="104" height="16" rx="0" fill="url(#tupaicons-crash-reporter-bar)"/>
-<path d="M14 23H114" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-opacity="0.4"/>
-<path d="M12 38H116" fill="none" stroke="#111318" stroke-width="1.6" stroke-opacity="1"/>
-</g>
-<rect x="12" y="22" width="104" height="82" rx="10" fill="none" stroke="#475569" stroke-width="1.2"/>
-<rect x="22" y="27" width="24" height="6" rx="1" fill="#cbd5e1"/>
-<rect x="95" y="27" width="11" height="6" rx="1" fill="#fb7185"/>
-<rect x="22" y="49" width="27" height="6" rx="1" fill="#cbd5e1"/>
-<rect x="22" y="61" width="20" height="6" rx="1" fill="#94a3b8"/>
-<rect x="22" y="73" width="32" height="6" rx="1" fill="#f43f5e"/>
-<rect x="22" y="85" width="23" height="6" rx="1" fill="#94a3b8"/>
-<g transform="translate(2 2.5)" opacity="0.52">
-<path d="M83 43L109 51V68Q109 87 83 99Q57 87 57 68V51Z" fill="#090b0f"/>
-</g>
-<path d="M83 43L109 51V68Q109 87 83 99Q57 87 57 68V51Z" fill="url(#tupaicons-crash-reporter-amber)" stroke="#b45309" stroke-width="1"/>
-<path d="M59 52L83 45L107 52" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
-<path d="M78 55H88L87 75H79Z" fill="#111318"/>
-<rect x="79" y="80" width="8" height="8" rx="1" fill="#111318"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 32 32">
+  <rect x="1" y="1" width="30" height="30" rx="8" fill="#202020" stroke="#919191" stroke-width=".65"/>
+  <g transform="translate(5.5 5.5) scale(.875)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m8 2 1.88 1.88" />
+    <path d="M14.12 3.88 16 2" />
+    <path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1" />
+    <path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6" />
+    <path d="M12 20v-9" />
+    <path d="M6.53 9C4.6 8.8 3 7.1 3 5" />
+    <path d="M6 13H2" />
+    <path d="M3 21c0-2.1 1.7-3.9 3.8-4" />
+    <path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" />
+    <path d="M22 13h-4" />
+    <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
+  </g>
 </svg>

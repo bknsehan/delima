@@ -141,18 +141,13 @@ fn tile(path: &Path) -> gtk::FlowBoxChild {
             gio::Cancellable::NONE,
         )
         .ok();
-    let image = gtk::Image::new();
-    if let Some(icon) = entry(path).and_then(|key| key.string(GROUP, "Icon").ok()) {
-        if Path::new(icon.as_str()).is_absolute() {
-            image.set_from_file(Some(icon.as_str()));
-        } else {
-            image.set_icon_name(Some(&icon));
-        }
+    let image = if let Some(icon) = entry(path).and_then(|key| key.string(GROUP, "Icon").ok()) {
+        crate::panel::app_icon(&icon, 44)
     } else if let Some(icon) = info.and_then(|info| info.symbolic_icon().or_else(|| info.icon())) {
-        image.set_from_gicon(&icon);
+        gtk::Image::from_gicon(&icon)
     } else {
-        image.set_icon_name(Some("text-x-generic-symbolic"));
-    }
+        gtk::Image::from_icon_name("text-x-generic-symbolic")
+    };
     image.set_pixel_size(44);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let caption = gtk::Label::new(Some(name.strip_suffix(".desktop").unwrap_or(&name)));

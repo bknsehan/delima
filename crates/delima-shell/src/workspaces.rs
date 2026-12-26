@@ -16,7 +16,7 @@ use gtk::cairo;
 use gtk::prelude::*;
 use gtk::{
     Align, Box as GtkBox, Button, DrawingArea, EventControllerScroll, EventControllerScrollFlags,
-    Fixed, GestureClick, Image, Orientation, Overlay, PropagationPhase, ScrolledWindow,
+    Fixed, GestureClick, Orientation, Overlay, PropagationPhase, ScrolledWindow,
 };
 
 use crate::desktop_apps::{self, DesktopApp, WindowApp};
@@ -357,8 +357,7 @@ fn mini_button(
             && mini.height >= 28
             && let Some(app) = app.as_ref()
         {
-            let badge = Image::from_icon_name(&app.icon);
-            badge.set_pixel_size(12);
+            let badge = crate::panel::app_icon(&app.icon, 12);
             badge.add_css_class("tupai-workspace-badge");
             badge.set_halign(Align::End);
             badge.set_valign(Align::End);

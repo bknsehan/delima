@@ -196,8 +196,7 @@ impl ArchiveWindow {
         let card = tupai::TupaiCard::new();
         card.widget().add_css_class("archive-welcome-card");
         card.widget().set_size_request(560, -1);
-        let icon = Image::from_icon_name("delima-archive");
-        icon.set_pixel_size(64);
+        let icon = tupai::app_icons::image("delima-archive", 64);
         icon.set_halign(Align::Center);
         icon.add_css_class("archive-welcome-icon");
         card.add(&icon);

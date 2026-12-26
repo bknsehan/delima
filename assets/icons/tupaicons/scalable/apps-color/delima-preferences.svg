@@ -1,24 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-<defs>
-<linearGradient id="tupaicons-preferences-alloy" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#f1f5f9"/><stop offset="0.5" stop-color="#cbd5e1"/><stop offset="1" stop-color="#64748b"/></linearGradient>
-<linearGradient id="tupaicons-preferences-dish" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#181b22"/><stop offset="1" stop-color="#2b303b"/></linearGradient>
-<linearGradient id="tupaicons-preferences-ring" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#60a5fa"/><stop offset="0.5" stop-color="#2563eb"/><stop offset="1" stop-color="#1e3a8a"/></linearGradient>
-<linearGradient id="tupaicons-preferences-bore" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0" stop-color="#0d1017"/><stop offset="1" stop-color="#1e293b"/></linearGradient>
-<clipPath id="tupaicons-preferences-clip-1"><circle cx="64" cy="63" r="11"/></clipPath>
-</defs>
-<path d="M50.00 24.00 L53.00 21.00 L54.00 13.00 L56.00 11.00 L72.00 11.00 L74.00 13.00 L75.00 21.00 L78.00 24.00 L81.68 25.52 L85.92 25.52 L92.28 20.57 L95.11 20.57 L106.43 31.89 L106.43 34.72 L101.48 41.08 L101.48 45.32 L103.00 49.00 L106.00 52.00 L114.00 53.00 L116.00 55.00 L116.00 71.00 L114.00 73.00 L106.00 74.00 L103.00 77.00 L101.48 80.68 L101.48 84.92 L106.43 91.28 L106.43 94.11 L95.11 105.43 L92.28 105.43 L85.92 100.48 L81.68 100.48 L78.00 102.00 L75.00 105.00 L74.00 113.00 L72.00 115.00 L56.00 115.00 L54.00 113.00 L53.00 105.00 L50.00 102.00 L46.32 100.48 L42.08 100.48 L35.72 105.43 L32.89 105.43 L21.57 94.11 L21.57 91.28 L26.52 84.92 L26.52 80.68 L25.00 77.00 L22.00 74.00 L14.00 73.00 L12.00 71.00 L12.00 55.00 L14.00 53.00 L22.00 52.00 L25.00 49.00 L26.52 45.32 L26.52 41.08 L21.57 34.72 L21.57 31.89 L32.89 20.57 L35.72 20.57 L42.08 25.52 L46.32 25.52Z" fill="#0e1118" stroke="#475569" stroke-width="0.9" transform="translate(2.5 2.8)"/>
-<path d="M50.00 24.00 L53.00 21.00 L54.00 13.00 L56.00 11.00 L72.00 11.00 L74.00 13.00 L75.00 21.00 L78.00 24.00 L81.68 25.52 L85.92 25.52 L92.28 20.57 L95.11 20.57 L106.43 31.89 L106.43 34.72 L101.48 41.08 L101.48 45.32 L103.00 49.00 L106.00 52.00 L114.00 53.00 L116.00 55.00 L116.00 71.00 L114.00 73.00 L106.00 74.00 L103.00 77.00 L101.48 80.68 L101.48 84.92 L106.43 91.28 L106.43 94.11 L95.11 105.43 L92.28 105.43 L85.92 100.48 L81.68 100.48 L78.00 102.00 L75.00 105.00 L74.00 113.00 L72.00 115.00 L56.00 115.00 L54.00 113.00 L53.00 105.00 L50.00 102.00 L46.32 100.48 L42.08 100.48 L35.72 105.43 L32.89 105.43 L21.57 94.11 L21.57 91.28 L26.52 84.92 L26.52 80.68 L25.00 77.00 L22.00 74.00 L14.00 73.00 L12.00 71.00 L12.00 55.00 L14.00 53.00 L22.00 52.00 L25.00 49.00 L26.52 45.32 L26.52 41.08 L21.57 34.72 L21.57 31.89 L32.89 20.57 L35.72 20.57 L42.08 25.52 L46.32 25.52Z" fill="#171b24" transform="translate(1.3 1.4)"/>
-<path d="M50.00 24.00 L53.00 21.00 L54.00 13.00 L56.00 11.00 L72.00 11.00 L74.00 13.00 L75.00 21.00 L78.00 24.00 L81.68 25.52 L85.92 25.52 L92.28 20.57 L95.11 20.57 L106.43 31.89 L106.43 34.72 L101.48 41.08 L101.48 45.32 L103.00 49.00 L106.00 52.00 L114.00 53.00 L116.00 55.00 L116.00 71.00 L114.00 73.00 L106.00 74.00 L103.00 77.00 L101.48 80.68 L101.48 84.92 L106.43 91.28 L106.43 94.11 L95.11 105.43 L92.28 105.43 L85.92 100.48 L81.68 100.48 L78.00 102.00 L75.00 105.00 L74.00 113.00 L72.00 115.00 L56.00 115.00 L54.00 113.00 L53.00 105.00 L50.00 102.00 L46.32 100.48 L42.08 100.48 L35.72 105.43 L32.89 105.43 L21.57 94.11 L21.57 91.28 L26.52 84.92 L26.52 80.68 L25.00 77.00 L22.00 74.00 L14.00 73.00 L12.00 71.00 L12.00 55.00 L14.00 53.00 L22.00 52.00 L25.00 49.00 L26.52 45.32 L26.52 41.08 L21.57 34.72 L21.57 31.89 L32.89 20.57 L35.72 20.57 L42.08 25.52 L46.32 25.52Z" fill="url(#tupaicons-preferences-alloy)" stroke="#3b4758" stroke-width="1.6"/>
-<path d="M56 12.5H72M23.5 30.5L33 21M13.5 55V71" fill="none" stroke="#ffffff" stroke-width="1.3" stroke-opacity="0.4"/>
-<circle cx="64" cy="63" r="30" fill="url(#tupaicons-preferences-dish)" stroke="#111318" stroke-width="1.8"/>
-<path d="M37 76.5A30 30 0 0 0 91 76.5" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-opacity="0.4"/>
-<g transform="translate(2 2.5)" opacity="0.52">
-<circle cx="64" cy="63" r="21.5" fill="#090b0f"/>
-</g>
-<circle cx="64" cy="63" r="21.5" fill="url(#tupaicons-preferences-ring)" stroke="#0f172a" stroke-width="1.5"/>
-<path d="M44 57.5A21 21 0 0 1 84 57.5" fill="none" stroke="#dbeafe" stroke-width="1.3" stroke-opacity="0.4"/>
-<circle cx="64" cy="63" r="11" fill="url(#tupaicons-preferences-bore)" stroke="#090d16" stroke-width="1.6"/>
-<g clip-path="url(#tupaicons-preferences-clip-1)">
-<path d="M49.5 63A14.5 14.5 0 0 1 78.5 63H75A11 11 0 0 0 53 63Z" fill="#111318" transform="translate(1.5 2.2)" fill-opacity="0.42"/>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 32 32">
+  <rect x="1" y="1" width="30" height="30" rx="8" fill="#202020" stroke="#919191" stroke-width=".65"/>
+  <g transform="translate(5.5 5.5) scale(.875)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+    <circle cx="12" cy="12" r="3" />
+  </g>
 </svg>

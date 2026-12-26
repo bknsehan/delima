@@ -1801,6 +1801,11 @@ impl Page {
             Some(text) => {
                 self.inner.banner_card.widget().set_visible(true);
                 self.inner.banner_label.set_label(&text);
+                if warning {
+                    self.inner.banner_icon.add_css_class("warning");
+                } else {
+                    self.inner.banner_icon.remove_css_class("warning");
+                }
                 self.inner.banner_icon.set_icon_name(Some(if warning {
                     "dialog-warning-symbolic"
                 } else {

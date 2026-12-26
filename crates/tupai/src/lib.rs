@@ -6,6 +6,7 @@
 //! `gtk4`: one CSS provider, no extra runtimes.
 
 mod app;
+pub mod app_icons;
 mod card;
 mod color_wheel;
 pub mod context_menu;
@@ -13,11 +14,11 @@ mod css;
 mod dialog;
 mod drawing_color;
 pub mod file_dialog;
-pub mod i18n;
-pub mod mounts;
 mod headerbar;
+pub mod i18n;
 mod icons;
 mod inspector;
+pub mod mounts;
 mod number_field;
 mod palette;
 mod sidebar;
@@ -44,9 +45,9 @@ pub use sidebar::{SidebarItem, TupaiSidebar};
 pub use switch::TupaiSwitch;
 pub use theme::{
     AccentColor, Appearance, ColorScheme, DEFAULT_ICON_THEME, DEFAULT_SOUND_THEME,
-    DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, PanelSize, SurfaceMode, ThemeManager,
-    WallpaperTransition, WindowAnimation, appearance_path, current_surface_mode, load_appearance,
-    save_appearance,
+    DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, IconBackground, IconStyle, PanelSize,
+    SurfaceMode, ThemeManager, WallpaperTransition, WindowAnimation, appearance_path,
+    current_surface_mode, load_appearance, save_appearance,
 };
 pub use tool_rail::{TupaiToolItem, TupaiToolRail};
 

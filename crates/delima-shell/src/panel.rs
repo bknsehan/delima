@@ -3662,67 +3662,39 @@ fn show_pin_picker(
 
 /// Themed icon with a fallback and a fixed pixel size.
 pub(crate) fn app_icon(icon: &str, size: i32) -> Image {
-    let image = Image::new();
-    image.set_paintable(Some(&app_paintable_at(icon, size)));
-    image.set_pixel_size(size);
-    image
+    if icon.contains('/') {
+        let image = Image::from_paintable(Some(&app_paintable_at(icon, size)));
+        image.set_pixel_size(size);
+        image
+    } else {
+        tupai::app_icons::image(app_icon_name(icon), size)
+    }
 }
 
-/// Resolved icon paintable for a desktop entry, looked up for one pixel size.
-///
-/// Icon lookups hit the theme index and may load a file from disk, so they are
-/// cached per `(icon, size)`. The size is part of the key deliberately: GTK
-/// 4.20's SVG renderer asserts (`generate_layouts: node->characters.chunks ==
-/// NULL`) when the *same* icon paintable is rasterised at a second size, which
-/// aborted the whole shell the first time the Edit page painted its 20px rows
-/// after the 44px All Apps tiles. One paintable per size keeps every icon on
-/// the single-size render path.
+fn app_icon_name(icon: &str) -> &str {
+    if icon.is_empty() { "application-x-executable-symbolic" } else { icon }
+}
+
+/// Named icons share Tupai's live cache. Absolute paths keep their original pixels.
 pub(crate) fn app_paintable_at(icon: &str, size: i32) -> gtk::gdk::Paintable {
-    type Key = (String, i32);
+    if !icon.contains('/') {
+        return tupai::app_icons::paintable(app_icon_name(icon), size);
+    }
     thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<Key, gtk::gdk::Paintable>> =
+        static FILES: std::cell::RefCell<std::collections::HashMap<String, gtk::gdk::Texture>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
-    let key = if icon.is_empty() {
-        "application-x-executable-symbolic"
-    } else {
-        icon
-    };
-    let size = size.clamp(1, 512);
-    let cache_key: Key = (key.to_string(), size);
-    CACHE.with(|cache| {
-        if let Some(paintable) = cache.borrow().get(&cache_key) {
-            return paintable.clone();
+    FILES.with_borrow_mut(|files| {
+        if let Some(texture) = files.get(icon) {
+            return texture.clone().upcast();
         }
-        let paintable: gtk::gdk::Paintable = if key.contains('/') {
-            gtk::gdk::Texture::from_filename(key)
-                .map(|texture| texture.upcast())
-                .unwrap_or_else(|_| themed_paintable("application-x-executable", size))
+        if let Ok(texture) = gtk::gdk::Texture::from_filename(icon) {
+            files.insert(icon.to_owned(), texture.clone());
+            texture.upcast()
         } else {
-            themed_paintable(key, size)
-        };
-        cache.borrow_mut().insert(cache_key, paintable.clone());
-        paintable
+            tupai::app_icons::paintable("application-x-executable", size)
+        }
     })
-}
-
-/// Themed icon paintable, resolved once per `(name, size)` by
-/// [`app_paintable_at`].
-fn themed_paintable(name: &str, size: i32) -> gtk::gdk::Paintable {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return gtk::gdk::Paintable::new_empty(size, size);
-    };
-    let theme = gtk::IconTheme::for_display(&display);
-    theme
-        .lookup_icon(
-            name,
-            &[],
-            size,
-            1,
-            gtk::TextDirection::None,
-            gtk::IconLookupFlags::empty(),
-        )
-        .upcast()
 }
 
 /// Tray power icon that never lies about the hardware.
