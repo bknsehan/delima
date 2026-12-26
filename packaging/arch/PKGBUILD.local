@@ -7,7 +7,7 @@
 #
 pkgname=delima-desktop
 pkgver=1.2.2
-pkgrel=4
+pkgrel=1
 pkgdesc="DELIMA desktop environment: Wayland compositor (nested + bare-metal KMS), shell, greeter, and GTK apps"
 arch=('x86_64')
 # GCC LTO objects from libspa-sys cannot be linked by rust-lld.
