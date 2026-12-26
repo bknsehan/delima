@@ -3450,9 +3450,18 @@ fn append_menu_groups(popover: &Popover, body: &GtkBox, groups: Vec<MenuGroup>) 
         for (label, accel, action) in group {
             let button = crate::ui::sidebar::context_item(&label, accel);
             let popover = popover.clone();
+            // Wayland checks keyboard focus when setting the selection. Popping
+            // down first can leave GDK with only a process-local clipboard.
+            // Accelerators stay the same for singular and plural menu labels.
+            let publishes = matches!(accel, Some("Ctrl+C" | "Ctrl+X" | "Ctrl+Shift+C"));
             button.connect_clicked(move |_| {
-                popover.popdown();
-                action();
+                if publishes {
+                    action();
+                    popover.popdown();
+                } else {
+                    popover.popdown();
+                    action();
+                }
             });
             body.append(&button);
         }
@@ -3888,6 +3897,58 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Set DELIMA_TERMINAL_TEST to the delima-terminal library test executable.
+    #[gtk::test]
+    #[ignore = "requires an isolated Wayland display and DELIMA_TERMINAL_TEST"]
+    fn copy_path_menu_reaches_terminal() {
+        use std::time::Duration;
+        let terminal = std::env::var_os("DELIMA_TERMINAL_TEST").unwrap();
+        let dir = Scratch::new("clipboard");
+        let config = Scratch::new("clipboard-config");
+        let path = dir.path().join("test path.txt");
+        std::fs::write(&path, []).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("io.delima.FilesClipboardTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let window = FilesWindow::new_with_config(
+            &app,
+            dir.path().to_path_buf(),
+            config.path().to_path_buf(),
+        );
+        window.present();
+        let timeout = Duration::from_secs(5);
+        assert!(pump_until(|| model_has_name(&window, "test path.txt"), timeout));
+        assert!(window.model.select_only_path(&path));
+        let popover = window.build_context_popover();
+        let body = popover.child().unwrap().downcast::<GtkBox>().unwrap();
+        popover.set_parent(window.view.widget());
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(8, 8, 1, 1)));
+        present_context_menu(&popover, &body);
+        assert!(pump_until(|| popover.is_mapped() && body.has_focus(), timeout));
+        let mut child = body.first_child();
+        let button = loop {
+            let widget = child.expect("Copy Path menu item");
+            if let Some(button) = widget.downcast_ref::<Button>()
+                && let Some(label) = button.child().and_then(|row| row.first_child())
+                && label.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == "Copy Path")
+            {
+                break button.clone();
+            }
+            child = widget.next_sibling();
+        };
+        button.emit_clicked();
+        let mut peer = std::process::Command::new(terminal)
+            .args(["--ignored", "--exact", "pane::tests::paste_from_files_menu", "--nocapture"])
+            .env("DELIMA_EXPECTED_PATH", &path)
+            .spawn()
+            .unwrap();
+        assert!(pump_until(|| peer.try_wait().unwrap().is_some(), timeout));
+        assert!(peer.wait().unwrap().success());
+        window.window().window().close();
     }
 
     #[gtk::test]

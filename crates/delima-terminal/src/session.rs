@@ -576,7 +576,10 @@ impl Session {
                 out.push(RenderCell {
                     column,
                     row,
-                    character: cell.c,
+                    // Alacritty keeps a tab marker in the first cell and
+                    // already advances to the tab stop. Pango must paint
+                    // just one space here or it shifts the rest of the row.
+                    character: if cell.c == '\t' { ' ' } else { cell.c },
                     foreground,
                     background,
                     bold: cell.flags.contains(Flags::BOLD),
@@ -1315,6 +1318,23 @@ IFS= read -r line
         assert_eq!(session.display_offset(), 0);
         let visible = session.visible_lines().join("\n");
         assert!(!visible.contains("line"), "screen still shows {visible:?}");
+    }
+
+    #[test]
+    fn tab_before_path_advances_only_once_in_the_rendered_row() {
+        let mut session =
+            Session::spawn(GridSize::new(40, 2), None, Some(OsString::from("/bin/sh")))
+                .expect("test PTY");
+        session.feed(b"Diubah\tdi /tmp/test.rs");
+        let lines = session.visible_lines_aligned();
+        let span = crate::links::find_links(&lines, None).remove(0);
+        assert_eq!((span.start, span.end), (11, 23));
+        let mut cells = Vec::new();
+        let black = Rgb::new(0, 0, 0);
+        session.collect_cells(&mut cells, |_| black, black);
+        let rendered: String = cells[..span.end].iter().map(|cell| cell.character).collect();
+        assert_eq!(rendered, "Diubah  di /tmp/test.rs");
+        assert_eq!(session.term.grid()[Line(0)][Column(6)].c, '\t');
     }
 
     #[test]

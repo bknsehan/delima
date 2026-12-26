@@ -2765,6 +2765,30 @@ mod tests {
         assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
     }
 
+    /// Peer of delima-files' copy_path_menu_reaches_terminal integration test.
+    #[gtk::test]
+    #[ignore = "launched by the Files clipboard test on an isolated display"]
+    fn paste_from_files_menu() {
+        let expected = std::env::var("DELIMA_EXPECTED_PATH").unwrap();
+        let theme_path = temp_theme_path("paste-files");
+        let theme = ThemeManager::install_with_path(theme_path.clone());
+        let app = crate::gtk_test_lock::application();
+        let win = crate::window::TerminalWindow::new_with_shell_for_test(&app, &theme, "/bin/cat");
+        let pane = win.pane_for_test(win.pane_ids_for_test()[0]).unwrap();
+        win.present();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !win.window().is_active() {
+            assert!(Instant::now() < deadline, "terminal never gained focus");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!pane.area().clipboard().is_local());
+        pane.paste();
+        pump_visible_all(&pane, &[&expected]);
+        win.window().destroy();
+        let _ = std::fs::remove_file(theme_path);
+    }
+
     #[gtk::test]
     fn paste_after_queued_selection_change_reaches_pty() {
         check_paste_handoff(false);
