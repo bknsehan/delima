@@ -599,9 +599,7 @@ impl ShellView {
         *view.self_weak.borrow_mut() = weak.clone();
         *cue_slot.borrow_mut() = weak.clone();
         {
-            // An explicit `Minimize`/`Hide` row is the only signal that turns a
-            // window into a tray-only entry; the application decides when its
-            // window actually unmaps.
+            // Explicit tray menu actions are confirmed by the window snapshot.
             let weak = weak.clone();
             view.side_panel
                 .tray_apps()
@@ -2814,6 +2812,7 @@ impl ShellView {
                                 .send(delima_ipc::Command::BringOrFocusWindow(*id));
                         }
                         TaskbarAction::Minimize(id) => {
+                            view.tray_only.borrow_mut().panel_minimize(*id, &view.windows);
                             view.bridge.send(delima_ipc::Command::MinimizeWindow(*id));
                         }
                         TaskbarAction::MoveWindow { id, workspace } => {
@@ -2856,6 +2855,7 @@ impl ShellView {
                                 .send(delima_ipc::Command::BringOrFocusWindow(*id));
                         }
                         TaskbarAction::Minimize(id) => {
+                            view.tray_only.borrow_mut().panel_minimize(*id, &view.windows);
                             view.bridge.send(delima_ipc::Command::MinimizeWindow(*id));
                         }
                         TaskbarAction::MoveWindow { id, workspace } => {

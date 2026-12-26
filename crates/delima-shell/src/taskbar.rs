@@ -199,14 +199,12 @@ pub fn save_tray_only(path: &Path, active: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Application identities explicitly hidden through their tray menu.
-///
-/// This is deliberately separate from `RunningWindow::minimized`: an ordinary
-/// taskbar/SSD minimize is never tray-only, even when the app also owns a tray
-/// icon. Only activating the application's own `Minimize`/`Hide` row marks it,
-/// and the marker is dropped as soon as a matching window is focused or shown.
+/// Explicit tray menu actions, plus Serein's Wayland close-to-tray fallback.
+/// Only explicit actions are persisted. A fallback requires a live restore icon.
 #[derive(Clone, Debug, Default)]
 pub struct TrayOnlyWindows {
+    serein_tray: bool,
+    panel_minimized: Option<u32>,
     pending: Vec<PendingTrayOnly>,
     active: Vec<String>,
     /// Where `active` is persisted; `None` keeps the model in memory only.
@@ -228,9 +226,9 @@ impl TrayOnlyWindows {
             .map(|text| parse_tray_only(&text))
             .unwrap_or_default();
         Self {
-            pending: Vec::new(),
             active,
             path: Some(path),
+            ..Self::default()
         }
     }
 
@@ -271,12 +269,29 @@ impl TrayOnlyWindows {
         });
     }
 
+    /// A minimize initiated by the panel should keep its own restore button.
+    pub fn panel_minimize(&mut self, id: u32, feed: &WindowFeed) {
+        if self.serein_tray
+            && feed.inner.windows.borrow().iter().any(|w| w.id == id && is_serein_main(w))
+        {
+            self.panel_minimized = Some(id);
+        }
+    }
+
     /// Re-evaluates pending/active markers against a fresh window snapshot.
     pub fn observe(&mut self, windows: &[RunningWindow]) {
         self.observe_at(windows, std::time::Instant::now());
     }
 
     fn observe_at(&mut self, windows: &[RunningWindow], now: std::time::Instant) {
+        if let Some(id) = self.panel_minimized
+            && !windows.iter().any(|w| w.id == id && w.minimized)
+        {
+            self.panel_minimized = None;
+        }
+        if self.pending.is_empty() && self.active.is_empty() {
+            return;
+        }
         let previous_active = self.active.clone();
         let pending = std::mem::take(&mut self.pending);
         for mark in pending {
@@ -321,13 +336,15 @@ impl TrayOnlyWindows {
     /// Whether this window should be absent from the taskbar running set.
     #[must_use]
     pub fn hides(&self, window: &RunningWindow) -> bool {
-        window.minimized
-            && !window.focused
-            && !window.visible
-            && self
-                .active
-                .iter()
-                .any(|identity| identity_matches(identity, window))
+        if !window.minimized || window.focused || window.visible {
+            return false;
+        }
+        // Serein's custom close button sends a plain Wayland minimize.
+        // Keep the full window record for the sidebar's Show action.
+        if self.serein_tray && self.panel_minimized != Some(window.id) && is_serein_main(window) {
+            return true;
+        }
+        self.active.iter().any(|identity| identity_matches(identity, window))
     }
 
     /// Windows the taskbar may render. A pinned launcher is added separately
@@ -348,6 +365,10 @@ impl TrayOnlyWindows {
     /// path when an application removes its tray icon while its window is
     /// hidden.
     pub fn retain_trays(&mut self, live: &[String]) {
+        self.serein_tray = live.iter().any(|id| id.eq_ignore_ascii_case("serein"));
+        if !self.serein_tray {
+            self.panel_minimized = None;
+        }
         let previous_active = self.active.clone();
         self.pending
             .retain(|mark| live.iter().any(|identity| identity == &mark.identity));
@@ -358,11 +379,17 @@ impl TrayOnlyWindows {
         }
     }
 
-    /// Whether any application is currently hidden as tray-only.
+    /// Whether window snapshots can skip tray filtering.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.active.is_empty()
+        !self.serein_tray && self.pending.is_empty() && self.active.is_empty()
     }
+}
+
+fn is_serein_main(window: &RunningWindow) -> bool {
+    window.parent_id.is_none()
+        && (window.app_id.eq_ignore_ascii_case("cz.viceverse.serein")
+            || window.app_id.eq_ignore_ascii_case("serein"))
 }
 
 fn identity_matches(identity: &str, window: &RunningWindow) -> bool {
@@ -1089,6 +1116,38 @@ mod tests {
         skipped.skip_taskbar = true;
         let taskbar = taskbar(Vec::new(), vec![skipped]);
         assert!(taskbar.entries().is_empty());
+    }
+
+    #[test]
+    fn serein_close_requires_live_tray_and_preserves_panel_minimize() {
+        let mut tray = TrayOnlyWindows::default();
+        let mut hidden = window(5, "cz.viceverse.serein", 1);
+        hidden.focused = false;
+        hidden.visible = false;
+        hidden.minimized = true;
+        assert!(!tray.hides(&hidden));
+        tray.retain_trays(&["serein".into()]);
+        assert!(!tray.is_empty());
+        assert!(tray.hides(&hidden));
+        let mut other = hidden.clone();
+        other.id = 6;
+        other.app_id = "other".into();
+        assert!(!tray.hides(&other));
+        let feed = WindowFeed::default();
+        feed.set(vec![hidden.clone(), other.clone()]);
+        tray.panel_minimize(hidden.id, &feed);
+        tray.panel_minimize(other.id, &feed);
+        tray.observe(std::slice::from_ref(&hidden));
+        assert!(!tray.hides(&hidden));
+        hidden.minimized = false;
+        hidden.visible = true;
+        tray.observe(std::slice::from_ref(&hidden));
+        assert!(!tray.hides(&hidden));
+        hidden.visible = false;
+        hidden.minimized = true;
+        assert!(tray.hides(&hidden));
+        tray.retain_trays(&[]);
+        assert!(!tray.hides(&hidden));
     }
 
     #[test]
